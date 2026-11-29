@@ -96,6 +96,23 @@ export const HB_SAYFA_BOYU = 100;
 /** Bir listeden okunacak en çok kayıt — bozuk yanıtta sonsuz döngü freni. */
 export const HB_SAYFA_TAVANI = 3000;
 
+/**
+ * 🔴 "GÖNDERİME HAZIR" (statüsüz paket) LİSTESİ ZAMAN PENCERELİ.
+ *
+ * `timespan` (saat) verilmezse HB yalnız son ~1,5 günde durumu değişen paketleri döndürüyor.
+ * Ölçüldü 29 Kas 2026: liste 8 paket verdi; 28 Kas 10:12'de paketlenmiş, kargoya verme süresi
+ * geçmiş 4092795259 YOKTU → uygulamada hiçbir listede görünmedi (paketlenecek listesinden de
+ * çıkmıştı). `timespan=720/1440/4320` → 9 paket. Kargoda / teslim / teslim edilemedi listeleri bu
+ * parametreden ETKİLENMİYOR (ölçüldü, sayılar aynı) — yalnız statüsüz uca eklenir.
+ */
+export const HB_HAZIR_PAKET_SAAT = 1440; // 60 gün — uygulamanın en geniş sipariş penceresi
+
+/** Paket listesi sorgu dizesi (`?offset=…&limit=…[&timespan=…]`) — masaüstü ve telefon ortak. */
+export function hbPaketSorgusu(durum: HbPaketDurumu, offset: number, limit: number): string {
+  const pencere = durum === "" ? `&timespan=${HB_HAZIR_PAKET_SAAT}` : "";
+  return `?offset=${offset}&limit=${limit}${pencere}`;
+}
+
 /** `/orders` yanıtında kalem dizisinin olabileceği alanlar. */
 const HB_ACIK_ANAHTARLARI = ["items", "orders", "data", "content", "result"] as const;
 /** Paket ve iptal/iade yanıtlarında kayıt dizisinin olabileceği alanlar. */

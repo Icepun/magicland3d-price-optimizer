@@ -1,5 +1,6 @@
 import {
   hbArray,
+  hbPaketSorgusu,
   hbSiparisleriTopla,
   hbStr,
   hbTalepSayfasi,
@@ -192,7 +193,8 @@ function listPackages(
   const offset = params.offset ?? 0;
   const limit = params.limit ?? 100;
   const path = status ? `/packages/merchantid/${MID()}/${status}` : `/packages/merchantid/${MID()}`;
-  return hbRequest(`${path}?offset=${offset}&limit=${limit}`);
+  // Statüsüz ("Gönderime hazır") uç zaman pencereli — masaüstüyle aynı çekirdek kuralı.
+  return hbRequest(`${path}${hbPaketSorgusu(status, offset, limit)}`);
 }
 
 /** Sipariş detayı (kalem + tutarlar). Özet uçların döndürmediği fiyatlar buradan. */

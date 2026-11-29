@@ -1,7 +1,9 @@
 import { describe, expect, it } from "vitest";
 
 import {
+  HB_HAZIR_PAKET_SAAT,
   HB_SAYFA_TAVANI,
+  hbPaketSorgusu,
   hbSiparisleriTopla,
   hbTalepSayfasi,
   hbTumSayfalar,
@@ -211,6 +213,23 @@ describe("paket listeleri", () => {
       uclar({ paket: { delivered: [{ OrderNumber: "4740", PackageNumber: "5522" }] } })
     );
     expect(paketCiftleri).toEqual([{ orderNo: "4740", packageNo: "5522" }]);
+  });
+});
+
+describe("paket listesi sorgusu", () => {
+  /**
+   * GERÇEK VAKA (29 Kas 2026, sipariş 4092795259): pencere verilmeyince HB "Gönderime hazır"
+   * listesi yalnız son ~1,5 günü döndürdü; süresi geçmiş paket hiçbir listede görünmedi.
+   */
+  it("statüsüz (Gönderime hazır) uca uzun zaman penceresi eklenir", () => {
+    expect(hbPaketSorgusu("", 0, 100)).toBe(`?offset=0&limit=100&timespan=${HB_HAZIR_PAKET_SAAT}`);
+    expect(HB_HAZIR_PAKET_SAAT).toBeGreaterThanOrEqual(720);
+  });
+
+  it("kargoda/teslim/teslim edilemedi listelerine eklenmez (onları etkilemiyor)", () => {
+    expect(hbPaketSorgusu("shipped", 50, 100)).toBe("?offset=50&limit=100");
+    expect(hbPaketSorgusu("delivered", 0, 100)).toBe("?offset=0&limit=100");
+    expect(hbPaketSorgusu("undelivered", 0, 100)).toBe("?offset=0&limit=100");
   });
 });
 

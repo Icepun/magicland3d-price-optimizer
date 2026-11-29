@@ -7,7 +7,7 @@
  *
  * Kanonik bilgi: docs/hepsiburada/ (README/test-certification/business-rules-faq).
  */
-import { hbTalepSayfasi, type HbTalepTuru } from "@/core/hb-siparis";
+import { hbPaketSorgusu, hbTalepSayfasi, type HbTalepTuru } from "@/core/hb-siparis";
 
 export type HbEnvironment = "test" | "prod";
 
@@ -257,7 +257,8 @@ export class HepsiburadaClient {
     const limit = params.limit ?? 100;
     const mid = encodeURIComponent(this.credentials.merchantId);
     const path = status ? `/packages/merchantid/${mid}/${status}` : `/packages/merchantid/${mid}`;
-    return this.request<unknown>(`${this.hosts.oms}${path}?offset=${offset}&limit=${limit}`);
+    // Statüsüz ("Gönderime hazır") uç zaman pencereli — pencere çekirdekte (hbPaketSorgusu).
+    return this.request<unknown>(`${this.hosts.oms}${path}${hbPaketSorgusu(status, offset, limit)}`);
   }
 
   /**
