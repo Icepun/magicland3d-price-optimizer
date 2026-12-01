@@ -54,6 +54,8 @@ export interface PrintableModel {
   renkler?: string[];
   fileType?: string;
   sliced?: boolean | null;
+  /** Yüklenme anı (ISO). */
+  createdAt?: string | null;
 }
 
 /** Baskı modelinden ortak parça görünümünün beklediği biçim. */
@@ -61,7 +63,7 @@ export function parcaBilgisi(m: PrintableModel): ParcaBilgisi {
   return {
     id: m.fileId, label: m.label, originalName: m.originalName, sizeBytes: m.sizeBytes, gramaj: m.gramaj,
     estPrintMin: m.estPrintMin ?? null, hasThumbnail: m.hasThumbnail, renkler: m.renkler,
-    fileType: m.fileType, sliced: m.sliced,
+    fileType: m.fileType, sliced: m.sliced, createdAt: m.createdAt ?? null,
   };
 }
 export interface PrinterSlot { slot: number; color: string; type: string; empty?: boolean }

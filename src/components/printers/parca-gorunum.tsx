@@ -10,10 +10,11 @@
  */
 import { useState } from "react";
 import { createPortal } from "react-dom";
-import { AlertTriangle, Box, CalendarClock, Clock3, Package, Weight } from "lucide-react";
+import { AlertTriangle, Box, CalendarClock, Clock3, History, Package, Weight } from "lucide-react";
 import { Skeleton } from "@/components/ui/skeleton";
 import { cn } from "@/lib/utils";
 import { useDakika } from "@/lib/client-state";
+import { formatRelativeTime } from "@/lib/format";
 import { thumbUrl } from "@/lib/image";
 import { bitisMetni, fmtGram, fmtSure, gorunenAd, turEtiketi } from "@/lib/model-dosya-gorunum";
 
@@ -29,6 +30,38 @@ export interface ParcaBilgisi {
   renkler?: string[];
   fileType?: string;
   sliced?: boolean | null;
+  /**
+   * Dosyanın YÜKLENDİĞİ an (ISO). Yeniden yükleme yeni kayıt açtığı için bu, dosyanın son
+   * güncellendiği andır. `updatedAt` KULLANILMAZ: ad değişikliği, sıralama, ilk baskıda saklanan
+   * plaka bilgisi gibi dosyaya dokunmayan işlerde de ilerliyor — "güncel mi?" sorusunu yanıltırdı.
+   */
+  createdAt?: string | null;
+}
+
+/** "Yüklendi 3 gün önce" — üzerine gelince tam tarih. Son 24 saat yeşil (yeni yüklendi). */
+function YuklenmeZamani({ iso }: { iso: string }) {
+  const simdi = useDakika();
+  const t = Date.parse(iso);
+  if (!Number.isFinite(t)) return null;
+  const tam = new Date(t).toLocaleString("tr-TR", {
+    day: "numeric", month: "long", year: "numeric", hour: "2-digit", minute: "2-digit",
+  });
+  // Sunucu çiziminde saat yok (0) → göreli metin yerine kısa tarih; ilk dakikada göreliye döner.
+  const metin = simdi > 0
+    ? formatRelativeTime(t, simdi)
+    : new Date(t).toLocaleDateString("tr-TR", { day: "numeric", month: "short" });
+  const yeni = simdi > 0 && simdi - t < 24 * 60 * 60 * 1000;
+  return (
+    <span
+      className={cn(
+        "inline-flex items-center gap-1 tabular-nums transition-colors duration-300 animate-in fade-in",
+        yeni ? "font-medium text-emerald-500" : "text-muted-foreground/80",
+      )}
+      title={`Yüklendi: ${tam}`}
+    >
+      <History className="h-3 w-3" /> Yüklendi {metin}
+    </span>
+  );
 }
 
 export function fmtBoyut(b: number): string {
@@ -191,6 +224,7 @@ export function ParcaBilgiSatiri({
       )}
       <RenkNoktalari renkler={p.renkler ?? []} />
       <span className="tabular-nums text-muted-foreground/70">{fmtBoyut(p.sizeBytes)}</span>
+      {p.createdAt && <YuklenmeZamani iso={p.createdAt} />}
       {p.sliced === false && (
         <span className="inline-flex items-center gap-1 rounded-full bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-medium text-amber-400" title="Bu dosya dilimlenmemiş; yazıcıya gönderilemez.">
           <AlertTriangle className="h-2.5 w-2.5" /> Dilimlenmemiş

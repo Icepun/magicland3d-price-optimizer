@@ -38,7 +38,7 @@ export async function GET(_req: NextRequest, { params }: { params: Promise<{ id:
         id: true, productId: true, label: true, originalName: true, printerConfigId: true,
         sizeBytes: true, gramaj: true, r2Key: true, storedPath: true, contentMd5: true,
         // "Ne basıyorum?" — süre, tür ve renkler (küçük alanlar; görselin kendisi DEĞİL).
-        estPrintMin: true, fileType: true, sliced: true, colorsJson: true,
+        estPrintMin: true, fileType: true, sliced: true, colorsJson: true, createdAt: true,
         product: {
           select: {
             id: true, name: true, imageUrl: true, alias: true,
@@ -89,6 +89,7 @@ export async function GET(_req: NextRequest, { params }: { params: Promise<{ id:
         sliced: f.sliced,
         hasThumbnail: gorselli.has(f.id),
         renkler: renkleriCoz(f.colorsJson),
+        createdAt: f.createdAt.toISOString(),
         // Aynı fiziksel dosya (varyantlar arası paylaşılan) → aynı referans → aynı shareKey.
         // R2'de storedPath boş; r2Key paylaşılan anahtardır.
         shareKey: f.r2Key || path.basename(f.storedPath),

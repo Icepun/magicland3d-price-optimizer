@@ -37,6 +37,8 @@ interface LibFile {
    * bilmezse sessiz veri kaybı olur. Ölçüldü: 2,81 GB böyle paylaşılıyor.
    */
   sharedWith: number;
+  /** Yüklenme anı (ISO) — "dosya güncel mi?" için. */
+  createdAt: string;
 }
 interface LibRow {
   productId: string;
@@ -81,7 +83,7 @@ export async function GET() {
   // v4: kullanılmayan alanlar (kopyalar / en büyükler / yazıcı kırılımı) çıktı, kapalı yazıcı adları geldi.
   // bayatSiniriMs: diskteki ESKİ gövde (başka cihazda yapılan değişiklikten önceki) en çok 10 dk
   // anında verilir; daha eskiyse taze hesap beklenir (denetim, 23 Kas 2026).
-  const data = await swr("models:v4", 2 * 60_000, computeModels, { bayatSiniriMs: 10 * 60_000 });
+  const data = await swr("models:v5", 2 * 60_000, computeModels, { bayatSiniriMs: 10 * 60_000 });
   return NextResponse.json(data);
 }
 
@@ -102,6 +104,7 @@ async function computeModels() {
         originalName: true, sizeBytes: true, gramaj: true, estPrintMin: true,
         fileType: true, contentMd5: true, r2Key: true,
         colorsJson: true, // küçük (birkaç yüz bayt); ekrana yalnız çizilecek renkler gider
+        createdAt: true,
       },
       orderBy: [{ printerConfigId: "asc" }, { sortOrder: "asc" }, { createdAt: "asc" }],
     }),
@@ -164,6 +167,7 @@ async function computeModels() {
       contentMd5: f.contentMd5 ?? null,
       renkler: renkleriCoz(f.colorsJson),
       sharedWith: f.r2Key ? (paylasim.get(f.r2Key) ?? 1) : 1,
+      createdAt: f.createdAt.toISOString(),
     });
     row.totalBytes += f.sizeBytes ?? 0;
   }

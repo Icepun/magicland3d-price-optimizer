@@ -40,6 +40,8 @@ interface ModelFile {
   gramaj: number | null; estPrintMin?: number | null; fileType: string; sortOrder: number;
   contentMd5?: string | null; hasThumbnail?: boolean; sliced?: boolean | null; renkler?: string[];
   meshR2Key?: string | null; meshName?: string | null; meshSizeBytes?: number | null;
+  /** Yüklenme anı (ISO) — satırda "Yüklendi … önce". */
+  createdAt?: string | null;
 }
 
 /**
@@ -59,6 +61,7 @@ function hafifSatir(row: ModelFile): ModelFile {
     sizeBytes: row.sizeBytes,
     gramaj: row.gramaj ?? null,
     estPrintMin: row.estPrintMin ?? null,
+    createdAt: row.createdAt ?? null,
     sliced: row.sliced ?? null,
     renkler: Array.isArray(row.renkler) ? row.renkler : [],
     fileType: row.fileType,
