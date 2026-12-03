@@ -1,16 +1,24 @@
 name: Mobile TestFlight
 
-# YALNIZ ELLE ÇALIŞIR.
+# ELLE ya da TestFlight süresi dolmadan KENDİLİĞİNDEN çalışır.
 #
 # Eskiden `main`e her push'ta ve `src/core/**` her değiştiğinde tetikleniyordu. Masaüstü
 # tarafındaki işler de o klasöre dokunduğu için (yazıcı adaptörleri, süre hesabı, kontroller)
 # tek bir çalışma gününde 5 iOS derlemesi harcandı ve Expo ücretsiz planının aylık 15 hakkının
 # 12'si doldu — oysa mobil uygulamada değişen bir şey yoktu.
 #
-# Mobil sürüm masaüstünden BAĞIMSIZ ve seyrek yayınlanıyor. Derleme artık istendiğinde
-# alınır: GitHub → Actions → "Mobile TestFlight" → Run workflow.
+# Mobil sürüm masaüstünden BAĞIMSIZ ve seyrek yayınlanıyor. Derleme istendiğinde alınır:
+# GitHub → Actions → "Mobile TestFlight" → Run workflow.
+#
+# OTOMATİK YENİLEME (3 Ara 2026): TestFlight derlemesi yüklendikten 90 gün sonra kapanıyor —
+# build 42 (4 Eyl) bugün "betanın süresi doldu" dedi; OTA bu süreyi uzatmaz. Her pazartesi son
+# başarılı derlemenin yaşına bakılır; 60 günü geçtiyse yeni derleme alınıp TestFlight'a yüklenir.
+# Yenileme en geç 67. günde olur (süre dolmadan 3 hafta pay), yaklaşık iki ayda bir derleme
+# hakkı harcar. Atlanan haftalık kontrol ~1 dakika; derleme yoksa hiçbir şey yapmaz.
 on:
   workflow_dispatch:
+  schedule:
+    - cron: "0 6 * * 1" # her pazartesi 06:00 UTC (09:00 TR)
 
 concurrency:
   group: mobile-testflight
@@ -20,8 +28,47 @@ permissions:
   contents: read
 
 jobs:
+  # Yalnız zamanlanmış çalışmada: son başarılı mağaza derlemesi 60 günden eski mi?
+  freshness:
+    name: Check TestFlight build age
+    if: github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      needed: ${{ steps.age.outputs.needed }}
+    defaults:
+      run:
+        working-directory: mobile
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v5
+
+      - name: Set up Expo and EAS
+        uses: expo/expo-github-action@v8
+        with:
+          eas-version: latest
+          token: ${{ secrets.EXPO_TOKEN }}
+
+      - name: Measure latest build age
+        id: age
+        run: |
+          eas build:list --platform ios --status finished --distribution store --channel production \
+            --limit 1 --json --non-interactive > son-derleme.json
+          node -e '
+            const b = JSON.parse(require("fs").readFileSync("son-derleme.json", "utf8"))[0];
+            const gun = b ? Math.floor((Date.now() - Date.parse(b.createdAt)) / 86400000) : 999;
+            const gerekli = gun >= 60;
+            console.log(`Son derleme: ${b ? b.appBuildVersion : "yok"} · ${gun} gün · yenileme ${gerekli ? "GEREKLİ" : "gerekmiyor"}`);
+            require("fs").appendFileSync(process.env.GITHUB_OUTPUT, `needed=${gerekli}\n`);
+            require("fs").appendFileSync(process.env.GITHUB_STEP_SUMMARY, `TestFlight son derleme: ${b ? b.appBuildVersion : "yok"} · ${gun} gün · yenileme ${gerekli ? "**gerekli**" : "gerekmiyor"}\n`);
+          '
+
   build-and-submit:
     name: Build iOS and submit to TestFlight
+    needs: [freshness]
+    # Elle her zaman; zamanlanmışta yalnız derleme eskiyse. (Elle çalışmada freshness atlanır →
+    # `!cancelled()` olmadan bu iş de atlanırdı.)
+    if: ${{ !cancelled() && (github.event_name == 'workflow_dispatch' || needs.freshness.outputs.needed == 'true') }}
     runs-on: ubuntu-latest
     # Derleme artık BEKLENİYOR (--no-wait kaldırıldı): iOS derlemesi kuyrukla birlikte
     # 20 dakikayı rahat aşar, bu yüzden süre yükseltildi.
