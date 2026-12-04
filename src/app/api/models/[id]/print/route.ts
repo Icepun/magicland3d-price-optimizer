@@ -396,13 +396,14 @@ export async function POST(req: NextRequest, { params }: { params: Promise<{ id:
                 });
                 if (!r.ok) send({ stage: "warn", message: tumuOlmadi });
               } else {
+                // `sirada`: yazıcı başlangıç hazırlığını (ısınma/tesviye) bitirince uygular — uyarı değil.
                 const r = await moonrakerBaslangictaAtla(printer.host, printer.port, skipParts, {
                   onBekle: () => send({ stage: "parts" }),
                 });
                 if (r.bulunamayan.length) {
                   send({
                     stage: "warn",
-                    message: r.atlanan.length
+                    message: r.atlanan.length || r.sirada.length
                       ? "Seçtiğin parçaların bir kısmı iptal edilemedi — karttaki “Parça seç” ile kontrol et."
                       : tumuOlmadi,
                   });

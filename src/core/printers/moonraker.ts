@@ -2599,6 +2599,9 @@ async function excludeDurumu(
  *
  * ⚠️ CURRENT=1 HİÇ KULLANILMAZ. Nesne nöbeti ölçüldü: 15,87 sn; panelin verisi 5-9 sn bayat.
  * "Şu an basılanı iptal et" iki denemeden birinde YANLIŞ parçayı öldürürdü.
+ *
+ * Yazıcı o an bir ısınmayı bekliyorsa (U1'de kafa değişimi ~20 sn) komut sırada bekler; bu bir
+ * hata DEĞİLDİR — bkz. `excludeGonderVeTeyit`.
  */
 export async function moonrakerExcludeObject(host: string, port: number, name: string): Promise<void> {
   const durum = await excludeDurumu(host, port);
@@ -2608,18 +2611,91 @@ export async function moonrakerExcludeObject(host: string, port: number, name: s
   }
   if (durum.excluded.includes(name)) return; // zaten iptal — sessizce başarılı say
 
-  await moonrakerGcodeScript(host, port, `EXCLUDE_OBJECT NAME=${klipperParamKacisla(name)}`, {
-    timeoutMs: 10_000,
-    failMessage: "Parça iptal edilemedi.",
+  const sonuc = await excludeGonderVeTeyit(host, port, [name], { zatenHaric: durum.excluded, teyitMs: 30_000 });
+  if (sonuc.get(name) === "red") throw new Error("Parça iptal edilemedi. Tekrar dene.");
+  // "sirada": yazıcı elindeki komutu bitirince uygular; kart iptal listesini yazıcıdan okur.
+}
+
+export type ExcludeSonucu = "atlandi" | "sirada" | "red";
+
+/** Sıradaki komutun yanıtı en çok bu kadar beklenir (yazıcının en uzun başlangıç hazırlığı bile sığar). */
+const EXCLUDE_KUYRUK_MS = 15 * 60_000;
+/** Yazıcı "tamam" dedikten sonra parçanın iptal listesinde görünmesi için tanınan süre. */
+const EXCLUDE_KABUL_PAYI_MS = 3_000;
+
+/**
+ * Parça iptal komutlarını gönder, sonucu YAZICININ İPTAL LİSTESİNDEN oku.
+ *
+ * ⚠️ YANIT SÜRESİNE GÜVENİLMEZ. Klipper uzun süren bir komutu işlerken (başlangıçta tabla/nozul
+ * ısınması, U1'de kafa değişimindeki `M109`) API'den gelen komutları SIRAYA alır; yanıt ancak o
+ * komut bitince gelir. Ölçüldü (4 Ara 2026, U1 Alt, baskı başlangıcı, gcode_store):
+ * `EXCLUDE_OBJECT` 17:19:26'da gitti, yazıcı 17:19:51'de uyguladı (25 sn). Eski 10 sn'lik zaman
+ * aşımı bunu her seferinde "iptal edilemedi" sayıyordu, oysa parça iptal ediliyordu. İsteği bırakmak
+ * komutu geri ALMAZ (Moonraker iletmiştir) → istek uzun süreli gönderilir, teyit listeden yapılır.
+ * Durum sorgusu (`/printer/objects/query`) sıraya girmez, yazıcı meşgulken de anında yanıtlar.
+ *
+ * Parça başına: "atlandi" (iptal listesinde) · "sirada" (istek hâlâ yazıcıda bekliyor; elindeki
+ * komutu bitirince uygular) · "red" (yazıcı reddetti / ağ hatası / "tamam" deyip listeye koymadı).
+ */
+async function excludeGonderVeTeyit(
+  host: string,
+  port: number,
+  yazimlar: string[],
+  opts: { zatenHaric: string[]; teyitMs: number; onBekle?: () => void },
+): Promise<Map<string, ExcludeSonucu>> {
+  type Takip = { yazim: string; istek: "bekliyor" | "kabul" | "red"; kabulT: number; bitti: Promise<void> };
+  let haric = new Set(opts.zatenHaric);
+  const takip: Takip[] = [...new Set(yazimlar)].map((yazim) => {
+    const t: Takip = { yazim, istek: "bekliyor", kabulT: 0, bitti: Promise.resolve() };
+    if (haric.has(yazim)) { t.istek = "kabul"; return t; }
+    t.bitti = mreq(
+      host, port, "/printer/gcode/script",
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ script: `EXCLUDE_OBJECT NAME=${klipperParamKacisla(yazim)}` }),
+      },
+      EXCLUDE_KUYRUK_MS,
+    )
+      .then(async (res) => {
+        const metin = await res.text().catch(() => "");
+        if (res.ok) { t.istek = "kabul"; t.kabulT = Date.now(); return; }
+        t.istek = "red";
+        console.warn(`[moonraker] ${host}: parça iptali reddedildi (HTTP ${res.status}): ${metin.slice(0, 200)}`);
+      })
+      .catch((e) => {
+        t.istek = "red";
+        console.warn(`[moonraker] ${host}: parça iptali gönderilemedi:`, moonrakerErrorText(e));
+      });
+    return t;
   });
 
-  // TEYİT: komut kabul edilmiş olabilir ama hiçbir şey atlamamış olabilir.
-  for (let i = 0; i < 6; i++) {
-    await new Promise((r) => setTimeout(r, 500));
-    const son = await excludeDurumu(host, port);
-    if (son?.excluded.includes(name)) return;
+  const surmeli = (t: Takip) =>
+    !haric.has(t.yazim) &&
+    (t.istek === "bekliyor" || (t.istek === "kabul" && Date.now() - t.kabulT < EXCLUDE_KABUL_PAYI_MS));
+  const son = Date.now() + opts.teyitMs;
+  while (takip.some(surmeli) && Date.now() < son) {
+    opts.onBekle?.();
+    await new Promise((r) => setTimeout(r, 1000));
+    const d = await excludeDurumu(host, port);
+    if (d) haric = new Set(d.excluded);
   }
-  throw new Error("Parça iptal edilemedi. Tekrar dene.");
+
+  const sonuc = new Map<string, ExcludeSonucu>();
+  for (const t of takip) {
+    if (haric.has(t.yazim)) sonuc.set(t.yazim, "atlandi");
+    else if (t.istek === "bekliyor") {
+      sonuc.set(t.yazim, "sirada");
+      // Yazıcı komutu sonradan işlediğinde bir kez bak — iz kalsın.
+      void t.bitti.then(async () => {
+        const d = await excludeDurumu(host, port);
+        if (d && !d.excluded.includes(t.yazim)) {
+          console.warn(`[moonraker] ${host}: sıradaki parça iptali uygulanmadı: ${t.yazim}`);
+        }
+      });
+    } else sonuc.set(t.yazim, "red"); // reddedildi ya da "tamam" deyip listeye koymadı
+  }
+  return sonuc;
 }
 
 /**
@@ -2844,13 +2920,17 @@ export async function moonrakerFilamentBosalt(
  * katman henüz başlamadı. Adlar harf duyarsız eşlenir (Klipper adları büyük harfe çevirir);
  * komuta yazıcının KENDİ yazımı gider. Dosyaya dokunulmaz → yazıcıdaki hazır dosya sonraki
  * baskılarda yine yeniden kullanılır.
+ *
+ * Komut, yazıcı elindeki ısınma adımını bitirene dek SIRADA bekler (ölçülen 25 sn) — sıra,
+ * ilk parçanın basılmasından önce gelir. `sirada` = teyit süresi doldu ama istek hâlâ yazıcıda
+ * bekliyor (uzun tesviye/soğuk tabla); hata DEĞİLDİR, uyarı gösterilmez.
  */
 export async function moonrakerBaslangictaAtla(
   host: string,
   port: number,
   adlar: string[],
-  opts: { azamiMs?: number; onBekle?: () => void } = {},
-): Promise<{ atlanan: string[]; bulunamayan: string[] }> {
+  opts: { azamiMs?: number; teyitMs?: number; onBekle?: () => void } = {},
+): Promise<{ atlanan: string[]; bulunamayan: string[]; sirada: string[] }> {
   const istenen = adlar.map((a) => a.toUpperCase());
   const son = Date.now() + (opts.azamiMs ?? 120_000);
   let durum: { objects: string[]; excluded: string[] } | null = null;
@@ -2863,20 +2943,29 @@ export async function moonrakerBaslangictaAtla(
     opts.onBekle?.();
     await new Promise((r) => setTimeout(r, 1500));
   }
-  if (!durum?.objects.length) return { atlanan: [], bulunamayan: adlar };
-  const atlanan: string[] = [];
+  if (!durum?.objects.length) return { atlanan: [], bulunamayan: adlar, sirada: [] };
   const bulunamayan: string[] = [];
+  const eslesen: { ad: string; yazim: string }[] = [];
   for (const ad of adlar) {
     const yazim = durum.objects.find((o) => o.toUpperCase() === ad.toUpperCase());
-    if (!yazim) { bulunamayan.push(ad); continue; }
-    try {
-      await moonrakerExcludeObject(host, port, yazim);
-      atlanan.push(ad);
-    } catch {
-      bulunamayan.push(ad);
-    }
+    if (yazim) eslesen.push({ ad, yazim });
+    else bulunamayan.push(ad);
   }
-  return { atlanan, bulunamayan };
+  if (!eslesen.length) return { atlanan: [], bulunamayan, sirada: [] };
+  const sonuc = await excludeGonderVeTeyit(host, port, eslesen.map((e) => e.yazim), {
+    zatenHaric: durum.excluded,
+    teyitMs: opts.teyitMs ?? 60_000,
+    onBekle: opts.onBekle,
+  });
+  const atlanan: string[] = [];
+  const sirada: string[] = [];
+  for (const e of eslesen) {
+    const s = sonuc.get(e.yazim);
+    if (s === "atlandi") atlanan.push(e.ad);
+    else if (s === "sirada") sirada.push(e.ad);
+    else bulunamayan.push(e.ad);
+  }
+  return { atlanan, bulunamayan, sirada };
 }
 
 /**
@@ -2893,7 +2982,8 @@ export async function moonrakerUnexcludeObject(host: string, port: number, name:
   await moonrakerGcodeScript(
     host, port,
     `EXCLUDE_OBJECT RESET=1 NAME=${klipperParamKacisla(name)}`,
-    { timeoutMs: 10_000, failMessage: "Geri alınamadı." },
+    // Yazıcı bir ısınmayı bekliyorsa komut sırada bekler (U1 kafa değişimi ~20 sn).
+    { timeoutMs: 45_000, failMessage: "Geri alınamadı." },
   );
 }
 

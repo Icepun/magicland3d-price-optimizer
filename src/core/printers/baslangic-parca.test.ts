@@ -10,7 +10,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { excludeTanimlariniOku } from "./exclude-object";
-import { clearMoonrakerCaps, clearMoonrakerPort, moonrakerBaslangictaAtla } from "./moonraker";
+import { clearMoonrakerCaps, clearMoonrakerPort, moonrakerBaslangictaAtla, moonrakerExcludeObject } from "./moonraker";
 
 describe("dosyadaki parça tanımları", () => {
   it("U1 dosyasındaki gerçek biçimi okur: ad, merkez, poligon", () => {
@@ -67,6 +67,10 @@ interface Sahte {
   excluded: string[];
   scriptler: string[];
   sorgu: number;
+  /** Yazıcı elindeki komutu (ısınma) bu kadar ms sonra bitirir; API komutu o zamana dek SIRADA. */
+  mesgulMs: number;
+  /** Komuta verilecek HTTP durumu (400 = Klipper reddetti). */
+  scriptDurumu: number;
 }
 let s: Sahte;
 
@@ -74,7 +78,10 @@ beforeEach(() => {
   vi.useFakeTimers();
   clearMoonrakerPort();
   clearMoonrakerCaps();
-  s = { listeSorgusu: 3, objects: ["KUP_ID_0_COPY_0", "SILINDIR_ID_1_COPY_0", "ÇIÇEK_ID_2"], excluded: [], scriptler: [], sorgu: 0 };
+  s = {
+    listeSorgusu: 3, objects: ["KUP_ID_0_COPY_0", "SILINDIR_ID_1_COPY_0", "ÇIÇEK_ID_2"], excluded: [], scriptler: [], sorgu: 0,
+    mesgulMs: 0, scriptDurumu: 200,
+  };
   const json = (body: unknown) =>
     ({ ok: true, status: 200, json: async () => body, text: async () => JSON.stringify(body) }) as unknown as Response;
   vi.stubGlobal("fetch", vi.fn(async (url: string, init?: RequestInit) => {
@@ -93,9 +100,21 @@ beforeEach(() => {
     if (u.pathname === "/printer/gcode/script") {
       const script = typeof init?.body === "string" ? (JSON.parse(init.body) as { script: string }).script : "";
       s.scriptler.push(script);
-      const m = /^EXCLUDE_OBJECT NAME=(.+)$/.exec(script);
-      if (m) s.excluded.push(m[1].replace(/^"|"$/g, "").toUpperCase());
-      return json({ result: "ok" });
+      const uygula = () => {
+        if (s.scriptDurumu !== 200) {
+          return { ok: false, status: s.scriptDurumu, json: async () => ({}), text: async () => "hata" } as unknown as Response;
+        }
+        const m = /^EXCLUDE_OBJECT NAME=(.+)$/.exec(script);
+        if (m) s.excluded.push(m[1].replace(/^"|"$/g, "").toUpperCase());
+        return json({ result: "ok" });
+      };
+      if (s.mesgulMs <= 0) return uygula();
+      // Klipper meşgul: komut elindeki iş bitince işlenir, yanıt ancak o zaman gelir. İstemci
+      // isteği bıraksa da (zaman aşımı) komut yazıcıda yine uygulanır — gerçekte olduğu gibi.
+      return new Promise<Response>((res, rej) => {
+        setTimeout(() => res(uygula()), s.mesgulMs);
+        init?.signal?.addEventListener("abort", () => rej(new DOMException("aborted", "AbortError")), { once: true });
+      });
     }
     return json({ result: {} });
   }));
@@ -108,17 +127,19 @@ afterEach(() => {
 
 async function bitir<T>(p: Promise<T>): Promise<T> {
   let sonuc: T | undefined;
+  let hata: unknown;
   let bitti = false;
-  void p.then((r) => { sonuc = r; bitti = true; });
-  for (let i = 0; i < 200 && !bitti; i++) await vi.advanceTimersByTimeAsync(500);
+  void p.then((r) => { sonuc = r; bitti = true; }, (e) => { hata = e; bitti = true; });
+  for (let i = 0; i < 400 && !bitti; i++) await vi.advanceTimersByTimeAsync(500);
   if (!bitti) throw new Error("bitmedi");
+  if (hata) throw hata;
   return sonuc as T;
 }
 
 describe("U1'de baskı başlayınca seçilen parçalar atlanır", () => {
   it("liste yazıcıda belirene kadar bekler, sonra dosyadaki (küçük harfli) adla eşleyip iptal eder", async () => {
     const r = await bitir(moonrakerBaslangictaAtla("10.0.0.9", 7125, ["kup_id_0_copy_0"]));
-    expect(r).toEqual({ atlanan: ["kup_id_0_copy_0"], bulunamayan: [] });
+    expect(r).toEqual({ atlanan: ["kup_id_0_copy_0"], bulunamayan: [], sirada: [] });
     // Komuta yazıcının KENDİ yazımı gider.
     expect(s.scriptler).toContain("EXCLUDE_OBJECT NAME=KUP_ID_0_COPY_0");
     expect(s.sorgu).toBeGreaterThanOrEqual(3);
@@ -140,7 +161,61 @@ describe("U1'de baskı başlayınca seçilen parçalar atlanır", () => {
   it("liste hiç belirmezse hiçbir komut gönderilmez, hepsi raporlanır", async () => {
     s.listeSorgusu = Number.POSITIVE_INFINITY;
     const r = await bitir(moonrakerBaslangictaAtla("10.0.0.9", 7125, ["kup_id_0_copy_0"], { azamiMs: 5000 }));
-    expect(r).toEqual({ atlanan: [], bulunamayan: ["kup_id_0_copy_0"] });
+    expect(r).toEqual({ atlanan: [], bulunamayan: ["kup_id_0_copy_0"], sirada: [] });
+    expect(s.scriptler).toEqual([]);
+  });
+
+  it("yazıcı ısınırken komut 25 sn SIRADA bekler — bu hata değil, parça iptal edilir (4 Ara 2026, U1 Alt)", async () => {
+    s.mesgulMs = 25_000;
+    const r = await bitir(moonrakerBaslangictaAtla("10.0.0.9", 7125, ["kup_id_0_copy_0"]));
+    expect(r).toEqual({ atlanan: ["kup_id_0_copy_0"], bulunamayan: [], sirada: [] });
+    expect(s.scriptler).toHaveLength(1); // yeniden gönderilmez
+  });
+
+  it("hazırlık teyit süresinden uzun sürerse parça SIRADA sayılır, uyarı nedeni olmaz", async () => {
+    s.mesgulMs = 10 * 60_000;
+    const r = await bitir(moonrakerBaslangictaAtla("10.0.0.9", 7125, ["kup_id_0_copy_0"], { teyitMs: 20_000 }));
+    expect(r).toEqual({ atlanan: [], bulunamayan: [], sirada: ["kup_id_0_copy_0"] });
+  });
+
+  it("yazıcı komutu REDDEDERSE parça iptal edilemedi sayılır", async () => {
+    s.scriptDurumu = 400;
+    const r = await bitir(moonrakerBaslangictaAtla("10.0.0.9", 7125, ["kup_id_0_copy_0"]));
+    expect(r).toEqual({ atlanan: [], bulunamayan: ["kup_id_0_copy_0"], sirada: [] });
+  });
+
+  it("yazıcı 'tamam' deyip parçayı listeye KOYMAZSA iptal edilemedi sayılır (sessiz başarısızlık)", async () => {
+    s.listeSorgusu = 1;
+    s.objects = ["KUP_ID_0_COPY_0"];
+    // Komutu kabul et ama listeye yazma.
+    const asil = vi.mocked(fetch).getMockImplementation()!;
+    vi.mocked(fetch).mockImplementation(async (url, init) => {
+      if (new URL(String(url)).pathname === "/printer/gcode/script") {
+        return { ok: true, status: 200, json: async () => ({}), text: async () => "ok" } as unknown as Response;
+      }
+      return asil(url as string, init);
+    });
+    const r = await bitir(moonrakerBaslangictaAtla("10.0.0.9", 7125, ["kup_id_0_copy_0"]));
+    expect(r.bulunamayan).toEqual(["kup_id_0_copy_0"]);
+  });
+});
+
+describe("baskı sırasında parça iptali (kart / telefon)", () => {
+  beforeEach(() => { s.listeSorgusu = 1; });
+
+  it("kafa değişimindeki ısınmada (~20 sn) komut sırada bekler, sonra iptal edilir — hata verilmez", async () => {
+    s.mesgulMs = 20_000;
+    await expect(bitir(moonrakerExcludeObject("10.0.0.9", 7125, "KUP_ID_0_COPY_0"))).resolves.toBeUndefined();
+    expect(s.excluded).toContain("KUP_ID_0_COPY_0");
+  });
+
+  it("yazıcı reddederse hata verilir", async () => {
+    s.scriptDurumu = 400;
+    await expect(bitir(moonrakerExcludeObject("10.0.0.9", 7125, "KUP_ID_0_COPY_0"))).rejects.toThrow("iptal edilemedi");
+  });
+
+  it("yazıcının listesinde olmayan ad hiç gönderilmez", async () => {
+    await expect(bitir(moonrakerExcludeObject("10.0.0.9", 7125, "UYDURMA"))).rejects.toThrow("listesinde yok");
     expect(s.scriptler).toEqual([]);
   });
 });
