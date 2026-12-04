@@ -157,6 +157,17 @@ describe("dosya kuyruğu kontrolü", () => {
   it("ön ısıtma + boşta soğutma açıksa dosya okunmaya değer", () => {
     expect(onIsitmaKullaniyorMu("; ooze_prevention = 1\n; preheat_time = 30\n")).toBe(true);
   });
+  it("ayar açık ama TEK kafa kullanılıyorsa dosya indirilmez (U1 profilinde ayar hep açık)", () => {
+    // U1 Alt'taki gerçek tek renkli dosyanın kuyruğu (4 Ara 2026).
+    expect(onIsitmaKullaniyorMu(
+      "; filament used [mm] = 0.00, 24677.34, 0.00, 0.00\n; ooze_prevention = 1\n; preheat_time = 30\n",
+    )).toBe(false);
+    expect(onIsitmaKullaniyorMu("; total filament change = 0\n; ooze_prevention = 1\n; preheat_time = 30\n")).toBe(false);
+    // U1 Üst'teki iki renkli dosya.
+    expect(onIsitmaKullaniyorMu(
+      "; filament used [mm] = 42962.87, 30970.96, 0.00, 0.00\n; total filament change = 137\n; ooze_prevention = 1\n; preheat_time = 30\n",
+    )).toBe(true);
+  });
   it("kapalıysa (tek kafa ya da soğutma yok) dosya hiç indirilmez", () => {
     expect(onIsitmaKullaniyorMu("; ooze_prevention = 0\n; preheat_time = 30\n")).toBe(false);
     expect(onIsitmaKullaniyorMu("; ooze_prevention = 1\n; preheat_time = 0\n")).toBe(false);

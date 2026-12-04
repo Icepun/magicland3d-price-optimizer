@@ -373,5 +373,18 @@ export function isitmaAtislari(plan: IsitmaPlani, iptal: readonly string[]): Isi
 export function onIsitmaKullaniyorMu(kuyruk: string): boolean {
   const ooze = /^;\s*ooze_prevention\s*=\s*(\d)/m.exec(kuyruk);
   const sure = /^;\s*preheat_time\s*=\s*(\d+(?:\.\d+)?)/m.exec(kuyruk);
-  return !!ooze && ooze[1] === "1" && !!sure && Number(sure[1]) > 0;
+  if (!ooze || ooze[1] !== "1" || !sure || !(Number(sure[1]) > 0)) return false;
+  /**
+   * Ayar U1 profilinde HEP açık geliyor — tek renkli baskıda da (ölçüldü: U1 Alt'taki tek kafalı
+   * dosyada `ooze_prevention = 1`). Kafa değişimi yoksa bekleme de yok; dosyayı boşuna indirme.
+   * Orca kullanılan her filamentin miktarını yazar; birden azı sıfırdan büyükse tek kafa demektir.
+   */
+  const degisim = /^;\s*total filament change\s*=\s*(\d+)/m.exec(kuyruk);
+  if (degisim && Number(degisim[1]) === 0) return false;
+  const kullanim = /^;\s*filament used \[mm\]\s*=\s*(.+)$/m.exec(kuyruk);
+  if (kullanim) {
+    const dolu = kullanim[1].split(",").filter((v) => Number(v.trim()) > 0).length;
+    if (dolu <= 1) return false;
+  }
+  return true;
 }
