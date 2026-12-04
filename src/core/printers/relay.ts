@@ -55,6 +55,7 @@ import { vizDurumu } from "./viz-relay";
 import { slotToolColors } from "./tool-colors";
 import { durumOrnegiYaz } from "./durum-ornegi";
 import { makaraEtiketleriniIsle } from "./makara-etiketi-izleyici";
+import { isitmaTelafisiniIzle } from "./isitma-telafisi-izleyici";
 import { anlikDurumAnahtari, yazmaKarari, yazmaIfadeleri, type YazmaKalemi } from "./anlik-durum-yazma";
 import { batchWriteDurumu } from "@/lib/libsql-batch";
 import { nabizDinle, nabizSonAt, startTelefonNabzi } from "./telefon-nabzi";
@@ -328,6 +329,8 @@ async function buildSnapshot(
   // Moonraker
   const st = await getMoonrakerStatusCached(c.host, c.port);
   if (!st.online) return offlineSnap(c);
+  // İptal edilen parça kafa değişiminde beklemesin: ısıtmayı zamanında ver (yalnız gerekirse ağa çıkar).
+  isitmaTelafisiniIzle(c.host, c.port);
   // Makara etiketi: tanımlı etiketli makara takıldıysa rengini/türünü yazıcıya gönder (U1).
   // Beklenmez — yoklamayı yavaşlatmasın; hata kendi içinde yutulur.
   if (st.etiketler?.length) {

@@ -2896,3 +2896,51 @@ export async function moonrakerUnexcludeObject(host: string, port: number, name:
     { timeoutMs: 10_000, failMessage: "Geri alınamadı." },
   );
 }
+
+// ── ÖN ISITMA TELAFİSİ için (bkz. ./isitma-telafisi) ─────────────────────────────────────────
+
+function gcodeYolu(filename: string): string {
+  return `/server/files/gcodes/${filename.split("/").map(encodeURIComponent).join("/")}`;
+}
+
+/** Baskı dosyasının SON `bayt` kadarı (dilimleyici ayarları orada). Okunamazsa boş dizge. */
+export async function moonrakerGcodeKuyrugu(host: string, port: number, filename: string, bayt = 262_144): Promise<string> {
+  const res = await mreq(host, port, gcodeYolu(filename), { headers: { Range: `bytes=-${bayt}` } }, 15_000);
+  if (res.status !== 206 && !res.ok) return "";
+  return res.text();
+}
+
+/**
+ * Baskı dosyasını baştan sona AKIŞ hâlinde oku — dosya bellekte tutulmaz, her parça `parca`ya
+ * verilir. Ölçüldü (4 Ara 2026, U1 Üst, baskı sürerken): 47 MB ≈ 20 sn; baskı etkilenmedi.
+ * Tavan süre dolarsa (dev dosya + zayıf Wi-Fi) hata fırlatır; çağıran sonra yeniden dener.
+ */
+export async function moonrakerGcodeAkisi(
+  host: string, port: number, filename: string, parca: (b: Buffer) => void, tavanMs = 10 * 60_000,
+): Promise<number> {
+  const res = await mreq(host, port, gcodeYolu(filename), undefined, tavanMs);
+  if (!res.ok || !res.body) throw new Error(`dosya okunamadı (HTTP ${res.status})`);
+  const okuyucu = res.body.getReader();
+  let toplam = 0;
+  for (;;) {
+    const { done, value } = await okuyucu.read();
+    if (done) break;
+    if (value?.length) {
+      toplam += value.length;
+      parca(Buffer.from(value.buffer, value.byteOffset, value.byteLength));
+    }
+  }
+  return toplam;
+}
+
+/**
+ * Kafayı ısıt — dosyadaki komutun AYNISI (`M104 S<t> T<n>`), yalnız daha erken. Snapmaker'da
+ * kafa eşlemesi (MAP_TABLE) bu komuta da uygulanır; dosyadaki T numarası ile gönderilir.
+ */
+export async function moonrakerOnIsit(host: string, port: number, kafa: number, sicaklik: number): Promise<void> {
+  if (!Number.isInteger(kafa) || kafa < 0 || kafa > 15) throw new Error("geçersiz kafa");
+  if (!(sicaklik > 0 && sicaklik <= 350)) throw new Error("geçersiz sıcaklık");
+  await moonrakerGcodeScript(host, port, `M104 S${Math.round(sicaklik)} T${kafa}`, {
+    timeoutMs: 10_000, failMessage: "Isıtma gönderilemedi.",
+  });
+}
