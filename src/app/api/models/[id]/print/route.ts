@@ -11,6 +11,7 @@ import { moonrakerUploadAndPrint, moonrakerStartExisting, moonrakerFileSize, moo
 import { yuklenenBoyutOku, yuklenenBoyutYaz } from "@/lib/yuklenen-boyut";
 import { bambuUploadAndPrint, bambuStartExisting, bambuRemoteFileSize, getBambuStatus, getBambuAmsDurumu, bambuRaporBekle, bambuBaslangictaAtla } from "@/core/printers/bambu";
 import { baslatmaKarari, type BaslatmaOncesi } from "@/core/printers/bambu-baslatma";
+import { secilmeyenParcalariBosalt } from "@/core/printers/bambu-bosaltma";
 import { amsKarari } from "@/core/printers/ams-karari";
 import { readModelColors, is3mfSliced, readBambuPrintMeta, readModelMeta } from "@/core/printers/model-colors";
 import { tryAcquirePrintLock, releasePrintLock } from "@/core/printers/print-lock";
@@ -62,6 +63,7 @@ export async function POST(req: NextRequest, { params }: { params: Promise<{ id:
           .filter((x): x is string => typeof x === "string" && x.length > 0 && x.length <= 300)
           .slice(0, 300)
       : [];
+    const atlaIdleri = skipParts.map(Number).filter((n) => Number.isInteger(n) && n > 0);
 
     const mf = await prisma.productModelFile.findUnique({ where: { id } });
     if (!mf) return NextResponse.json({ error: "Model dosyası bulunamadı" }, { status: 404 });
@@ -139,7 +141,9 @@ export async function POST(req: NextRequest, { params }: { params: Promise<{ id:
           // ── 0) YAZICIDA HAZIR MI? — kimlik: ada gömülü içerik-MD5 + bayt-bayt boyut eşleşmesi.
           // Bambu'da payload metası (sliced/colors/plate) da DB'de hazır olmalı; eksikse normal yol
           // (ilk baskı doldurur, sonrakiler atlar). Probe hatası = sessizce normal yola düş.
-          if (mf.contentMd5 && mf.sizeBytes > 0 && (!isBambu || (mf.sliced === true && mf.colorsJson && mf.plateJson))) {
+          // Bambu'da seçilmeyen parça varsa yazıcıdaki dosya kullanılmaz: o parçaların filamenti
+          // kaldırılmış bir kopya gönderilir (aşağıda, bambu-bosaltma).
+          if (mf.contentMd5 && mf.sizeBytes > 0 && (!isBambu || (mf.sliced === true && mf.colorsJson && mf.plateJson && !atlaIdleri.length))) {
             try {
               const upName = buildSignedUploadName(mf.originalName, mf.contentMd5);
               if (isBambu) {
@@ -296,7 +300,21 @@ export async function POST(req: NextRequest, { params }: { params: Promise<{ id:
                 bambuMapping = [...bambuMapping];
                 while (bambuMapping.length < plate.filamentCount) bambuMapping.push(-1);
               }
-              const r = await bambuUploadAndPrint(printer.host, printer.accessCode!, printer.serial!, buf, upName, {
+              // SEÇİLMEYEN PARÇALAR: atlama komutu ancak ilk katman başlayınca uygulanıyor; o ana kadar
+              // basılmasınlar diye dosyada filamentleri kaldırılır. Olmazsa özgün dosya gider.
+              // Ad ÖZGÜN kalır (U1'deki gibi): adın içerik imzası basılan işi modele eşliyor, değişirse
+              // kartta önizleme ve "Parça seç" kaybolur. Sonraki normal baskı yazıcıdaki bu kopyayı
+              // boyutundan tanıyıp kullanmaz (yukarıdaki "yazıcıda hazır" denetimi) — boyut tesadüfen
+              // aynı çıkarsa kopya hiç kullanılmaz.
+              let gidecek = buf;
+              if (atlaIdleri.length) {
+                send({ stage: "pack", pct: null });
+                const bos = await secilmeyenParcalariBosalt(buf, plate.plateParam || "Metadata/plate_1.gcode", atlaIdleri)
+                  .catch(() => null);
+                if (bos && bos.veri.length !== buf.length) gidecek = bos.veri;
+                send({ stage: "upload", pct: 0 });
+              }
+              const r = await bambuUploadAndPrint(printer.host, printer.accessCode!, printer.serial!, gidecek, upName, {
                 amsMapping: bambuMapping, useAms: useAmsEtkin, plateParam: plate.plateParam ?? undefined, prefs,
                 onProgress: (pct) => send({ stage: "upload", pct }),
               });
@@ -387,8 +405,7 @@ export async function POST(req: NextRequest, { params }: { params: Promise<{ id:
               // Ret görülmedi, yalnız gecikti: yazıcı birazdan bu işe başlarsa seçilmeyen parçalar yine
               // atlansın. Sıra yalnız AYNI ad yazıcıda çalışırken kurulur; iş hiç başlamazsa iz bırakmaz.
               if (skipParts.length) {
-                const ids = skipParts.map(Number).filter((n) => Number.isInteger(n) && n > 0);
-                void bambuBaslangictaAtla(printer.host, printer.accessCode!, printer.serial!, ids, {
+                void bambuBaslangictaAtla(printer.host, printer.accessCode!, printer.serial!, atlaIdleri, {
                   isAdi: matchFilename, onceki: bambuOnceki, kesinAd: true,
                 }).catch(() => { /* kullanıcı karttan elle iptal edebilir */ });
               }
@@ -402,8 +419,7 @@ export async function POST(req: NextRequest, { params }: { params: Promise<{ id:
             const tumuOlmadi = "Baskı başladı ama seçtiğin parçalar iptal edilemedi — karttaki “Parça seç” ile iptal edebilirsin.";
             try {
               if (isBambu) {
-                const ids = skipParts.map(Number).filter((n) => Number.isInteger(n) && n > 0);
-                const r = await bambuBaslangictaAtla(printer.host, printer.accessCode!, printer.serial!, ids, {
+                const r = await bambuBaslangictaAtla(printer.host, printer.accessCode!, printer.serial!, atlaIdleri, {
                   isAdi: matchFilename,
                   onceki: bambuOnceki,
                   onBekle: () => send({ stage: "parts" }),
