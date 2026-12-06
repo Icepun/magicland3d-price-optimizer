@@ -46,9 +46,31 @@ jobs:
       - uses: actions/setup-node@v6
         with:
           node-version: 22
-          cache: npm
-      - run: npm ci
-      - run: npm run build
+      # HIZ: `npm ci` (~2 dk) ve Next derlemesi onbellekten beslenir. Onbellegi ana dal DOLDURUR
+      # (derleme-onbellegi.yml): GitHub her etiketin onbellegini ayri tutuyor, bir yayinin kaydettigi
+      # onbellegi sonraki yayin GOREMIYORDU (her yayin 385 MB npm onbellegini bosuna yeniden yaziyordu).
+      # Burada yalniz OKUNUR; kilit dosyasi degistiyse ve ana dal henuz doldurmadiysa npm ci calisir.
+      - name: Restore node_modules
+        id: nm
+        uses: actions/cache/restore@v4
+        with:
+          path: node_modules
+          key: nm-${{ runner.os }}-${{ runner.arch }}-node22-${{ hashFiles('package-lock.json') }}
+      - if: steps.nm.outputs.cache-hit != 'true'
+        run: npm ci
+      # Next'in derleme onbellegi (webpack): ana dalin en son kaydi. Bozuk onbellek derlemeyi
+      # dusurebiliyor (yerelde "WasmHash" hatasi goruldu) -> duserse silip bir kez onbelleksiz derle.
+      - name: Restore Next build cache
+        uses: actions/cache/restore@v4
+        with:
+          path: .next/cache
+          key: next-${{ runner.os }}-${{ hashFiles('package-lock.json') }}-${{ github.sha }}
+          restore-keys: |
+            next-${{ runner.os }}-${{ hashFiles('package-lock.json') }}-
+            next-${{ runner.os }}-
+      - name: Build
+        shell: bash
+        run: npm run build || { echo "Derleme onbellekle dustu, onbelleksiz yeniden deneniyor"; rm -rf .next/cache; npm run build; }
       # electron-builder, self-signed sertifikayi "trusted degil" diye reddedip ad-hoc'a
       # dusuyordu. Burada ozel bir keychain'e import edip kod imzalama icin TRUSTED
       # yapiyoruz; boylece `security find-identity -v -p codesigning` gecerli sayiyor.
@@ -114,9 +136,26 @@ jobs:
       - uses: actions/setup-node@v6
         with:
           node-version: 22
-          cache: npm
-      - run: npm ci
-      - run: npm run build
+      # node_modules + Next onbellegi: gerekce macOS isinde.
+      - name: Restore node_modules
+        id: nm
+        uses: actions/cache/restore@v4
+        with:
+          path: node_modules
+          key: nm-${{ runner.os }}-${{ runner.arch }}-node22-${{ hashFiles('package-lock.json') }}
+      - if: steps.nm.outputs.cache-hit != 'true'
+        run: npm ci
+      - name: Restore Next build cache
+        uses: actions/cache/restore@v4
+        with:
+          path: .next/cache
+          key: next-${{ runner.os }}-${{ hashFiles('package-lock.json') }}-${{ github.sha }}
+          restore-keys: |
+            next-${{ runner.os }}-${{ hashFiles('package-lock.json') }}-
+            next-${{ runner.os }}-
+      - name: Build
+        shell: bash
+        run: npm run build || { echo "Derleme onbellekle dustu, onbelleksiz yeniden deneniyor"; rm -rf .next/cache; npm run build; }
       # electron-builder her calismada kendi ikililerini (winCodeSign, nsis, nsis-resources)
       # github.com/.../releases/download adresinden cekiyor ve bu adres kesintili: 12 Agu 2026'da
       # UC AYRI derleme "EOF" ile dustu. Onbellek dolduktan sonra indirme hic yapilmaz.

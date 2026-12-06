@@ -1,0 +1,66 @@
+name: Derleme onbellegi
+
+# Yayin (release.yml) etiketle calisir ve GitHub her etiketin onbellegini AYRI tutar: bir yayinin
+# kaydettigi onbellegi sonraki yayin goremez. Etiket calismalari yalniz ANA DALIN onbellegini
+# okuyabildigi icin node_modules ve Next derleme onbellegi burada, ana dala her gonderimde
+# doldurulur. Yayin isleri bunlari yalniz okur (npm ci ~2 dk ve derlemenin bir kismi atlanir).
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: derleme-onbellegi
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  DATABASE_URL: "file:./prisma/dev.db"
+
+jobs:
+  doldur:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 22
+      # Anahtar release.yml ile BIREBIR ayni olmali.
+      - name: Restore node_modules
+        id: nm
+        uses: actions/cache/restore@v4
+        with:
+          path: node_modules
+          key: nm-${{ runner.os }}-${{ runner.arch }}-node22-${{ hashFiles('package-lock.json') }}
+      - if: steps.nm.outputs.cache-hit != 'true'
+        run: npm ci
+      # npm ci'nin HEMEN ardindan kaydedilir (derleme node_modules'a dokunmadan once).
+      - if: steps.nm.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: node_modules
+          key: ${{ steps.nm.outputs.cache-primary-key }}
+      - name: Restore Next build cache
+        id: next
+        uses: actions/cache/restore@v4
+        with:
+          path: .next/cache
+          key: next-${{ runner.os }}-${{ hashFiles('package-lock.json') }}-${{ github.sha }}
+          restore-keys: |
+            next-${{ runner.os }}-${{ hashFiles('package-lock.json') }}-
+            next-${{ runner.os }}-
+      - name: Build
+        shell: bash
+        run: npm run build || { echo "Derleme onbellekle dustu, onbelleksiz yeniden deneniyor"; rm -rf .next/cache; npm run build; }
+      - name: Save Next build cache
+        if: steps.next.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: .next/cache
+          key: next-${{ runner.os }}-${{ hashFiles('package-lock.json') }}-${{ github.sha }}
