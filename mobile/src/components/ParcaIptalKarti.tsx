@@ -13,7 +13,7 @@ import { color, radius, space } from "@/theme/tokens";
  * yazıyor); ham ad gösterilmez. Dokunmak SEÇER, iptal ayrı bir onaydan geçer. Son kalan parça
  * iptal edilemez (yazıcı boşa çalışırdı — o durumda baskıyı iptal etmek gerekir).
  *
- * Bambu: duraklatılmışken istenen iptal "devam edince" uygulanır (sarı, kesik çizgi); yazıcı
+ * Bambu: yazıcı basmıyorken istenen iptal sırada bekler (sarı), basmaya geçince gider; yazıcı
  * iptal edilen parçayı basmaya devam ederse parça "atlanmadı" olur (kırmızı).
  */
 export function ParcaIptalKarti({
@@ -27,7 +27,7 @@ export function ParcaIptalKarti({
 }: {
   parcalar: YaziciParca[];
   iptaller: string[];
-  /** Baskı devam edince iptal edilecek parçalar. */
+  /** Yazıcı basmaya geçince iptal edilecek parçalar. */
   bekleyenler?: string[];
   /** Yazıcının atlamadığı (basmaya devam ettiği) parçalar. */
   atlanmayanlar?: string[];
@@ -147,7 +147,7 @@ export function ParcaIptalKarti({
         {[...parcalar].sort((a, b) => a.no - b.no).map((p) => {
           const d = durumu(p.ad);
           const etiket =
-            d === "atlanmadi" ? "atlanmadı" : d === "bekliyor" ? "devam edince iptal" : d === "iptal" ? "iptal" : p.ad === basilan ? "basılıyor" : null;
+            d === "atlanmadi" ? "atlanmadı" : d === "bekliyor" ? "iptal sırada" : d === "iptal" ? "iptal" : p.ad === basilan ? "basılıyor" : null;
           return (
             <Chip
               key={p.ad}
@@ -164,14 +164,14 @@ export function ParcaIptalKarti({
       {atlanmayanNo ? (
         <FadeInView>
           <Txt v="small" tone="bad">
-            {atlanmayanNo} parça atlanmadı. Yazıcı basmaya devam ediyor.
+            {atlanmayanNo} parça atlanmadı. Yazıcı basmaya devam ediyor; bu baskıda yeniden iptal edilemez.
           </Txt>
         </FadeInView>
       ) : null}
       {bekleyenNo ? (
         <FadeInView>
           <Txt v="small" tone="warn">
-            Baskı devam edince {bekleyenNo} parça iptal edilecek.
+            {bekleyenNo} parça, yazıcı basmaya geçince iptal edilecek.
           </Txt>
         </FadeInView>
       ) : null}

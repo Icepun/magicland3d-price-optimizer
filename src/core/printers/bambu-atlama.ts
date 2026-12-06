@@ -1,13 +1,21 @@
 /**
  * BAMBU PARÇA ATLAMA — iki koruma (saf mantık; ağ yok, MQTT yok).
  *
- * 1) DURAKLATILMIŞKEN İSTENEN ATLAMA BEKLETİLİR. Ölçüldü (6 Ara 2026, A2L fw 01.01.05): baskı
- *    duraklatılmışken gönderilen `skip_objects` raporun `s_obj` alanına yazıldı ama devam edince
- *    parça her katmanda basılmaya devam etti. Aynı hata H2C'de de bildirilmiş (BambuStudio#10413:
- *    "pause → skip → resume" sonrası parça basılıyor, uygulama atlandı diyor). Baskı SÜRERKEN
- *    gönderilen atlama ise tüm yazıcılarda çalışıyor. Bu yüzden PAUSE'da komut gönderilmez;
- *    istek tutulur, yazıcı yeniden RUNNING olup birkaç saniye geçince gönderilir. Aynı listeyi
- *    tekrar göndermek işe yaramıyor (kimlik zaten `s_obj`'da → yazıcı için değişiklik yok).
+ * 1) ATLAMA YALNIZ YAZICI GERÇEKTEN BASARKEN GÖNDERİLİR; öncesinde istek SIRADA tutulur.
+ *    Ölçüldü (6 Ara 2026): A2L'de duraklatılmışken, A1 Eski'de baskı başında (gcode_state RUNNING
+ *    ama yazıcı hâlâ ısınma/tesviye/temizlik aşamasında, `stg_cur` ≠ 0) gönderilen `skip_objects`
+ *    raporun `s_obj` alanına yazıldı, uygulama "iptal edildi" dedi, ama parça basıldı. Aynı hata
+ *    H2C'de de bildirilmiş (BambuStudio#10413). Baskı SÜRERKEN gönderilen atlama ise çalışıyor.
+ *    Bu yüzden komut ancak RUNNING + hazırlık aşaması yok (`stg_cur` 0) + ilk katman başlamış
+ *    durum birkaç saniye sürünce gider: baskı başında, duraklatmadan sonra, filament değişiminde
+ *    istek bekler.
+ *    TEK ŞANS: listesinde zaten olan kimliği yazıcı yeniden UYGULAMIYOR. Ölçüldü (6 Ara 2026, A2L):
+ *    `s_obj`'da olup basılan 1026, baskı sürerken Bambu Studio biçimiyle (yalnız o kimlik, QoS 1,
+ *    yeni sıra no) yeniden gönderildi → yanıt `result: "success"`, ama 2 katman sonra hâlâ
+ *    basılıyordu. Yani "atlanmadı" çıkan parça o baskıda bir daha iptal edilemez; ilk gönderim
+ *    doğru anda olmalı.
+ *    Gönderim Bambu Studio'nunkiyle aynı: yalnız YENİ kimlikler, her komut kendi sıra numarasıyla;
+ *    yazıcının yanıtı (`result`) okunur, "success" değilse parça "atlanmadı" sayılır.
  *
  * 2) "ATLANDI" SÖZÜ KANITLANIR. `s_obj` yankısı başarı kanıtı değil. Yazıcının raporu
  *    `mc_print_line_number` (işlenen gcode satırı, 1 tabanlı, plaka gcode'unda) taşıyor; ~20-60 sn'de
@@ -118,9 +126,29 @@ export function parcaBlogunda(d: SatirDizini, id: number, satir: number): boolea
 
 // ── Atlama durumu (yazıcı başına) ────────────────────────────────────────────────────────────
 
-/** Yazıcı RUNNING'e döndükten sonra bekletilen atlamayı göndermeden önce geçecek süre. */
-export const DEVAM_BEKLEME_MS = 10_000;
-/** Gönderilen atlama `s_obj`'da görünmezse yeniden deneme aralığı. */
+/**
+ * Yazıcı ŞU AN gerçekten parça mı basıyor? RUNNING, hazırlık aşaması yok (`stg_cur` 0 ya da aşama
+ * bilgisi yok: alan yok / -1 / 255) ve ilk katman başlamış (`layer_num` ≥ 1, alan varsa).
+ * Isınma (2), tesviye (1), temizlik (14), filament değişimi (4)… sırasında false — o anda
+ * gönderilen atlama yazıcıda kayboluyor.
+ */
+export function yazdiriyorMu(print: Record<string, unknown>): boolean {
+  const durum = typeof print.gcode_state === "string" ? print.gcode_state.toUpperCase() : "";
+  if (durum !== "RUNNING") return false;
+  if (print.stg_cur != null) {
+    const asama = Number(print.stg_cur);
+    if (Number.isFinite(asama) && asama > 0 && asama !== 255) return false;
+  }
+  if (print.layer_num != null) {
+    const katman = Number(print.layer_num);
+    if (Number.isFinite(katman) && katman < 1) return false;
+  }
+  return true;
+}
+
+/** Yazıcı basmaya geçtikten (başlangıç hazırlığı bitince / devam edince) sonra beklenen süre. */
+export const GONDERME_BEKLEME_MS = 3_000;
+/** Gönderilen atlama onaylanmazsa yeniden deneme aralığı. */
 export const YENIDEN_DENEME_MS = 20_000;
 export const AZAMI_DENEME = 3;
 /** Atlamadan kaç katman sonrası "artık atlanmış olmalı" sayılır (wiki: geçerli katman bitince). */
@@ -128,13 +156,20 @@ export const ESIK_KATMAN = 2;
 /** "Atlanmadı" demek için gereken, eşikten sonra parçanın bloğunda görülen ayrı satır sayısı. */
 export const GEREKEN_ISABET = 2;
 
+export interface BekleyenAtlama {
+  deneme: number;
+  sonDeneme: number;
+}
+
 export interface AtlamaDurumu {
   /** Hangi işe ait (subtask_name). İş değişince her şey sıfırlanır. */
   is: string | null;
-  /** Duraklatılmışken istenen, devam edince gönderilecek parçalar. */
-  bekleyen: Map<number, { deneme: number; sonDeneme: number }>;
-  /** Yazıcının kesintisiz RUNNING olduğu andan beri (bekletilen atlama için). */
+  /** İstenen ama henüz yazıcıya gitmemiş / onaylanmamış atlamalar. */
+  bekleyen: Map<number, BekleyenAtlama>;
+  /** Yazıcının kesintisiz "gerçekten basıyor" olduğu andan beri (bkz. yazdiriyorMu). */
   calismaBasi: number | null;
+  /** Gönderilen komutlar: sıra no → kimlikler (yazıcının yanıtını eşlemek için). */
+  gonderimler: Map<string, number[]>;
   /** Atlanmış görünen parçaların denetimi: eşik satırı + eşikten sonra bloğunda görülen satırlar. */
   izlenen: Map<number, { esik: number; isabetler: number[] }>;
   /** Yazıcının atlamadığı (ya da hiç kabul etmediği) parçalar. */
@@ -148,14 +183,15 @@ export interface AtlamaDurumu {
 
 export function yeniAtlamaDurumu(): AtlamaDurumu {
   return {
-    is: null, bekleyen: new Map(), calismaBasi: null, izlenen: new Map(), atlanmayan: new Set(),
-    bildirilen: new Set(), dizin: null, dizinIs: null, sonSatir: null,
+    is: null, bekleyen: new Map(), calismaBasi: null, gonderimler: new Map(), izlenen: new Map(),
+    atlanmayan: new Set(), bildirilen: new Set(), dizin: null, dizinIs: null, sonSatir: null,
   };
 }
 
 function sifirla(d: AtlamaDurumu): void {
   d.bekleyen.clear();
   d.calismaBasi = null;
+  d.gonderimler.clear();
   d.izlenen.clear();
   d.atlanmayan.clear();
   d.bildirilen.clear();
@@ -169,6 +205,8 @@ export interface AtlamaRaporu {
   is: string | null;
   /** gcode_state (RUNNING, PAUSE, FINISH…). */
   durum: string | null;
+  /** Yazıcı şu an gerçekten basıyor mu (bkz. yazdiriyorMu). */
+  yazdiriyor: boolean;
   /** mc_print_line_number. */
   satir: number | null;
   /** s_obj — yazıcının atlandı dediği parçalar. */
@@ -178,8 +216,9 @@ export interface AtlamaRaporu {
 const BITTI: readonly string[] = ["FINISH", "FAILED", "IDLE"];
 
 /**
- * Her raporda çağrılır. Dönüş: yazıcıya ŞİMDİ gönderilmesi gereken TAM atlama listesi (yoksa null).
- * Liste birikimlidir (`s_obj` + bekleyenler) — yazıcı listeyi toptan yorumluyor.
+ * Her raporda çağrılır. Dönüş: yazıcıya ŞİMDİ gönderilmesi gereken kimlikler (yoksa null). Yalnız
+ * yeni istenenler gider (Bambu Studio gibi) — yazıcının listesindekiler yeniden gönderilmez.
+ * Gönderen, komutu yolladıktan sonra `atlamaGonderildi(d, sira, kimlikler)` çağırır.
  */
 export function atlamaRaporuIsle(d: AtlamaDurumu, r: AtlamaRaporu, simdi: number): number[] | null {
   const durum = (r.durum ?? "").toUpperCase();
@@ -194,16 +233,16 @@ export function atlamaRaporuIsle(d: AtlamaDurumu, r: AtlamaRaporu, simdi: number
     d.is = r.is;
   }
 
-  // 1) Bekletilen atlama: yazıcı kabul ettiyse (s_obj'da) bekleyenden düş → denetime geçer.
+  // 1) Bekleyen atlama: yazıcı kabul ettiyse (s_obj'da) bekleyenden düş → denetime geçer.
   for (const id of [...d.bekleyen.keys()]) if (r.sObj.includes(id)) d.bekleyen.delete(id);
-  if (durum === "RUNNING") {
+  if (r.yazdiriyor) {
     if (d.calismaBasi == null) d.calismaBasi = simdi;
   } else {
     d.calismaBasi = null;
   }
   let gonder: number[] | null = null;
-  if (d.bekleyen.size && durum === "RUNNING" && d.calismaBasi != null && simdi - d.calismaBasi >= DEVAM_BEKLEME_MS) {
-    let gidecek = false;
+  if (d.bekleyen.size && r.yazdiriyor && d.calismaBasi != null && simdi - d.calismaBasi >= GONDERME_BEKLEME_MS) {
+    const gidecek: number[] = [];
     for (const [id, b] of [...d.bekleyen]) {
       if (b.sonDeneme && simdi - b.sonDeneme < YENIDEN_DENEME_MS) continue;
       if (b.deneme >= AZAMI_DENEME) {
@@ -213,9 +252,9 @@ export function atlamaRaporuIsle(d: AtlamaDurumu, r: AtlamaRaporu, simdi: number
       }
       b.deneme++;
       b.sonDeneme = simdi;
-      gidecek = true;
+      gidecek.push(id);
     }
-    if (gidecek) gonder = [...new Set([...r.sObj, ...d.bekleyen.keys()])];
+    if (gidecek.length) gonder = gidecek;
   }
 
   // 2) Denetim: atlanmış görünen parça hâlâ basılıyor mu?
@@ -237,29 +276,53 @@ export function atlamaRaporuIsle(d: AtlamaDurumu, r: AtlamaRaporu, simdi: number
   return gonder;
 }
 
-/** Duraklatılmışken gelen atlama isteğini sıraya koy. */
-export function atlamaBeklet(d: AtlamaDurumu, is: string | null, ids: number[]): void {
+/**
+ * Atlama isteğini sıraya koy — gönderme kararı tek yerde, `atlamaRaporuIsle`de. `sObj`: yazıcının
+ * şu anki listesi; listedeki kimlik sıraya GİRMEZ (yazıcı onu yeniden uygulamıyor — bkz. üstteki
+ * "TEK ŞANS"). Dönüş: sıraya giren kimlikler.
+ */
+export function atlamaBeklet(d: AtlamaDurumu, is: string | null, ids: number[], sObj: number[] = []): number[] {
   if (is && is !== d.is) {
     sifirla(d);
     d.is = is;
   }
+  const sirada: number[] = [];
   for (const id of ids) {
+    if (sObj.includes(id) || d.atlanmayan.has(id)) continue;
     if (!d.bekleyen.has(id)) d.bekleyen.set(id, { deneme: 0, sonDeneme: 0 });
-    d.atlanmayan.delete(id);
+    sirada.push(id);
   }
+  return sirada;
 }
 
-/** Baskı sürerken gönderilen atlama — bekleyende aynı parça varsa artık beklemesine gerek yok. */
-export function atlamaGonderildi(d: AtlamaDurumu, ids: number[]): void {
-  for (const id of ids) d.bekleyen.delete(id);
+/** Komut yazıcıya gitti — yanıtı bu sıra numarasıyla eşlenecek. */
+export function atlamaGonderildi(d: AtlamaDurumu, sira: string, ids: number[]): void {
+  d.gonderimler.set(sira, ids);
+  // Yanıtsız kalan eski kayıtlar birikmesin (yazıcı her komuta yanıt vermeyebilir).
+  if (d.gonderimler.size > 20) d.gonderimler.delete(d.gonderimler.keys().next().value!);
+}
+
+/**
+ * Yazıcının `skip_objects` yanıtı. "success" değilse parçalar atlanmadı sayılır ("success" tek
+ * başına kanıt değil — kabul `s_obj`'dan, uygulama satır denetiminden anlaşılır).
+ */
+export function atlamaYaniti(d: AtlamaDurumu, sira: string, basarili: boolean): void {
+  const ids = d.gonderimler.get(sira);
+  if (!ids) return;
+  d.gonderimler.delete(sira);
+  if (basarili) return;
+  for (const id of ids) {
+    d.bekleyen.delete(id);
+    d.atlanmayan.add(id);
+  }
 }
 
 export interface AtlamaGorunumu {
   /** Yazıcının atladığı (kanıt aksini söylemedikçe). */
   atlanan: number[];
-  /** Baskı devam edince atlanacak. */
+  /** Sırada: yazıcı basmaya geçince (ya da onaylayınca) atlanacak. */
   bekleyen: number[];
-  /** Yazıcı atlamadı — basmaya devam ediyor ya da komutu hiç almadı. */
+  /** Yazıcı atlamadı — basmaya devam ediyor ya da komutu reddetti. */
   atlanmayan: number[];
 }
 

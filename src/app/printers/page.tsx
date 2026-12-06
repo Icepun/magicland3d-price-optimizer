@@ -1678,14 +1678,29 @@ function PrinterCardInner({
                   basiyor: isPrinting || isPaused,
                   parcaVar: !!printer.parts,
                 });
+                // Sıradaki (yazıcı basmaya geçince gidecek) ve yazıcının atlamadığı iptaller düğmede de görünsün.
+                const siradaki = printer.parts?.pending?.length ?? 0;
+                const atlanmayan = printer.parts?.failed?.length ?? 0;
                 return (
                   <Button
                     size="sm" variant="outline" className={cn("h-7 gap-1 text-xs", KART_DUGME)}
                     disabled={busy || !pd.acik}
-                    title={pd.ipucu}
+                    title={atlanmayan ? `${atlanmayan} parça atlanmadı` : siradaki ? `${siradaki} parça iptal sırada` : pd.ipucu}
                     onClick={() => pd.acik && setPartPicker(true)}
                   >
                     <Scissors className="h-3.5 w-3.5" /> Parça seç
+                    {atlanmayan > 0 ? (
+                      <span className="ml-0.5 inline-flex items-center gap-0.5 rounded-full bg-destructive/15 px-1.5 text-[10px] font-semibold text-destructive motion-safe:animate-in motion-safe:fade-in motion-safe:zoom-in-75 duration-300">
+                        <AlertTriangle className="h-2.5 w-2.5" />{atlanmayan}
+                      </span>
+                    ) : siradaki > 0 ? (
+                      <span
+                        className="ml-0.5 inline-flex items-center gap-0.5 rounded-full px-1.5 text-[10px] font-semibold motion-safe:animate-in motion-safe:fade-in motion-safe:zoom-in-75 duration-300"
+                        style={{ color: "var(--status-paused)", backgroundColor: "var(--status-paused-soft)" }}
+                      >
+                        <Clock className="h-2.5 w-2.5 motion-safe:animate-pulse" />{siradaki}
+                      </span>
+                    ) : null}
                   </Button>
                 );
               })()}

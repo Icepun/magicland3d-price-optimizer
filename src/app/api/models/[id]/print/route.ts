@@ -392,6 +392,7 @@ export async function POST(req: NextRequest, { params }: { params: Promise<{ id:
               if (isBambu) {
                 const ids = skipParts.map(Number).filter((n) => Number.isInteger(n) && n > 0);
                 const r = await bambuBaslangictaAtla(printer.host, printer.accessCode!, printer.serial!, ids, {
+                  isAdi: matchFilename,
                   onBekle: () => send({ stage: "parts" }),
                 });
                 if (!r.ok) send({ stage: "warn", message: tumuOlmadi });

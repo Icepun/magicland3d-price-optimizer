@@ -1,15 +1,16 @@
 /**
- * Bambu parça atlama — duraklatılmışken bekletme + "gerçekten atlandı mı" denetimi.
+ * Bambu parça atlama — yazıcı gerçekten basmıyorken bekletme + "gerçekten atlandı mı" denetimi.
  *
- * NEDEN VARLAR (6 Ara 2026, A2L): baskı duraklatılmışken iptal edilen parça yazıcının `s_obj`
- * listesine girdi, uygulama "iptal edildi" dedi, ama devam edince parça her katmanda basılmaya
- * devam etti. Kanıt yazıcının raporundaki `mc_print_line_number`: satır parçanın bloğunun içindeydi.
+ * NEDEN VARLAR (6 Ara 2026): A2L'de duraklatılmışken, A1 Eski'de baskı başı hazırlığında (RUNNING
+ * ama stg_cur ≠ 0) iptal edilen parça yazıcının `s_obj` listesine girdi, uygulama "iptal edildi"
+ * dedi, ama parça basıldı. Kanıt yazıcının raporundaki `mc_print_line_number`: satır parçanın
+ * bloğunun içindeydi. Listedeki parçayı yeniden göndermek de işe yaramadı (yanıt "success").
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
-  AZAMI_DENEME, DEVAM_BEKLEME_MS, YENIDEN_DENEME_MS,
-  atlamaBeklet, atlamaGorunumu, atlamaRaporuIsle, dizinGerekli, parcaBlogunda, satirDiziniCikar,
-  sonrakiKatmanBasi, yeniAtlamaDurumu, type AtlamaDurumu, type SatirDizini,
+  AZAMI_DENEME, GONDERME_BEKLEME_MS, YENIDEN_DENEME_MS,
+  atlamaBeklet, atlamaGonderildi, atlamaGorunumu, atlamaRaporuIsle, atlamaYaniti, dizinGerekli, parcaBlogunda,
+  satirDiziniCikar, sonrakiKatmanBasi, yazdiriyorMu, yeniAtlamaDurumu, type AtlamaDurumu, type SatirDizini,
 } from "./bambu-atlama";
 
 // ── Sahte MQTT (bambu.ts bütünleşik testleri için) ────────────────────────────────────────────
@@ -41,7 +42,7 @@ vi.mock("mqtt", () => ({
 
 import {
   ATLANMADI_UYARISI, bambuAtlamaDiziniGerekli, bambuAtlamaDiziniVer, bambuAtlamaGorunumu,
-  bambuAtlanmayanBildirimleri, bambuSkipObjects, dropBambuConns, getBambuStatus,
+  bambuAtlanmayanBildirimleri, bambuBaslangictaAtla, bambuSkipObjects, dropBambuConns, getBambuStatus,
 } from "./bambu";
 
 /** Bambu biçiminde küçük bir plaka gcode'u: her katmanda her parça için bir blok. */
@@ -104,42 +105,74 @@ describe("satır dizini", () => {
   });
 });
 
-describe("atlama mantığı (saf)", () => {
-  const T0 = 1_000_000;
-  const rapor = (o: Partial<{ is: string; durum: string; satir: number | null; sObj: number[] }> = {}) => ({
-    is: o.is ?? "is.3mf", durum: o.durum ?? "RUNNING", satir: o.satir ?? null, sObj: o.sObj ?? [],
+describe("yazıcı gerçekten basıyor mu", () => {
+  it("RUNNING tek başına yetmez: hazırlık aşaması ve ilk katman öncesi basmıyor sayılır", () => {
+    // 6 Ara 2026, A1 Eski: RUNNING ama stg_cur 2 (ısınma) iken giden atlama uygulanmadı.
+    expect(yazdiriyorMu({ gcode_state: "RUNNING", stg_cur: 2, layer_num: 0 })).toBe(false);
+    expect(yazdiriyorMu({ gcode_state: "RUNNING", stg_cur: 1, layer_num: 0 })).toBe(false); // tesviye
+    expect(yazdiriyorMu({ gcode_state: "RUNNING", stg_cur: 0, layer_num: 0 })).toBe(false); // ilk katmandan önce
+    expect(yazdiriyorMu({ gcode_state: "RUNNING", stg_cur: 4, layer_num: 30 })).toBe(false); // filament değişimi
+    expect(yazdiriyorMu({ gcode_state: "PAUSE", stg_cur: 0, layer_num: 30 })).toBe(false);
+    expect(yazdiriyorMu({ gcode_state: "PREPARE" })).toBe(false);
   });
 
-  it("DURAKLATILMIŞKEN istenen atlama gönderilmez; devam edip 10 sn geçince gönderilir", () => {
+  it("ilk katman başladı ve aşama yok → basıyor; aşama bilgisi olmayan yazılım da basıyor sayılır", () => {
+    expect(yazdiriyorMu({ gcode_state: "RUNNING", stg_cur: 0, layer_num: 1 })).toBe(true);
+    expect(yazdiriyorMu({ gcode_state: "running", stg_cur: 255, layer_num: 12 })).toBe(true);
+    expect(yazdiriyorMu({ gcode_state: "RUNNING", stg_cur: -1, layer_num: 12 })).toBe(true);
+    expect(yazdiriyorMu({ gcode_state: "RUNNING" })).toBe(true);
+  });
+});
+
+describe("atlama mantığı (saf)", () => {
+  const T0 = 1_000_000;
+  const rapor = (o: Partial<{ is: string; durum: string; yazdiriyor: boolean; satir: number | null; sObj: number[] }> = {}) => ({
+    is: o.is ?? "is.3mf", durum: o.durum ?? "RUNNING", yazdiriyor: o.yazdiriyor ?? (o.durum ?? "RUNNING") === "RUNNING",
+    satir: o.satir ?? null, sObj: o.sObj ?? [],
+  });
+
+  it("DURAKLATILMIŞKEN istenen atlama gönderilmez; devam edip birkaç sn basınca YALNIZ yeni kimlik gider", () => {
     const d = yeniAtlamaDurumu();
     atlamaRaporuIsle(d, rapor({ durum: "PAUSE" }), T0);
-    atlamaBeklet(d, "is.3mf", [1026]);
+    expect(atlamaBeklet(d, "is.3mf", [1026], [803])).toEqual([1026]);
     expect(atlamaRaporuIsle(d, rapor({ durum: "PAUSE" }), T0 + 60_000)).toBeNull();
-    expect(atlamaRaporuIsle(d, rapor(), T0 + 61_000)).toBeNull(); // RUNNING'e yeni geçti
-    expect(atlamaRaporuIsle(d, rapor({ sObj: [803] }), T0 + 61_000 + DEVAM_BEKLEME_MS - 1)).toBeNull();
-    // Liste BİRİKİMLİ: önceden atlanan 803 de gider.
-    expect(atlamaRaporuIsle(d, rapor({ sObj: [803] }), T0 + 61_000 + DEVAM_BEKLEME_MS)).toEqual([803, 1026]);
+    expect(atlamaRaporuIsle(d, rapor(), T0 + 61_000)).toBeNull(); // basmaya yeni geçti
+    expect(atlamaRaporuIsle(d, rapor({ sObj: [803] }), T0 + 61_000 + GONDERME_BEKLEME_MS - 1)).toBeNull();
+    // Bambu Studio gibi: önceden atlanan 803 yeniden gönderilmez.
+    expect(atlamaRaporuIsle(d, rapor({ sObj: [803] }), T0 + 61_000 + GONDERME_BEKLEME_MS)).toEqual([1026]);
     expect(atlamaGorunumu(d, [803]).bekleyen).toEqual([1026]);
     // Yazıcı kabul etti → bekleyen boşalır, atlanan olur.
     expect(atlamaRaporuIsle(d, rapor({ sObj: [803, 1026] }), T0 + 75_000)).toBeNull();
     expect(atlamaGorunumu(d, [803, 1026])).toEqual({ atlanan: [803, 1026], bekleyen: [], atlanmayan: [] });
   });
 
-  it("devamdan sonra kısa süre yine duraklarsa sayaç baştan başlar", () => {
+  it("BAŞLANGIÇTA seçilmeyen parça: hazırlık boyunca (RUNNING ama basmıyor) gönderilmez, ilk katmanda gider", () => {
+    const d = yeniAtlamaDurumu();
+    atlamaRaporuIsle(d, rapor({ yazdiriyor: false }), T0); // RUNNING, stg_cur 2
+    atlamaBeklet(d, "is.3mf", [487]);
+    for (let t = T0; t < T0 + 10 * 60_000; t += 2_000) {
+      expect(atlamaRaporuIsle(d, rapor({ yazdiriyor: false }), t)).toBeNull();
+    }
+    const ilkKatman = T0 + 10 * 60_000;
+    expect(atlamaRaporuIsle(d, rapor(), ilkKatman)).toBeNull();
+    expect(atlamaRaporuIsle(d, rapor(), ilkKatman + GONDERME_BEKLEME_MS)).toEqual([487]);
+  });
+
+  it("basmaya geçtikten sonra kısa süre yine durursa sayaç baştan başlar", () => {
     const d = yeniAtlamaDurumu();
     atlamaBeklet(d, "is.3mf", [7]);
     atlamaRaporuIsle(d, rapor(), T0);
-    atlamaRaporuIsle(d, rapor({ durum: "PAUSE" }), T0 + 5_000);
+    atlamaRaporuIsle(d, rapor({ durum: "PAUSE" }), T0 + 2_000);
     atlamaRaporuIsle(d, rapor(), T0 + 6_000);
-    expect(atlamaRaporuIsle(d, rapor(), T0 + 6_000 + DEVAM_BEKLEME_MS - 1)).toBeNull();
-    expect(atlamaRaporuIsle(d, rapor(), T0 + 6_000 + DEVAM_BEKLEME_MS)).toEqual([7]);
+    expect(atlamaRaporuIsle(d, rapor(), T0 + 6_000 + GONDERME_BEKLEME_MS - 1)).toBeNull();
+    expect(atlamaRaporuIsle(d, rapor(), T0 + 6_000 + GONDERME_BEKLEME_MS)).toEqual([7]);
   });
 
   it("yazıcı kabul etmezse aralıklı yeniden dener, sonunda 'atlanmadı' der", () => {
     const d = yeniAtlamaDurumu();
     atlamaBeklet(d, "is.3mf", [7]);
     atlamaRaporuIsle(d, rapor(), T0);
-    let t = T0 + DEVAM_BEKLEME_MS;
+    let t = T0 + GONDERME_BEKLEME_MS;
     let gonderim = 0;
     for (let i = 0; i < 20; i++, t += 5_000) if (atlamaRaporuIsle(d, rapor(), t)) gonderim++;
     expect(gonderim).toBe(AZAMI_DENEME);
@@ -147,6 +180,28 @@ describe("atlama mantığı (saf)", () => {
     expect(atlamaGorunumu(d, []).bekleyen).toEqual([]);
     // Denemeler arası en az YENIDEN_DENEME_MS.
     expect(5_000 * 20).toBeGreaterThan(YENIDEN_DENEME_MS * (AZAMI_DENEME - 1));
+  });
+
+  it("yazıcı komutu REDDEDERSE parça hemen 'atlanmadı' olur", () => {
+    const d = yeniAtlamaDurumu();
+    atlamaBeklet(d, "is.3mf", [7, 8]);
+    atlamaRaporuIsle(d, rapor(), T0);
+    const giden = atlamaRaporuIsle(d, rapor(), T0 + GONDERME_BEKLEME_MS)!;
+    atlamaGonderildi(d, "501", giden);
+    atlamaYaniti(d, "999", false); // başka komutun yanıtı → yok sayılır
+    expect(atlamaGorunumu(d, []).bekleyen).toEqual([7, 8]);
+    atlamaYaniti(d, "501", false);
+    expect(atlamaGorunumu(d, [])).toEqual({ atlanan: [], bekleyen: [], atlanmayan: [7, 8] });
+  });
+
+  it("TEK ŞANS: yazıcının listesindeki parça (atlanmadı çıkmış olsa da) yeniden sıraya girmez", () => {
+    // Ölçüldü (6 Ara 2026, A2L): s_obj'daki 1026 yeniden gönderildi, yanıt "success", parça basılmaya devam etti.
+    const d = yeniAtlamaDurumu();
+    atlamaRaporuIsle(d, rapor({ sObj: [1026] }), T0);
+    d.atlanmayan.add(1026);
+    expect(atlamaBeklet(d, "is.3mf", [1026], [1026])).toEqual([]);
+    expect(atlamaBeklet(d, "is.3mf", [1026, 5], [1026])).toEqual([5]);
+    expect(atlamaGorunumu(d, [1026])).toEqual({ atlanan: [], bekleyen: [5], atlanmayan: [1026] });
   });
 
   describe("gerçekten atlandı mı", () => {
@@ -258,22 +313,24 @@ describe("bambuSkipObjects + rapor akışı", () => {
     vi.setSystemTime(new Date("2026-12-06T12:00:00Z"));
   });
   afterEach(() => {
+    // Atlama durumu yazıcı başına süreç genelinde tutulur; iş bitince sıfırlanır.
+    if (h.clients.length) push({ gcode_state: "FINISH" });
     vi.useRealTimers();
     dropBambuConns(HOST, SERIAL);
   });
 
   it("DURAKLATILMIŞKEN komut yazıcıya gitmez; devam edince gider ve 'atlandı' olur", async () => {
-    await setup({ gcode_state: "PAUSE", s_obj: [] });
+    await setup({ gcode_state: "PAUSE", stg_cur: 0, layer_num: 20, s_obj: [] });
     const r = await bambuSkipObjects(HOST, CODE, SERIAL, [1026]);
     expect(r).toEqual({ verified: false, bekliyor: true });
     expect(skipKomutlari()).toEqual([]);
     expect(bambuAtlamaGorunumu(HOST, CODE, SERIAL)).toEqual({ atlanan: [], bekleyen: [1026], atlanmayan: [] });
 
     push({ gcode_state: "RUNNING" });
-    await vi.advanceTimersByTimeAsync(4000);
+    await vi.advanceTimersByTimeAsync(1000);
     push({ mc_percent: 31 });
     expect(skipKomutlari()).toEqual([]); // devamın ilk saniyeleri: henüz değil
-    await vi.advanceTimersByTimeAsync(7000);
+    await vi.advanceTimersByTimeAsync(GONDERME_BEKLEME_MS);
     push({ mc_percent: 32 });
     expect(skipKomutlari()).toEqual([[1026]]);
 
@@ -281,15 +338,76 @@ describe("bambuSkipObjects + rapor akışı", () => {
     expect(bambuAtlamaGorunumu(HOST, CODE, SERIAL)).toEqual({ atlanan: [1026], bekleyen: [], atlanmayan: [] });
   });
 
-  it("baskı SÜRERKEN eskisi gibi hemen gönderilir ve s_obj ile doğrulanır", async () => {
-    await setup({ gcode_state: "RUNNING", s_obj: [803] });
+  it("BAŞLANGIÇTA: RUNNING ama hazırlıkta (ısınma/tesviye) gitmez; ilk katman başlayınca gider", async () => {
+    // 6 Ara 2026, A1 Eski: ilk RUNNING raporunda (stg_cur 2) giden atlama s_obj'a girdi ama uygulanmadı.
+    await setup({ gcode_state: "RUNNING", stg_cur: 2, layer_num: 0, s_obj: [] });
+    const r = await bambuSkipObjects(HOST, CODE, SERIAL, [487]);
+    expect(r).toEqual({ verified: false, bekliyor: true });
+    for (const stg of [2, 13, 24, 4, 3, 14, 1]) {
+      push({ stg_cur: stg });
+      await vi.advanceTimersByTimeAsync(60_000);
+      push({ mc_percent: 0 });
+    }
+    push({ stg_cur: 0 }); // hazırlık bitti, ilk katman henüz değil
+    await vi.advanceTimersByTimeAsync(5_000);
+    push({ mc_percent: 0 });
+    expect(skipKomutlari()).toEqual([]);
+    push({ layer_num: 1 });
+    await vi.advanceTimersByTimeAsync(GONDERME_BEKLEME_MS);
+    push({ mc_percent: 1 });
+    expect(skipKomutlari()).toEqual([[487]]);
+  });
+
+  it("baskı başlatma akışı: YENİ işin adı görülünce sıraya koyar, hazırlıkta komut göndermez", async () => {
+    await setup({ gcode_state: "PREPARE", subtask_name: "eski", s_obj: [] });
+    const p = bambuBaslangictaAtla(HOST, CODE, SERIAL, [487], { isAdi: "yeni" });
+    push({ gcode_state: "RUNNING", subtask_name: "eski", stg_cur: 0, layer_num: 50 }); // bayat rapor
+    await vi.advanceTimersByTimeAsync(2_500);
+    expect(bambuAtlamaGorunumu(HOST, CODE, SERIAL).bekleyen).toEqual([]);
+    push({ gcode_state: "RUNNING", subtask_name: "yeni", stg_cur: 2, layer_num: 0 });
+    await vi.advanceTimersByTimeAsync(2_500);
+    await expect(p).resolves.toEqual({ ok: true });
+    expect(bambuAtlamaGorunumu(HOST, CODE, SERIAL).bekleyen).toEqual([487]);
+    expect(skipKomutlari()).toEqual([]);
+  });
+
+  it("baskı SÜRERKEN hemen gönderilir (yalnız yeni kimlik), s_obj ile doğrulanır", async () => {
+    await setup({ gcode_state: "RUNNING", stg_cur: 0, layer_num: 12, s_obj: [803] });
     const p = bambuSkipObjects(HOST, CODE, SERIAL, [1026]);
     await vi.advanceTimersByTimeAsync(0);
-    expect(skipKomutlari()).toEqual([[803, 1026]]);
+    expect(skipKomutlari()).toEqual([[1026]]);
     await vi.advanceTimersByTimeAsync(500);
     push({ s_obj: [803, 1026] });
     await vi.advanceTimersByTimeAsync(500);
     await expect(p).resolves.toEqual({ verified: true });
+  });
+
+  it("yazıcı REDDEDERSE hata verir ve parça 'atlanmadı' olur", async () => {
+    await setup({ gcode_state: "RUNNING", stg_cur: 0, layer_num: 12, s_obj: [] });
+    const p = bambuSkipObjects(HOST, CODE, SERIAL, [1026]);
+    const hata = expect(p).rejects.toThrow("Yazıcı parçayı iptal etmedi.");
+    await vi.advanceTimersByTimeAsync(0);
+    const sira = client().published.map((x) => JSON.parse(x.payload)).find((m) => m.print?.command === "skip_objects").print.sequence_id;
+    expect(sira).not.toBe("0"); // her komut kendi sıra numarasıyla (yanıt eşlemesi)
+    push({ command: "skip_objects", sequence_id: sira, result: "failed", reason: "x" });
+    await vi.advanceTimersByTimeAsync(500);
+    await hata;
+    expect(bambuAtlamaGorunumu(HOST, CODE, SERIAL).atlanmayan).toEqual([1026]);
+  });
+
+  it("'atlanmadı' çıkan parça yeniden istenirse komut GİTMEZ, açık hata döner", async () => {
+    await setup({ gcode_state: "RUNNING", stg_cur: 0, layer_num: 12, s_obj: [] });
+    const p = bambuSkipObjects(HOST, CODE, SERIAL, [1026]);
+    const hata = expect(p).rejects.toThrow();
+    await vi.advanceTimersByTimeAsync(0);
+    const sira = client().published.map((x) => JSON.parse(x.payload)).find((m) => m.print?.command === "skip_objects").print.sequence_id;
+    push({ command: "skip_objects", sequence_id: sira, result: "failed" });
+    await vi.advanceTimersByTimeAsync(500);
+    await hata;
+    push({ s_obj: [1026] });
+    client().published.length = 0;
+    await expect(bambuSkipObjects(HOST, CODE, SERIAL, [1026])).rejects.toThrow("Bu parça bu baskıda artık iptal edilemiyor.");
+    expect(skipKomutlari()).toEqual([]);
   });
 
   it("atlanan parça basılmaya devam ederse kart/telefon uyarısı + tek bildirim, 'atlanan' sayılmaz", async () => {
@@ -314,7 +432,7 @@ describe("bambuSkipObjects + rapor akışı", () => {
     expect(bambuAtlamaGorunumu(HOST, CODE, SERIAL).atlanmayan).toEqual([]);
   });
 
-  it("hiç atlama yokken rapor akışı durum açmaz, dizin istenmez", async () => {
+  it("hiç atlama yokken dizin istenmez", async () => {
     await setup({ gcode_state: "RUNNING", mc_print_line_number: "100" });
     expect(bambuAtlamaDiziniGerekli(HOST, CODE, SERIAL)).toBeNull();
     expect(bambuAtlamaGorunumu(HOST, CODE, SERIAL)).toEqual({ atlanan: [], bekleyen: [], atlanmayan: [] });

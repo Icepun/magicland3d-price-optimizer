@@ -17,8 +17,8 @@
  *    hangi numaranın hangi parça olduğu anlaşılmıyordu. Dosya parçaları etiketlediyse harita
  *    3B'ye geçer (gerçek biçimler, üstüne gelince parlayan parça). Tepeden görünüş hazır olana
  *    dek ve 3B açılamazsa yedek olarak kalır.
- *  • BAMBU (6 Ara 2026): duraklatılmışken istenen iptal "devam edince iptal edilecek" diye
- *    bekler; yazıcı iptal edilen parçayı basmaya devam ederse parça "atlanmadı" (kırmızı) olur —
+ *  • BAMBU (6 Ara 2026): yazıcı basmıyorken (duraklatılmış, baskı başı hazırlığı) istenen iptal
+ *    "iptal sırada" diye bekler, yazıcı basmaya geçince gider; yazıcı iptal edilen parçayı basmaya devam ederse parça "atlanmadı" (kırmızı) olur —
  *    uygulama hiçbir zaman olmamış bir iptali "iptal edildi" diye göstermez.
  */
 import { useCallback, useEffect, useMemo, useState } from "react";
@@ -43,14 +43,14 @@ export interface PartCancelDialogProps {
   currentName: string | null;
   /** Zaten iptal edilmiş parçaların HAM adları. */
   excluded: string[];
-  /** Baskı devam edince iptal edilecek parçalar (Bambu: duraklatılmışken istenen). */
+  /** Yazıcı basmaya geçince iptal edilecek parçalar (Bambu: sıradaki iptal). */
   pending?: string[];
   /** Yazıcının atlamadığı — iptal istendiği hâlde basılmaya devam eden parçalar. */
   failed?: string[];
   onClose: () => void;
   /** Parça listesini yazıcıdan çeker (poligonlar dahil). */
   fetchParts: () => Promise<PartPolygon[]>;
-  /** İptal komutunu gönderir; hata fırlatırsa arayüz mesajı gösterir. `bekliyor`: devam edince uygulanacak. */
+  /** İptal komutunu gönderir; hata fırlatırsa arayüz mesajı gösterir. `bekliyor`: yazıcı basmaya geçince uygulanacak. */
   onExclude: (name: string) => Promise<void | { bekliyor?: boolean }>;
   onUndo: (name: string) => Promise<void>;
   /** İptal geri alınabilir mi? Bambu'da atlanan parça bir daha basılmaz → düğme gösterilmez. */
@@ -89,7 +89,7 @@ export function PartCancelDialog({
   const [onayda, setOnayda] = useState(false);
   const [calisiyor, setCalisiyor] = useState(false);
   const [sonIptal, setSonIptal] = useState<MappedPart | null>(null);
-  /** Son iptal yazıcıya henüz gitmedi — baskı devam edince gidecek. */
+  /** Son iptal yazıcıya henüz gitmedi — yazıcı basmaya geçince gidecek. */
   const [sonIptalBekliyor, setSonIptalBekliyor] = useState(false);
   const [geriAlindi, setGeriAlindi] = useState(false);
   // 3B: parça etiketli geometri gelince tepeden görünüşün yerine geçer.
@@ -317,7 +317,7 @@ export function PartCancelDialog({
                     {durum === "iptal" && <span className="text-[10px] text-muted-foreground">iptal edildi</span>}
                     {durum === "bekliyor" && (
                       <span className="inline-flex items-center gap-1 text-[10px]" style={{ color: "var(--status-paused)" }}>
-                        <Clock className={cn("h-3 w-3", !reduceMotion && "motion-safe:animate-pulse")} /> devam edince iptal
+                        <Clock className={cn("h-3 w-3", !reduceMotion && "motion-safe:animate-pulse")} /> iptal sırada
                       </span>
                     )}
                     {durum === "atlanmadi" && <span className="text-[10px] font-medium text-destructive">atlanmadı</span>}
@@ -340,7 +340,7 @@ export function PartCancelDialog({
               <div className="flex items-start gap-2 rounded-lg border border-destructive/50 bg-destructive/10 p-2.5 motion-safe:animate-in motion-safe:fade-in motion-safe:slide-in-from-bottom-1 duration-300">
                 <AlertTriangle className="h-4 w-4 shrink-0 mt-0.5 text-destructive" />
                 <p className="text-xs">
-                  <span className="font-semibold">{atlanmayanNo} parça atlanmadı.</span> Yazıcı basmaya devam ediyor.
+                  <span className="font-semibold">{atlanmayanNo} parça atlanmadı.</span> Yazıcı basmaya devam ediyor; bu baskıda yeniden iptal edilemez.
                 </p>
               </div>
             )}
@@ -351,7 +351,7 @@ export function PartCancelDialog({
                 style={{ borderColor: "var(--status-paused-line)", backgroundColor: "var(--status-paused-soft)" }}
               >
                 <Clock className="h-4 w-4 shrink-0 mt-0.5" style={{ color: "var(--status-paused)" }} />
-                <p className="text-xs">Baskı devam edince {bekleyenNo} parça iptal edilecek.</p>
+                <p className="text-xs">{bekleyenNo} parça, yazıcı basmaya geçince iptal edilecek.</p>
               </div>
             )}
 

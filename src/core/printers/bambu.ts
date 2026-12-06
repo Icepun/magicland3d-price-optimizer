@@ -23,8 +23,8 @@ import { bambuHataAciklamasi, bambuHataKodu, bambuModelOneki, hmsAciklamasi } fr
 import { uyariKisalt } from "../yazici-uyari";
 import { BAMBU_FILAMENT_PROFILI, renkKodu } from "./filament-tipleri";
 import {
-  atlamaBeklet, atlamaGonderildi, atlamaGorunumu, atlamaRaporuIsle, dizinGerekli, yeniAtlamaDurumu,
-  type AtlamaDurumu, type AtlamaGorunumu, type SatirDizini,
+  atlamaBeklet, atlamaGonderildi, atlamaGorunumu, atlamaRaporuIsle, atlamaYaniti, dizinGerekli,
+  yazdiriyorMu, yeniAtlamaDurumu, type AtlamaDurumu, type AtlamaGorunumu, type SatirDizini,
 } from "./bambu-atlama";
 import * as net from "node:net";
 import crypto from "node:crypto";
@@ -244,6 +244,9 @@ function ensureConn(host: string, accessCode: string, serial: string): Conn {
         Object.assign(conn.print, msg.print);
         conn.hasData = true;
         conn.lastMessageAt = Date.now();
+        if (msg.print.command === "skip_objects" && msg.print.sequence_id != null) {
+          atlamaYanitiAl(host, serial, String(msg.print.sequence_id), msg.print.result);
+        }
         atlamaTuru(conn, host, serial);
       }
     } catch {
@@ -607,29 +610,54 @@ function satirNo(print: Record<string, unknown>): number | null {
   return Number.isFinite(n) && n > 0 ? n : null;
 }
 
-function skipKomutu(conn: Conn, serial: string, liste: number[], cb?: (err?: Error) => void): void {
+/**
+ * `skip_objects` — Bambu Studio'nun gönderdiği biçim: yalnız yeni kimlikler, kendi sıra numarası
+ * (yanıt bununla eşlenir). QoS 0: diğer kontrol komutlarıyla aynı hayalet-komut koruması (QoS 1'de
+ * onayı kaybolan komut yeniden bağlanınca, belki başka bir baskıda, tekrar giderdi). Ölçüldü:
+ * QoS'un yazıcıda fark yarattığına dair iz yok; kabul `s_obj`'dan ve yanıttan okunuyor.
+ */
+let atlamaSiraNo = Date.now() % 1_000_000;
+function skipKomutu(conn: Conn, serial: string, liste: number[], cb?: (err?: Error) => void): string {
+  const sira = String(++atlamaSiraNo);
   conn.client.publish(
     `device/${serial}/request`,
-    JSON.stringify({ print: { sequence_id: "0", command: "skip_objects", obj_list: liste } }),
+    JSON.stringify({ print: { sequence_id: sira, command: "skip_objects", obj_list: liste } }),
     { qos: 0 },
     cb,
   );
+  return sira;
 }
 
-/** Her raporda: bekletilen atlamayı zamanı gelince gönder, atlanmış parçanın basılıp basılmadığına bak. */
-function atlamaTuru(conn: Conn, host: string, serial: string): void {
+function atlamaYanitiAl(host: string, serial: string, sira: string, sonuc: unknown): void {
+  const d = atlamaDurumlari.get(atlamaAnahtari(host, serial));
+  if (!d) return;
+  const basarili = typeof sonuc !== "string" || sonuc.toLowerCase() === "success";
+  if (!basarili) console.warn(`[bambu] ${host}: yazıcı parça atlamayı reddetti (sıra ${sira}, sonuç ${String(sonuc)})`);
+  atlamaYaniti(d, sira, basarili);
+}
+
+/**
+ * Her raporda: sıradaki atlamayı yazıcı gerçekten basmaya geçince gönder, atlanmış parçanın
+ * basılıp basılmadığına bak. Dönüş: ŞİMDİ gönderilen kimlikler (yoksa null).
+ */
+function atlamaTuru(conn: Conn, host: string, serial: string): number[] | null {
   const sObj = atlananParcalar(conn.print);
-  let d = atlamaDurumlari.get(atlamaAnahtari(host, serial));
-  if (!d && sObj.length === 0) return; // hiç atlama yok → durum bile açılmaz
-  d ??= atlamaDurumuAl(host, serial);
+  // Durum her yazıcı için tutulur (küçük): "ne zamandan beri basıyor" bilgisi, baskı ortasında
+  // istenen atlamanın beklemeden gidebilmesi için istekten ÖNCE de izlenmeli.
+  const d = atlamaDurumuAl(host, serial);
   const gcodeState = typeof conn.print.gcode_state === "string" ? conn.print.gcode_state : null;
-  const gonder = atlamaRaporuIsle(d, { is: isAdi(conn.print), durum: gcodeState, satir: satirNo(conn.print), sObj }, Date.now());
-  if (gonder && conn.connected) {
-    console.log(`[bambu] ${host}: bekletilen parça atlaması gönderiliyor (${gonder.join(",")})`);
-    skipKomutu(conn, serial, gonder, (err) => {
-      if (err) console.warn(`[bambu] ${host}: bekletilen atlama gönderilemedi:`, err.message);
-    });
-  }
+  const gonder = atlamaRaporuIsle(
+    d,
+    { is: isAdi(conn.print), durum: gcodeState, yazdiriyor: yazdiriyorMu(conn.print), satir: satirNo(conn.print), sObj },
+    Date.now(),
+  );
+  if (!gonder || !conn.connected) return null;
+  console.log(`[bambu] ${host}: parça atlaması gönderiliyor (${gonder.join(",")})`);
+  const sira = skipKomutu(conn, serial, gonder, (err) => {
+    if (err) console.warn(`[bambu] ${host}: parça atlaması gönderilemedi:`, err.message);
+  });
+  atlamaGonderildi(d, sira, gonder);
+  return gonder;
 }
 
 /** Atlama görünümü: atlanan / devam edince atlanacak / yazıcının atlamadığı (bellekten — ağ yok). */
@@ -676,13 +704,14 @@ export function bambuAtlanmayanBildirimleri(host: string, serial: string): numbe
 /**
  * PARÇA ATLA — baskı sürerken tek parçayı iptal eder (diğerleri devam eder). GERİ ALINAMAZ.
  *
- * Komut: `{ print: { command: "skip_objects", obj_list: [identify_id…] } }`. Liste, daha önce
- * atlananlarla BİRLEŞTİRİLİP gönderilir (yazıcı listeyi toptan yorumlasa da atlananlar geri
- * gelmez). Doğrulama: komuttan SONRA gelen raporun `s_obj` alanında kimliğin görünmesi.
+ * Komut: `{ print: { command: "skip_objects", obj_list: [identify_id…], sequence_id } }` — yalnız
+ * yeni kimlikler (Bambu Studio gibi). Kabul: raporun `s_obj` alanında kimliğin görünmesi.
  * Ölçüldü (23 Eyl 2026): A1 yazılımı 01.08'in raporu `s_obj` taşıyor.
  *
- * DURAKLATILMIŞKEN gönderilmez (`bekliyor: true` döner): o anda gönderilen atlama yazıcıda
- * kabul görünüp UYGULANMIYOR (bkz. bambu-atlama.ts). İstek tutulur, devam edince gönderilir.
+ * İstek önce SIRAYA girer; yazıcı gerçekten basıyorsa (bkz. `yazdiriyorMu`) hemen gider,
+ * duraklatılmışsa / baskı başı hazırlığındaysa / filament değiştiriyorsa basmaya geçince gider
+ * (`bekliyor: true`). O anlarda gönderilen atlama yazıcıda kabul görünüp UYGULANMIYOR ve bir daha
+ * da uygulanmıyor (bkz. bambu-atlama.ts "TEK ŞANS").
  */
 export async function bambuSkipObjects(
   host: string,
@@ -709,31 +738,26 @@ export async function bambuSkipObjects(
   if (!hedef.length) throw new Error("Atlanacak parça seçilmedi.");
 
   const d = atlamaDurumuAl(host, serial);
-  if (durum === "PAUSE") {
-    // Yazıcının listesinde zaten olan parça yeniden istenmez (aynı listeyi göndermek yazıcı için
-    // değişiklik değil — ölçüldü).
-    const sObj = atlananParcalar(conn.print);
-    const yeni = hedef.filter((id) => !sObj.includes(id));
-    if (yeni.length) atlamaBeklet(d, isAdi(conn.print), yeni);
-    return { verified: false, bekliyor: yeni.length > 0 };
+  const sObj = atlananParcalar(conn.print);
+  const sirada = atlamaBeklet(d, isAdi(conn.print), hedef, sObj);
+  if (!sirada.length) {
+    // Hepsi yazıcının listesinde: ya atlandı ya da "atlanmadı" çıktı — yeniden göndermek işe yaramıyor.
+    if (hedef.some((id) => d.atlanmayan.has(id))) throw new Error("Bu parça bu baskıda artık iptal edilemiyor.");
+    return { verified: true };
   }
+  // Gönderme kararı rapor işleyicisinde: yazıcı basıyorsa bu tur gider, değilse sırada bekler.
+  atlamaTuru(conn, host, serial);
+  if (!yazdiriyorMu(conn.print)) return { verified: false, bekliyor: true };
 
-  const liste = [...new Set([...atlananParcalar(conn.print), ...d.bekleyen.keys(), ...hedef])];
-  const sentAfterMs = conn.lastMessageAt;
-  // QoS 0 — diğer kontrol komutlarıyla aynı hayalet-komut koruması (bkz. bambuControl).
-  await new Promise<void>((resolve, reject) => {
-    skipKomutu(conn, serial, liste, (err) => (err ? reject(new Error("Komut yazıcıya iletilemedi.")) : resolve()));
-  });
-  atlamaGonderildi(d, liste);
   publishPushall(conn, serial);
-  const son = Date.now() + 8000;
+  const son = Date.now() + 12_000;
   while (Date.now() < son) {
-    if (conn.lastMessageAt > sentAfterMs && hedef.every((id) => atlananParcalar(conn.print).includes(id))) {
-      return { verified: true };
-    }
+    if (sirada.some((id) => d.atlanmayan.has(id))) throw new Error("Yazıcı parçayı iptal etmedi.");
+    if (sirada.every((id) => atlananParcalar(conn.print).includes(id))) return { verified: true };
     await new Promise((r) => setTimeout(r, 400));
   }
-  throw new Error("Komut gönderildi ama yazıcı parçayı atlamadı — ekranını kontrol et.");
+  // Henüz onay yok: istek sırada kalır, yanıtsızsa birkaç kez yeniden denenir.
+  return { verified: false, bekliyor: true };
 }
 
 /**
@@ -900,22 +924,30 @@ export function amsMakarasiBul(
 /**
  * BAŞLANGIÇTA PARÇA ATLA — kullanıcı baskıyı başlatırken "bu parçaları basma" dediyse.
  *
- * Yazıcı parça atlamayı yalnız baskı yürürken (`RUNNING`) kabul ediyor. Başlatma sonrası önce
- * `PREPARE` (dosya hazırlanıyor) gelir; `RUNNING`'e geçtiği an başlangıç kodu (ısınma, temizlik,
- * ön çizgi) çalışıyordur, ilk katman henüz başlamamıştır → atlama burada gönderilir.
+ * Başlatma sonrası önce `PREPARE` (dosya hazırlanıyor), sonra `RUNNING` gelir; bu anda yazıcı
+ * hâlâ başlangıç hazırlığındadır (ısınma, tesviye, temizlik). O sırada gönderilen atlama yazıcıda
+ * kabul görünüp UYGULANMADI (6 Ara 2026, A1 Eski — parça basıldı). Bu yüzden burada yalnız yeni
+ * iş görülene dek beklenir ve istek SIRAYA konur; yazıcı ilk katmana geçince rapor işleyicisi
+ * gönderir (bkz. `bambuSkipObjects`, bambu-atlama.ts).
  */
 export async function bambuBaslangictaAtla(
   host: string,
   accessCode: string,
   serial: string,
   ids: number[],
-  opts: { azamiMs?: number; onBekle?: () => void } = {},
+  opts: { azamiMs?: number; onBekle?: () => void; isAdi?: string | null } = {},
 ): Promise<{ ok: boolean }> {
   const son = Date.now() + (opts.azamiMs ?? 180_000);
+  let calisiyorGoruldu: number | null = null;
   while (Date.now() < son) {
     const s = await getBambuStatus(host, accessCode, serial);
     const durum = (s.gcodeState ?? "").toUpperCase();
-    if (durum === "RUNNING" || durum === "PAUSE") break;
+    if (durum === "RUNNING" || durum === "PAUSE") {
+      // Yeni işin adı görülmeden sıraya koyma: ad sonradan değişirse sıra "başka iş" diye silinirdi.
+      if (!opts.isAdi || s.filename === opts.isAdi) break;
+      calisiyorGoruldu ??= Date.now();
+      if (Date.now() - calisiyorGoruldu > 20_000) break;
+    }
     if (durum === "FAILED" || durum === "FINISH") return { ok: false };
     opts.onBekle?.();
     await new Promise((r) => setTimeout(r, 2000));
