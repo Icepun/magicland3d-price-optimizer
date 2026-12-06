@@ -210,6 +210,19 @@ describe("13 · sabit gider kuralını silmek tek parça", () => {
 /* ════════════════════════ 17 · Gider KDV'si uçtan uca ════════════════════════ */
 
 describe("17 · gider KDV oranı — kayıt, liste, Panel toplamı", () => {
+  /**
+   * Saat dosyanın "şimdi"sine (SIMDI) sabitlenir. Gider ucu (GET) her çağrıda sabit giderleri
+   * GERÇEK bugüne göre üretiyor; 12/13'ün açtığı kurallar ayın 5'inde ödenen bir kayıt açıyordu ve
+   * test ayın 5-8'inde "son 4 gün" penceresine yabancı kayıt düşüp kendiliğinden kırılıyordu
+   * (6 Ara 2026: adet 1 yerine 2). Yalnız Date sahtelenir; zamanlayıcılar gerçek kalır.
+   */
+  beforeAll(() => {
+    vi.setSystemTime(SIMDI);
+  });
+  afterAll(() => {
+    vi.useRealTimers();
+  });
+
   it("EŞİTLİK: oransız gider eskisi gibi; Panel toplamı tutarın tamamı (eski SUM ile aynı)", async () => {
     const ucGunOnce = new Date(Date.now() - 3 * 86_400_000).toISOString();
     const yanit = await giderRota.POST(
