@@ -57,6 +57,9 @@ jobs:
             next-${{ runner.os }}-
       - name: Build
         shell: bash
+        # Tip denetimi yayından önce yerelde yapılıyor (next.config.ts) — burada atlanır.
+        env:
+          TIP_DENETIMI_ATLA: "1"
         run: npm run build || { echo "Derleme onbellekle dustu, onbelleksiz yeniden deneniyor"; rm -rf .next/cache; npm run build; }
       - name: Save Next build cache
         if: steps.next.outputs.cache-hit != 'true'

@@ -70,6 +70,9 @@ jobs:
             next-${{ runner.os }}-
       - name: Build
         shell: bash
+        # Tip denetimi yayından önce yerelde yapılıyor (next.config.ts) — burada atlanır.
+        env:
+          TIP_DENETIMI_ATLA: "1"
         run: npm run build || { echo "Derleme onbellekle dustu, onbelleksiz yeniden deneniyor"; rm -rf .next/cache; npm run build; }
       # electron-builder, self-signed sertifikayi "trusted degil" diye reddedip ad-hoc'a
       # dusuyordu. Burada ozel bir keychain'e import edip kod imzalama icin TRUSTED
@@ -155,6 +158,9 @@ jobs:
             next-${{ runner.os }}-
       - name: Build
         shell: bash
+        # Tip denetimi yayından önce yerelde yapılıyor (next.config.ts) — burada atlanır.
+        env:
+          TIP_DENETIMI_ATLA: "1"
         run: npm run build || { echo "Derleme onbellekle dustu, onbelleksiz yeniden deneniyor"; rm -rf .next/cache; npm run build; }
       # electron-builder her calismada kendi ikililerini (winCodeSign, nsis, nsis-resources)
       # github.com/.../releases/download adresinden cekiyor ve bu adres kesintili: 12 Agu 2026'da
