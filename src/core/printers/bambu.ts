@@ -19,6 +19,7 @@
 import mqtt, { type MqttClient } from "mqtt";
 import * as tls from "node:tls";
 import { processSingleton } from "./process-singleton";
+import type { BaslatmaOncesi } from "./bambu-baslatma";
 import { bambuHataAciklamasi, bambuHataKodu, bambuModelOneki, hmsAciklamasi } from "./bambu-hms";
 import { uyariKisalt } from "../yazici-uyari";
 import { BAMBU_FILAMENT_PROFILI, renkKodu } from "./filament-tipleri";
@@ -929,29 +930,44 @@ export function amsMakarasiBul(
  * kabul görünüp UYGULANMADI (6 Ara 2026, A1 Eski — parça basıldı). Bu yüzden burada yalnız yeni
  * iş görülene dek beklenir ve istek SIRAYA konur; yazıcı ilk katmana geçince rapor işleyicisi
  * gönderir (bkz. `bambuSkipObjects`, bambu-atlama.ts).
+ *
+ * `onceki`: baskı komutundan hemen önceki durum. Durdurulan baskıdan kalan FAILED (ya da biten
+ * baskının FINISH'i) yeni iş başlayana dek raporlarda durur — bu "baskı bitti/başarısız" sayılırsa
+ * sıra hiç kurulmaz ve seçilmeyen parçalar basılır (6 Ara 2026, A1 Eski).
  */
 export async function bambuBaslangictaAtla(
   host: string,
   accessCode: string,
   serial: string,
   ids: number[],
-  opts: { azamiMs?: number; onBekle?: () => void; isAdi?: string | null } = {},
+  opts: {
+    azamiMs?: number; onBekle?: () => void; isAdi?: string | null; onceki?: BaslatmaOncesi | null;
+    /** true: yalnız bu adla çalışan işe sıra kur (başlaması doğrulanmamış işte başka işe karışmasın). */
+    kesinAd?: boolean;
+  } = {},
 ): Promise<{ ok: boolean }> {
   const son = Date.now() + (opts.azamiMs ?? 180_000);
   let calisiyorGoruldu: number | null = null;
+  const bayatBitis = (opts.onceki?.gcodeState ?? "").toUpperCase();
+  let isGoruldu = false;
+  let hazir = false;
   while (Date.now() < son) {
     const s = await getBambuStatus(host, accessCode, serial);
     const durum = (s.gcodeState ?? "").toUpperCase();
+    if (durum === "RUNNING" || durum === "PAUSE" || durum === "PREPARE" || durum === "SLICING") isGoruldu = true;
     if (durum === "RUNNING" || durum === "PAUSE") {
       // Yeni işin adı görülmeden sıraya koyma: ad sonradan değişirse sıra "başka iş" diye silinirdi.
-      if (!opts.isAdi || s.filename === opts.isAdi) break;
+      if (!opts.isAdi || s.filename === opts.isAdi) { hazir = true; break; }
       calisiyorGoruldu ??= Date.now();
-      if (Date.now() - calisiyorGoruldu > 20_000) break;
+      if (!opts.kesinAd && Date.now() - calisiyorGoruldu > 20_000) { hazir = true; break; }
     }
-    if (durum === "FAILED" || durum === "FINISH") return { ok: false };
+    // Komuttan önceki bitiş durumu, yeni iş görülene dek bu işin sonu DEĞİL.
+    if ((durum === "FAILED" || durum === "FINISH") && (isGoruldu || durum !== bayatBitis)) return { ok: false };
     opts.onBekle?.();
     await new Promise((r) => setTimeout(r, 2000));
   }
+  // İş süre içinde başlamadı: sıra KURMA — sonradan aynı dosya elle başlatılırsa parçalar habersiz atlanırdı.
+  if (!hazir) return { ok: false };
   try {
     await bambuSkipObjects(host, accessCode, serial, ids);
     return { ok: true };
@@ -1674,7 +1690,7 @@ export async function bambuUploadAndPrint(
   fileBuf: Buffer,
   originalName: string,
   opts: { amsMapping?: number[]; useAms?: boolean; plateParam?: string; onProgress?: (pct: number) => void; prefs?: { timelapse?: boolean; bedLeveling?: boolean; flowCali?: boolean } } = {}
-): Promise<{ matchName: string }> {
+): Promise<{ matchName: string; onceki: BaslatmaOncesi }> {
   // PREFLIGHT: yazıcı çevrimiçi + boşta mı? (UI butonu gizlese de 2. istemci / bayat poll'a karşı sunucu kontrolü)
   const pre = await getBambuStatus(host, accessCode, serial);
   if (!pre.online) throw new Error("Yazıcıya bağlanılamadı (MQTT). IP ve access code'u kontrol edin.");
@@ -1691,9 +1707,9 @@ export async function bambuUploadAndPrint(
   const conn = ensureConn(host, accessCode, serial);
   const fileMd5 = crypto.createHash("md5").update(fileBuf).digest("hex");
   const payload = buildBambuStartPayload(remoteName, stem, isGcode, fileMd5, opts, amsYuvalariCoz(conn.print));
-  await publishBambuStart(conn, serial, payload);
+  const onceki = await publishBambuStart(conn, serial, payload);
 
-  return { matchName: stem };
+  return { matchName: stem, onceki };
 }
 
 /** Bambu baskı-başlat MQTT payload'u — upload sonrası VE yazıcıda-hazır (reuse) yolunun ORTAK üreticisi. */
@@ -1735,8 +1751,9 @@ export function buildBambuStartPayload(
  *  mqtt.js mesajı bellekte tutar ve HER yeniden bağlanışta TEKRAR GÖNDERİR (DUP) → uyku/uyanma
  *  sonrası "son dosya kendi kendine baştan basılıyor" (sahada yaşandı). QoS 0 = protokol
  *  seviyesinde YENİDEN İLETİM YOK; teslim doğrulaması print route'un durum-izleme döngüsünde.
- *  FTP upload dakikalar sürebildiği için yayınlamadan önce bağlantı + meşguliyet YENİDEN kontrol edilir. */
-async function publishBambuStart(conn: Conn, serial: string, payload: Record<string, unknown>): Promise<void> {
+ *  FTP upload dakikalar sürebildiği için yayınlamadan önce bağlantı + meşguliyet YENİDEN kontrol edilir.
+ *  Döner: komuttan HEMEN önceki durum — doğrulama bayat FAILED'ı red sanmasın (bkz. bambu-baslatma.ts). */
+async function publishBambuStart(conn: Conn, serial: string, payload: Record<string, unknown>): Promise<BaslatmaOncesi> {
   try {
     console.error("[bambu-print] payload:", JSON.stringify((payload as any).print));
   } catch { /* log atla */ }
@@ -1747,6 +1764,10 @@ async function publishBambuStart(conn: Conn, serial: string, payload: Record<str
   if (liveState === "printing" || liveState === "paused") {
     throw new Error("Yazıcı bu sırada başka bir baskıya başladı — komut gönderilmedi.");
   }
+  const onceki: BaslatmaOncesi = {
+    gcodeState: typeof conn.print.gcode_state === "string" ? conn.print.gcode_state : null,
+    printError: typeof conn.print.print_error === "number" ? conn.print.print_error : null,
+  };
   await new Promise<void>((resolve, reject) => {
     conn.client.publish(`device/${serial}/request`, JSON.stringify(payload), { qos: 0 }, (err) =>
       err ? reject(new Error(`Baskı komutu gönderilemedi: ${err.message}`)) : resolve()
@@ -1754,6 +1775,7 @@ async function publishBambuStart(conn: Conn, serial: string, payload: Record<str
   });
   // A1/P1 seyrek (delta) raporlar → durum geçişini görebilmek için tam durum iste.
   conn.client.publish(`device/${serial}/request`, JSON.stringify({ pushing: { sequence_id: "0", command: "pushall" } }), { qos: 0 });
+  return onceki;
 }
 
 /**
@@ -1766,7 +1788,7 @@ export async function bambuStartExisting(
   serial: string,
   uploadName: string,
   opts: { md5: string; amsMapping?: number[]; useAms?: boolean; plateParam?: string; prefs?: { timelapse?: boolean; bedLeveling?: boolean; flowCali?: boolean } }
-): Promise<{ matchName: string }> {
+): Promise<{ matchName: string; onceki: BaslatmaOncesi }> {
   const pre = await getBambuStatus(host, accessCode, serial);
   if (!pre.online) throw new Error("Yazıcıya bağlanılamadı (MQTT). IP ve access code'u kontrol edin.");
   const preState = mapBambuState(pre.gcodeState);
@@ -1777,8 +1799,8 @@ export async function bambuStartExisting(
   const { remote, stem } = safeRemoteName(uploadName);
   const conn = ensureConn(host, accessCode, serial);
   const payload = buildBambuStartPayload(remote, stem, isGcode, opts.md5, opts, amsYuvalariCoz(conn.print));
-  await publishBambuStart(conn, serial, payload);
-  return { matchName: stem };
+  const onceki = await publishBambuStart(conn, serial, payload);
+  return { matchName: stem, onceki };
 }
 
 /** gcode_state → panel durumu. */

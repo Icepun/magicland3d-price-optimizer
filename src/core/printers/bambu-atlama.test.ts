@@ -42,7 +42,7 @@ vi.mock("mqtt", () => ({
 
 import {
   ATLANMADI_UYARISI, bambuAtlamaDiziniGerekli, bambuAtlamaDiziniVer, bambuAtlamaGorunumu,
-  bambuAtlanmayanBildirimleri, bambuBaslangictaAtla, bambuSkipObjects, dropBambuConns, getBambuStatus,
+  bambuAtlanmayanBildirimleri, bambuBaslangictaAtla, bambuSkipObjects, bambuStartExisting, dropBambuConns, getBambuStatus,
 } from "./bambu";
 
 /** Bambu biçiminde küçük bir plaka gcode'u: her katmanda her parça için bir blok. */
@@ -369,6 +369,83 @@ describe("bambuSkipObjects + rapor akışı", () => {
     await expect(p).resolves.toEqual({ ok: true });
     expect(bambuAtlamaGorunumu(HOST, CODE, SERIAL).bekleyen).toEqual([487]);
     expect(skipKomutlari()).toEqual([]);
+  });
+
+  describe("önceki baskı DURDURULMUŞKEN başlatma (yazıcı FAILED'da bekliyor)", () => {
+    // 6 Ara 2026, A1 Eski: önceki baskı durdurulmuştu; komuttan sonraki raporlar hâlâ FAILED taşıdı,
+    // uygulama "reddetti" deyip sırayı kurmadı, yazıcı birkaç sn sonra basmaya başladı → 4 parçanın 4'ü basıldı.
+    const onceki = { gcodeState: "FAILED", printError: 0 };
+
+    it("başlatma komutu, komuttan HEMEN önceki durumu döndürür", async () => {
+      await setup({ gcode_state: "FAILED", print_error: 0, subtask_name: "Gumus" });
+      const r = await bambuStartExisting(HOST, CODE, SERIAL, "Gumus.gcode-abc.3mf", { md5: "abc" });
+      expect(r.onceki).toEqual({ gcodeState: "FAILED", printError: 0 });
+      const gonderilen = client().published.map((x) => JSON.parse(x.payload));
+      expect(gonderilen.some((m) => m.print?.command === "project_file")).toBe(true);
+    });
+
+    it("bayat FAILED (aynı dosya adıyla bile) sırayı düşürmez; iş başlayınca sıraya girer", async () => {
+      await setup({ gcode_state: "FAILED", print_error: 0, subtask_name: "Gumus", s_obj: [] });
+      let bitti = false;
+      const p = bambuBaslangictaAtla(HOST, CODE, SERIAL, [487, 803], { isAdi: "Gumus", onceki }).then((x) => { bitti = true; return x; });
+      for (let i = 0; i < 3; i++) {
+        push({ gcode_state: "FAILED" });
+        await vi.advanceTimersByTimeAsync(2_000);
+      }
+      expect(bitti).toBe(false);
+      push({ gcode_state: "PREPARE", subtask_name: "Gumus" });
+      await vi.advanceTimersByTimeAsync(2_000);
+      push({ gcode_state: "RUNNING", stg_cur: 2, layer_num: 0 });
+      await vi.advanceTimersByTimeAsync(2_500);
+      await expect(p).resolves.toEqual({ ok: true });
+      expect(bambuAtlamaGorunumu(HOST, CODE, SERIAL).bekleyen).toEqual([487, 803]);
+      expect(skipKomutlari()).toEqual([]); // hazırlıkta gönderilmez
+      push({ stg_cur: 0, layer_num: 1 });
+      await vi.advanceTimersByTimeAsync(GONDERME_BEKLEME_MS);
+      push({ mc_percent: 1 });
+      expect(skipKomutlari()).toEqual([[487, 803]]);
+    });
+
+    it("biten baskının FINISH'i de bayat sayılır", async () => {
+      await setup({ gcode_state: "FINISH", subtask_name: "kutu", s_obj: [] });
+      const p = bambuBaslangictaAtla(HOST, CODE, SERIAL, [487], { isAdi: "kutu", onceki: { gcodeState: "FINISH", printError: 0 } });
+      push({ gcode_state: "FINISH" });
+      await vi.advanceTimersByTimeAsync(2_000);
+      push({ gcode_state: "RUNNING", stg_cur: 2, layer_num: 0 });
+      await vi.advanceTimersByTimeAsync(2_500);
+      await expect(p).resolves.toEqual({ ok: true });
+      expect(bambuAtlamaGorunumu(HOST, CODE, SERIAL).bekleyen).toEqual([487]);
+    });
+
+    it("yeni iş görüldükten SONRA gelen FAILED gerçek bitiştir", async () => {
+      await setup({ gcode_state: "FAILED", print_error: 0, subtask_name: "Gumus", s_obj: [] });
+      const p = bambuBaslangictaAtla(HOST, CODE, SERIAL, [487], { isAdi: "Gumus", onceki });
+      push({ gcode_state: "PREPARE" });
+      await vi.advanceTimersByTimeAsync(2_000);
+      push({ gcode_state: "FAILED" });
+      await vi.advanceTimersByTimeAsync(2_000);
+      await expect(p).resolves.toEqual({ ok: false });
+      expect(bambuAtlamaGorunumu(HOST, CODE, SERIAL).bekleyen).toEqual([]);
+    });
+
+    it("iş süre içinde hiç başlamazsa sıra KURULMAZ (sonradan elle başlatılan aynı dosya etkilenmesin)", async () => {
+      await setup({ gcode_state: "FAILED", print_error: 0, subtask_name: "Gumus", s_obj: [] });
+      const p = bambuBaslangictaAtla(HOST, CODE, SERIAL, [487], { isAdi: "Gumus", onceki, kesinAd: true, azamiMs: 10_000 });
+      await vi.advanceTimersByTimeAsync(12_000);
+      await expect(p).resolves.toEqual({ ok: false });
+      expect(bambuAtlamaGorunumu(HOST, CODE, SERIAL).bekleyen).toEqual([]);
+    });
+
+    it("kesinAd: başka adla çalışan işe sıra kurulmaz", async () => {
+      await setup({ gcode_state: "IDLE", subtask_name: "Gumus", s_obj: [] });
+      const p = bambuBaslangictaAtla(HOST, CODE, SERIAL, [487], {
+        isAdi: "Gumus", onceki: { gcodeState: "IDLE", printError: 0 }, kesinAd: true, azamiMs: 30_000,
+      });
+      push({ gcode_state: "RUNNING", subtask_name: "baska", stg_cur: 0, layer_num: 3 });
+      await vi.advanceTimersByTimeAsync(32_000);
+      await expect(p).resolves.toEqual({ ok: false });
+      expect(bambuAtlamaGorunumu(HOST, CODE, SERIAL).bekleyen).toEqual([]);
+    });
   });
 
   it("baskı SÜRERKEN hemen gönderilir (yalnız yeni kimlik), s_obj ile doğrulanır", async () => {
