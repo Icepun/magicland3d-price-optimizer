@@ -1364,6 +1364,13 @@ function PrinterCardInner({
               <p className="text-[11px] truncate text-foreground/70">
                 {pausedReminderText ?? (job?.productName || "Yazıcıyı kontrol et")}
               </p>
+              {/* Duraklatılmışken istenen parça iptali devam edince uygulanır (Bambu). */}
+              {(printer.parts?.pending?.length ?? 0) > 0 && (
+                <p className="mt-0.5 flex items-center gap-1 text-[11px] text-foreground/80 motion-safe:animate-in motion-safe:fade-in motion-safe:slide-in-from-top-1 duration-300">
+                  <Clock className="h-3 w-3 shrink-0" style={{ color: "var(--status-paused)" }} />
+                  Devam edince {printer.parts!.pending!.length} parça iptal edilecek
+                </p>
+              )}
             </div>
           </div>
         )}
@@ -1752,6 +1759,8 @@ function PrinterCardInner({
           frame={bedFrame}
           currentName={printer.parts.current}
           excluded={printer.parts.excluded}
+          pending={printer.parts.pending}
+          failed={printer.parts.failed}
           onClose={() => setPartPicker(false)}
           fetchParts={fetchParts}
           // Bambu'da atlanan parça geri getirilemiyor — "Geri al" gösterilmez.
@@ -1765,8 +1774,10 @@ function PrinterCardInner({
               method: "POST", headers: { "Content-Type": "application/json" },
               body: JSON.stringify({ action: "excludeObject", objectName: name }),
             });
-            if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error || "Parça iptal edilemedi.");
+            const j = (await r.json().catch(() => ({}))) as { error?: string; bekliyor?: boolean };
+            if (!r.ok) throw new Error(j.error || "Parça iptal edilemedi.");
             kartQc.invalidateQueries({ queryKey: ["printers"] });
+            return { bekliyor: !!j.bekliyor };
           }}
           onUndo={async (name: string) => {
             const r = await fetch(`/api/printers/${printer.id}/action`, {

@@ -5,8 +5,9 @@ import { asamaOlcer } from "@/lib/server-perf-log";
 import { prisma } from "@/lib/prisma";
 import { ensureRuntimeSchema } from "@/lib/runtime-schema";
 import { moonrakerThumbUrl, type MoonrakerState } from "@/core/printers/moonraker";
-import { mapBambuState, bambuAtlananlar, bambuDurumMesaji, BAMBU_SPEED_LEVELS, type BambuWarning } from "@/core/printers/bambu";
+import { mapBambuState, bambuAtlamaGorunumu, bambuDurumMesaji, BAMBU_SPEED_LEVELS, type BambuWarning } from "@/core/printers/bambu";
 import { bitisCapasi } from "@/core/printers/bitis-capasi";
+import { bambuAtlamaDenetiminiHazirla } from "@/lib/bambu-parts";
 import { fileMatchKey, deepFileMatchKey } from "@/core/printers/file-match";
 import { pickProgress, resolveEta, type EtaSource, type ProgressSource } from "@/core/printers/eta";
 import { etaHafizasiOku, etaHafizasiYaz } from "@/core/printers/eta-memory";
@@ -124,7 +125,8 @@ export interface PanelPrinter {
    * Parça iptali (exclude_object) durumu — YALNIZ dilimleyici nesneleri işaretlemişse gelir.
    * Alan yoksa arayüz "Parça seç" düğmesini hiç çizmez.
    */
-  parts?: { current: string | null; excluded: string[]; count: number };
+  /** pending: baskı devam edince atlanacak · failed: yazıcı atlamadı (yalnız Bambu). */
+  parts?: { current: string | null; excluded: string[]; count: number; pending?: string[]; failed?: string[] };
   /** Ayarlı "şu katmanda duraklat" değeri (yoksa null). */
   pauseAtLayer: number | null;
   /** Spagetti / kirli tabla gözetimi (yalnız destekleyen yazıcıda). */
@@ -152,6 +154,19 @@ const ACCENTS = [
  * ("EN4Plus 0.4 PS5+Dummy+Controller+Display Generic PLA 0.2 3h36m-65b2a0d971"); kullanıcı
  * ürünün adını görmeli. Kimlik (eşleştirme anahtarı) HAM addan üretilmeye devam eder.
  */
+/** Bambu kartının parça durumu — atlama denetiminin dosya okuması da buradan tetiklenir (beklemez). */
+function bambuParcaDurumu(printerId: string, host: string, accessCode: string, serial: string): NonNullable<PanelPrinter["parts"]> {
+  bambuAtlamaDenetiminiHazirla(printerId, host, accessCode, serial);
+  const g = bambuAtlamaGorunumu(host, accessCode, serial);
+  return {
+    current: null,
+    excluded: g.atlanan.map(String),
+    pending: g.bekleyen.map(String),
+    failed: g.atlanmayan.map(String),
+    count: 0,
+  };
+}
+
 function cleanFilename(fn: string): string {
   return printJobDisplayName(fn) || fn;
 }
@@ -502,11 +517,9 @@ export async function GET(req: NextRequest) {
           },
           slots,
           // Parça atlama: baskı sürerken düğme açık; parçalar dosyadan diyalog açılınca okunur
-          // (5 sn'lik yoklamaya dosya okuma bindirilmez). Atlananlar rapordaki `s_obj`'dan.
-          parts:
-            bStatus === "printing" || bStatus === "paused"
-              ? { current: null, excluded: bambuAtlananlar(c.host, c.accessCode, c.serial).map(String), count: 0 }
-              : undefined,
+          // (5 sn'lik yoklamaya dosya okuma bindirilmez). Atlananlar rapordaki `s_obj`'dan;
+          // devam edince atlanacaklar ve yazıcının atlamadıkları ayrı (bkz. bambu-atlama.ts).
+          parts: bStatus === "printing" || bStatus === "paused" ? bambuParcaDurumu(c.id, c.host, c.accessCode, c.serial) : undefined,
           job: bJob,
         };
       }

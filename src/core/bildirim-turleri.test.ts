@@ -18,6 +18,7 @@ describe("bildirim türü eşlemesi", () => {
     expect(bildirimTuruBul({ id: "printer-done:p1:1700000000000", type: "printer-done" })).toBe("baski-bitti");
     expect(bildirimTuruBul({ id: "printer-fault:p1:1700000000000", type: "printer-error" })).toBe("baski-sorun");
     expect(bildirimTuruBul({ id: "printer-fault:p1:1700000000000", type: "printer-paused" })).toBe("baski-sorun");
+    expect(bildirimTuruBul({ id: "printer-skip-failed:p1:1700000000000", type: "printer-skip-failed" })).toBe("baski-sorun");
     expect(bildirimTuruBul({ id: "stock-abc", type: "stock" })).toBe("stok");
     expect(bildirimTuruBul({ id: "site-stock-abc", type: "site-stock" })).toBe("stok");
     expect(bildirimTuruBul({ id: "filament-pla__siyah", type: "filament" })).toBe("filament");

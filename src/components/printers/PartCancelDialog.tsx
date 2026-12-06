@@ -17,12 +17,15 @@
  *    hangi numaranın hangi parça olduğu anlaşılmıyordu. Dosya parçaları etiketlediyse harita
  *    3B'ye geçer (gerçek biçimler, üstüne gelince parlayan parça). Tepeden görünüş hazır olana
  *    dek ve 3B açılamazsa yedek olarak kalır.
+ *  • BAMBU (6 Ara 2026): duraklatılmışken istenen iptal "devam edince iptal edilecek" diye
+ *    bekler; yazıcı iptal edilen parçayı basmaya devam ederse parça "atlanmadı" (kırmızı) olur —
+ *    uygulama hiçbir zaman olmamış bir iptali "iptal edildi" diye göstermez.
  */
 import { useCallback, useEffect, useMemo, useState } from "react";
 import dynamic from "next/dynamic";
 import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Button } from "@/components/ui/button";
-import { Loader2, AlertTriangle } from "lucide-react";
+import { Loader2, AlertTriangle, Clock } from "lucide-react";
 import { cn } from "@/lib/utils";
 import {
   cizimSirasi, parcalariSirala, poligonSvg, type Cerceve, type MappedPart, type PartPolygon,
@@ -40,11 +43,15 @@ export interface PartCancelDialogProps {
   currentName: string | null;
   /** Zaten iptal edilmiş parçaların HAM adları. */
   excluded: string[];
+  /** Baskı devam edince iptal edilecek parçalar (Bambu: duraklatılmışken istenen). */
+  pending?: string[];
+  /** Yazıcının atlamadığı — iptal istendiği hâlde basılmaya devam eden parçalar. */
+  failed?: string[];
   onClose: () => void;
   /** Parça listesini yazıcıdan çeker (poligonlar dahil). */
   fetchParts: () => Promise<PartPolygon[]>;
-  /** İptal komutunu gönderir; hata fırlatırsa arayüz mesajı gösterir. */
-  onExclude: (name: string) => Promise<void>;
+  /** İptal komutunu gönderir; hata fırlatırsa arayüz mesajı gösterir. `bekliyor`: devam edince uygulanacak. */
+  onExclude: (name: string) => Promise<void | { bekliyor?: boolean }>;
   onUndo: (name: string) => Promise<void>;
   /** İptal geri alınabilir mi? Bambu'da atlanan parça bir daha basılmaz → düğme gösterilmez. */
   geriAlinabilir?: boolean;
@@ -56,9 +63,25 @@ export interface PartCancelDialogProps {
   reduceMotion?: boolean;
 }
 
+const BOS: string[] = [];
+
+/** ["1.", "3.", "6."] → "1., 3. ve 6." */
+function veIleBagla(l: string[]): string {
+  return l.length > 1 ? `${l.slice(0, -1).join(", ")} ve ${l[l.length - 1]}` : (l[0] ?? "");
+}
+
+/** Tepeden görünüşte parça renkleri (durum → dolgu/çizgi). */
+const POLIGON_RENGI: Record<"iptal" | "bekliyor" | "atlanmadi" | "secili" | "acik", { dolgu: string; cizgi: string }> = {
+  iptal: { dolgu: "oklch(0.5 0 0 / 12%)", cizgi: "oklch(0.5 0 0 / 30%)" },
+  bekliyor: { dolgu: "oklch(0.82 0.15 85 / 16%)", cizgi: "oklch(0.82 0.15 85)" },
+  atlanmadi: { dolgu: "oklch(0.65 0.2 25 / 30%)", cizgi: "oklch(0.65 0.2 25)" },
+  secili: { dolgu: "oklch(0.65 0.2 25 / 42%)", cizgi: "oklch(0.65 0.2 25)" },
+  acik: { dolgu: "oklch(0.72 0.14 220 / 26%)", cizgi: "oklch(0.72 0.14 220 / 70%)" },
+};
+
 export function PartCancelDialog({
-  printerId, frame, currentName, excluded, onClose, fetchParts, onExclude, onUndo, geriAlinabilir = true,
-  model3d, katmanIdx, toolColors, reduceMotion = false,
+  printerId, frame, currentName, excluded, pending = BOS, failed = BOS, onClose, fetchParts, onExclude, onUndo,
+  geriAlinabilir = true, model3d, katmanIdx, toolColors, reduceMotion = false,
 }: PartCancelDialogProps) {
   const [parts, setParts] = useState<MappedPart[] | null>(null);
   const [hata, setHata] = useState<string | null>(null);
@@ -66,6 +89,8 @@ export function PartCancelDialog({
   const [onayda, setOnayda] = useState(false);
   const [calisiyor, setCalisiyor] = useState(false);
   const [sonIptal, setSonIptal] = useState<MappedPart | null>(null);
+  /** Son iptal yazıcıya henüz gitmedi — baskı devam edince gidecek. */
+  const [sonIptalBekliyor, setSonIptalBekliyor] = useState(false);
   const [geriAlindi, setGeriAlindi] = useState(false);
   // 3B: parça etiketli geometri gelince tepeden görünüşün yerine geçer.
   const [geom, setGeom] = useState<ParsedGcode | null>(null);
@@ -102,9 +127,15 @@ export function PartCancelDialog({
     return () => { alive = false; };
   }, [fetchParts, printerId]);
 
+  // Bekleyen: sunucunun söylediği + az önce istenip yoklamaya henüz yansımamış olan.
+  const bekleyenler = useMemo(() => {
+    const ad = sonIptal?.name;
+    const ekle = sonIptalBekliyor && ad && !excluded.includes(ad) && !failed.includes(ad) && !pending.includes(ad);
+    return ekle ? [...pending, ad] : pending;
+  }, [pending, excluded, failed, sonIptal, sonIptalBekliyor]);
   const kalan = useMemo(
-    () => (parts ?? []).filter((p) => !excluded.includes(p.name)).length,
-    [parts, excluded],
+    () => (parts ?? []).filter((p) => !excluded.includes(p.name) && !bekleyenler.includes(p.name)).length,
+    [parts, excluded, bekleyenler],
   );
   /** Son parçayı iptal etmek baskıyı bitirmez — yazıcı dosya sonuna kadar boşa koşar. */
   const sonParca = kalan <= 1;
@@ -119,7 +150,8 @@ export function PartCancelDialog({
     setCalisiyor(true);
     setHata(null);
     try {
-      await onExclude(seciliParca.name);
+      const r = await onExclude(seciliParca.name);
+      setSonIptalBekliyor(!!(r && r.bekliyor));
       setSonIptal(seciliParca);
       setOnayda(false);
       setSecili(null);
@@ -145,12 +177,23 @@ export function PartCancelDialog({
     }
   }, [sonIptal, onUndo]);
 
-  const iptalEdilmis = (p: MappedPart) => excluded.includes(p.name) || sonIptal?.name === p.name;
+  /** Seçilemez: iptal edildi, iptali bekliyor ya da yazıcı atlamadı (aynı istek yazıcıda değişiklik değil). */
+  const iptalEdilmis = (p: MappedPart) =>
+    excluded.includes(p.name) || bekleyenler.includes(p.name) || failed.includes(p.name) || sonIptal?.name === p.name;
+  const parcaDurumu = (p: MappedPart): "atlanmadi" | "bekliyor" | "iptal" | null =>
+    failed.includes(p.name) ? "atlanmadi" : bekleyenler.includes(p.name) ? "bekliyor" : iptalEdilmis(p) ? "iptal" : null;
   const parcaSec = useCallback((ad: string) => { setSecili(ad); setOnayda(false); }, []);
-  const iptaller = useMemo(
-    () => (sonIptal && !excluded.includes(sonIptal.name) ? [...excluded, sonIptal.name] : excluded),
-    [excluded, sonIptal],
-  );
+  // 3B'de taslak görünenler: iptal edilen + iptali bekleyen. Atlanmayan parça BASILIYOR → katı kalır.
+  const iptaller = useMemo(() => {
+    const l = new Set([...excluded, ...bekleyenler]);
+    if (sonIptal && !failed.includes(sonIptal.name)) l.add(sonIptal.name);
+    return [...l].filter((ad) => !failed.includes(ad));
+  }, [excluded, bekleyenler, failed, sonIptal]);
+  const numaralar = (adlar: string[]) =>
+    veIleBagla((parts ?? []).filter((p) => adlar.includes(p.name)).map((p) => `${p.no}.`));
+  const atlanmayanNo = numaralar(failed);
+  const bekleyenNo = numaralar(bekleyenler);
+  const sonIptalTamam = !!sonIptal && !failed.includes(sonIptal.name) && !bekleyenler.includes(sonIptal.name);
   const uc = !!geom && !ucHata && (parts?.length ?? 0) > 0;
   const ucGorunur = uc && ucHazir;
 
@@ -186,19 +229,23 @@ export function PartCancelDialog({
                 {/* Büyük parça ALTTA çizilir → küçük parça üstte ve tıklanabilir kalır. */}
                 {cizimSirasi(parts).map((p) => {
                   const kapali = iptalEdilmis(p);
+                  const durum = parcaDurumu(p);
                   const sec = p.name === secili;
                   const basiliyor = p.name === currentName;
+                  const renk = POLIGON_RENGI[durum ?? (sec ? "secili" : "acik")];
                   return (
                     <polygon
                       key={p.name}
                       points={poligonSvg(p.polygon, frame)}
                       className={cn(
-                        "transition-[fill,stroke] duration-200",
+                        "transition-[fill,stroke] duration-300",
                         kapali ? "pointer-events-none" : "cursor-pointer",
+                        durum === "bekliyor" && !reduceMotion && "animate-pulse",
                       )}
-                      fill={kapali ? "oklch(0.5 0 0 / 12%)" : sec ? "oklch(0.65 0.2 25 / 42%)" : "oklch(0.72 0.14 220 / 26%)"}
-                      stroke={kapali ? "oklch(0.5 0 0 / 30%)" : sec ? "oklch(0.65 0.2 25)" : basiliyor ? "oklch(0.75 0.16 155)" : "oklch(0.72 0.14 220 / 70%)"}
-                      strokeWidth={sec ? 1.4 : 0.7}
+                      fill={renk.dolgu}
+                      stroke={!durum && !sec && basiliyor ? "oklch(0.75 0.16 155)" : renk.cizgi}
+                      strokeWidth={sec || durum === "atlanmadi" ? 1.4 : 0.7}
+                      strokeDasharray={durum === "bekliyor" ? "2 1.4" : undefined}
                       onClick={() => !kapali && parcaSec(p.name)}
                     />
                   );
@@ -211,7 +258,7 @@ export function PartCancelDialog({
                       x={o[0]} y={o[1]}
                       textAnchor="middle" dominantBaseline="central"
                       fontSize="4.5" fontWeight="700"
-                      fill={iptalEdilmis(p) ? "oklch(0.6 0 0)" : "oklch(0.98 0 0)"}
+                      fill={parcaDurumu(p) === "iptal" ? "oklch(0.6 0 0)" : "oklch(0.98 0 0)"}
                       className="pointer-events-none select-none"
                     >
                       {p.no}
@@ -246,6 +293,7 @@ export function PartCancelDialog({
             <div className="flex flex-wrap gap-1.5">
               {parts.map((p) => {
                 const kapali = iptalEdilmis(p);
+                const durum = parcaDurumu(p);
                 return (
                   <button
                     key={p.name}
@@ -254,17 +302,25 @@ export function PartCancelDialog({
                     onMouseEnter={() => setListeUst(p.name)}
                     onMouseLeave={() => setListeUst(null)}
                     className={cn(
-                      "inline-flex items-center gap-1.5 rounded-md border px-2 py-1 text-xs transition-colors",
-                      kapali && "opacity-45 line-through",
+                      "inline-flex items-center gap-1.5 rounded-md border px-2 py-1 text-xs transition-colors duration-300",
+                      durum === "iptal" && "opacity-45 line-through",
+                      durum === "atlanmadi" && "border-destructive/60 bg-destructive/10",
                       p.name === secili && "border-destructive/60 bg-destructive/10",
                       p.name === uzerinde && p.name !== secili && "border-[#3fd0ff]/60 bg-[#3fd0ff]/10",
                     )}
+                    style={durum === "bekliyor" ? { borderColor: "var(--status-paused-line)", backgroundColor: "var(--status-paused-soft)" } : undefined}
                   >
                     <span className="font-semibold tabular-nums">{p.no}. parça</span>
                     {p.name === currentName && !kapali && (
                       <span className="text-[10px] text-muted-foreground">şu an basılıyor</span>
                     )}
-                    {kapali && <span className="text-[10px] text-muted-foreground">iptal edildi</span>}
+                    {durum === "iptal" && <span className="text-[10px] text-muted-foreground">iptal edildi</span>}
+                    {durum === "bekliyor" && (
+                      <span className="inline-flex items-center gap-1 text-[10px]" style={{ color: "var(--status-paused)" }}>
+                        <Clock className={cn("h-3 w-3", !reduceMotion && "motion-safe:animate-pulse")} /> devam edince iptal
+                      </span>
+                    )}
+                    {durum === "atlanmadi" && <span className="text-[10px] font-medium text-destructive">atlanmadı</span>}
                   </button>
                 );
               })}
@@ -280,8 +336,27 @@ export function PartCancelDialog({
               </div>
             )}
 
-            {sonIptal && !geriAlindi && (
-              <div className="flex items-center gap-2 rounded-lg border border-border bg-muted/30 p-2.5">
+            {atlanmayanNo && (
+              <div className="flex items-start gap-2 rounded-lg border border-destructive/50 bg-destructive/10 p-2.5 motion-safe:animate-in motion-safe:fade-in motion-safe:slide-in-from-bottom-1 duration-300">
+                <AlertTriangle className="h-4 w-4 shrink-0 mt-0.5 text-destructive" />
+                <p className="text-xs">
+                  <span className="font-semibold">{atlanmayanNo} parça atlanmadı.</span> Yazıcı basmaya devam ediyor.
+                </p>
+              </div>
+            )}
+
+            {bekleyenNo && (
+              <div
+                className="flex items-start gap-2 rounded-lg border p-2.5 motion-safe:animate-in motion-safe:fade-in motion-safe:slide-in-from-bottom-1 duration-300"
+                style={{ borderColor: "var(--status-paused-line)", backgroundColor: "var(--status-paused-soft)" }}
+              >
+                <Clock className="h-4 w-4 shrink-0 mt-0.5" style={{ color: "var(--status-paused)" }} />
+                <p className="text-xs">Baskı devam edince {bekleyenNo} parça iptal edilecek.</p>
+              </div>
+            )}
+
+            {sonIptal && sonIptalTamam && !geriAlindi && (
+              <div className="flex items-center gap-2 rounded-lg border border-border bg-muted/30 p-2.5 motion-safe:animate-in motion-safe:fade-in duration-300">
                 <p className="flex-1 text-xs">
                   {sonIptal.no}. parça iptal edildi. Yazıcı birkaç saniye içinde atlayacak.
                 </p>

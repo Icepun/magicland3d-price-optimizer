@@ -104,6 +104,10 @@ export interface YaziciDetay {
   parcalar: YaziciParca[];
   /** İptal edilmiş parçaların adları (`YaziciParca.ad`). */
   iptalParcalar: string[];
+  /** Baskı devam edince iptal edilecek parçalar (Bambu: duraklatılmışken istenen). */
+  bekleyenParcalar: string[];
+  /** Yazıcının atlamadığı — iptal istendiği hâlde basılmaya devam eden parçalar. */
+  atlanmayanParcalar: string[];
 }
 
 export const BOS_DETAY: YaziciDetay = {
@@ -127,6 +131,8 @@ export const BOS_DETAY: YaziciDetay = {
   toolColors: [],
   parcalar: [],
   iptalParcalar: [],
+  bekleyenParcalar: [],
+  atlanmayanParcalar: [],
 };
 
 const DAKIKA_MS = 60_000;
@@ -222,10 +228,15 @@ export function yaziciDetayOku(json: string | null | undefined): YaziciDetay | n
       ? d.toolColors.map((c) => (typeof c === "string" && /^#[0-9a-fA-F]{6}$/.test(c) ? c : null))
       : [],
     parcalar: parcalarOku(d.parcalar),
-    iptalParcalar: Array.isArray(d.iptalParcalar)
-      ? d.iptalParcalar.filter((x): x is string => typeof x === "string" && x.length > 0)
-      : [],
+    iptalParcalar: adListesi(d.iptalParcalar),
+    // Eski masaüstü bu alanları yazmaz → boş.
+    bekleyenParcalar: adListesi(d.bekleyenParcalar),
+    atlanmayanParcalar: adListesi(d.atlanmayanParcalar),
   };
+}
+
+function adListesi(v: unknown): string[] {
+  return Array.isArray(v) ? v.filter((x): x is string => typeof x === "string" && x.length > 0) : [];
 }
 
 /** Parça listesi — bozuk/eksik kayıt atlanır (eski masaüstü bu alanı hiç yazmaz → boş). */

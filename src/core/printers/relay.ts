@@ -22,7 +22,8 @@ import {
   moonrakerFileSize, moonrakerStartExisting,
   type MoonrakerMeta, type MoonrakerState,
 } from "./moonraker";
-import { bambuControl, bambuDurumMesaji, bambuSkipObjects, mapBambuState, BAMBU_SPEED_LEVELS } from "./bambu";
+import { bambuAtlanmayanBildirimleri, bambuControl, bambuDurumMesaji, bambuSkipObjects, mapBambuState, BAMBU_SPEED_LEVELS } from "./bambu";
+import { bambuAtlamaDenetiminiHazirla } from "@/lib/bambu-parts";
 import { bitisCapasi } from "./bitis-capasi";
 import { moonrakerTelefonParcalari, bambuTelefonParcalari } from "./telefon-parcalar";
 import {
@@ -284,6 +285,12 @@ async function buildSnapshot(
     const isVar = !!bs.filename && (status === "printing" || status === "paused" || status === "finished");
     const slots = await getBambuSlotsCached(c.host, c.accessCode, c.serial).catch(() => []);
     const aktifSlot = bs.activeTray != null ? slots.find((s) => s.slot === bs.activeTray) : undefined;
+    // İptal edilen parça gerçekten atlanıyor mu: denetimin dosya okuması (gerekirse, beklemez) +
+    // yazıcı atlamadıysa bir kez bildirim.
+    if (status === "printing" || status === "paused") {
+      bambuAtlamaDenetiminiHazirla(c.id, c.host, c.accessCode, c.serial);
+      if (bambuAtlanmayanBildirimleri(c.host, c.serial).length) void notifySkipFailed(c, bs.filename).catch(() => {});
+    }
     // Telefondan parça iptali: yalnız süren/duraklamış işte (iş başına önbellekli).
     const parcaBilgisi = bs.filename && (status === "printing" || status === "paused")
       ? await bambuTelefonParcalari(c.id, c.host, c.accessCode, c.serial, bs.filename).catch(() => null)
@@ -308,6 +315,8 @@ async function buildSnapshot(
       toolColors: isVar ? slotToolColors(slots) : [],
       parcalar: parcaBilgisi?.parcalar ?? [],
       iptalParcalar: parcaBilgisi?.iptalParcalar ?? [],
+      bekleyenParcalar: parcaBilgisi?.bekleyenParcalar ?? [],
+      atlanmayanParcalar: parcaBilgisi?.atlanmayanParcalar ?? [],
     };
     return {
       name: baseName, brand: c.brand, status, online: true, statusMessage,
@@ -625,6 +634,32 @@ async function notifyPrintComplete(c: Cfg, snap: SnapFields): Promise<void> {
   }
   // 2) Mobil push — telefon kapalıyken de bildirim düşer.
   await pushToAllDevices(title, body, { tur: "baski-bitti" }).catch(() => {});
+}
+
+/**
+ * İptal edilen parçayı yazıcı ATLAMADI (basmaya devam ediyor) → kalıcı bildirim + telefon.
+ * Aynı parça için bir kez (çağıran `bambuAtlanmayanBildirimleri` ile süzer).
+ */
+async function notifySkipFailed(c: Cfg, filename: string | null): Promise<void> {
+  const title = "Parça atlanmadı ⚠️";
+  const is = filename ? printJobDisplayName(filename) || filename : null;
+  const body = `${c.name}${is ? ` — ${is}` : ""} · Yazıcı iptal edilen parçayı basmaya devam ediyor.`;
+  if (await bildirimZatenVar("printer-skip-failed", body)) return;
+  try {
+    await prisma.$executeRawUnsafe(
+      `INSERT OR IGNORE INTO "Notification" ("id","type","severity","title","body","href","createdAt") VALUES (?,?,?,?,?,?,?)`,
+      `printer-skip-failed:${c.id}:${Date.now()}`,
+      "printer-skip-failed",
+      "critical",
+      title,
+      body,
+      "/printers",
+      toDbDate(new Date())
+    );
+  } catch {
+    /* Notification tablosu yoksa sessiz geç */
+  }
+  await pushToAllDevices(title, body, { tur: "baski-sorun" }).catch(() => {});
 }
 
 /** Baskı hatayla durdu / duraklatıldı → kalıcı Notification (KRİTİK) + mobil push.

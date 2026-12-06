@@ -68,6 +68,8 @@ export function bildirimTuruBul(b: { id: string; type?: string | null }): Bildir
   if (id.startsWith("printer-done:") || tip === "printer-done") return "baski-bitti";
   if (
     id.startsWith("printer-fault:") ||
+    id.startsWith("printer-skip-failed:") ||
+    tip === "printer-skip-failed" ||
     tip === "printer-error" ||
     tip === "printer-paused" ||
     /^printer-.+-(error|paused)$/.test(id) ||

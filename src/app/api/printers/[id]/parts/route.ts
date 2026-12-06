@@ -3,9 +3,9 @@ import { printerCfgCached } from "@/core/printers/config-cache";
 import { ensureRuntimeSchema } from "@/lib/runtime-schema";
 import { jsonError } from "@/lib/api-error";
 import { fetchMoonrakerObjects } from "@/core/printers/moonraker";
-import { bambuAtlananlar, getBambuStatus, mapBambuState } from "@/core/printers/bambu";
+import { bambuAtlamaGorunumu, getBambuStatus, mapBambuState } from "@/core/printers/bambu";
 import { bambuNesnePoligonlari } from "@/core/printers/bambu-objects";
-import { bambuParcaBilgisi } from "@/lib/bambu-parts";
+import { bambuAtlamaDenetiminiHazirla, bambuParcaBilgisi } from "@/lib/bambu-parts";
 
 export const dynamic = "force-dynamic";
 
@@ -50,9 +50,13 @@ export async function GET(_req: NextRequest, { params }: { params: Promise<{ id:
           neden: "Bu baskıda parça etiketi yok. Dilimleyicide nesne etiketlemeyi açıp yeniden dilimle.",
         });
       }
+      bambuAtlamaDenetiminiHazirla(id, cfg.host, cfg.accessCode, cfg.serial);
+      const g = bambuAtlamaGorunumu(cfg.host, cfg.accessCode, cfg.serial);
       return NextResponse.json({
         parts: bambuNesnePoligonlari(bilgi.nesneler),
-        excluded: bambuAtlananlar(cfg.host, cfg.accessCode, cfg.serial).map(String),
+        excluded: g.atlanan.map(String),
+        pending: g.bekleyen.map(String),
+        failed: g.atlanmayan.map(String),
       });
     }
 

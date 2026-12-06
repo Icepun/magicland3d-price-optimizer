@@ -78,9 +78,10 @@ export async function POST(req: NextRequest, { params }: { params: Promise<{ id:
         if (!bilgi?.etiketli || !bilgi.nesneler.some((n) => n.id === kimlik)) {
           return NextResponse.json({ error: "Bu parça şu anki baskıda bulunamadı." }, { status: 400 });
         }
-        await bambuSkipObjects(cfg.host, cfg.accessCode, cfg.serial, [kimlik]);
+        // Duraklatılmışken gönderilmez — baskı devam edince gönderilir (bkz. bambuSkipObjects).
+        const r = await bambuSkipObjects(cfg.host, cfg.accessCode, cfg.serial, [kimlik]);
         bumpBambuStatus(cfg.host, cfg.serial);
-        return NextResponse.json({ ok: true });
+        return NextResponse.json({ ok: true, bekliyor: !!r.bekliyor });
       }
       if (action === "unexcludeObject") {
         return NextResponse.json({ error: "Bambu'da atlanan parça geri alınamaz." }, { status: 400 });

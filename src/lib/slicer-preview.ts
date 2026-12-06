@@ -130,6 +130,26 @@ export async function zipDizini(oku: AralikOkuyucu, toplamBoyut: number): Promis
   return merkeziAyristir(merkez);
 }
 
+/** Yerel başlık değişken uzunlukta → başlığı okuyup girdinin gerçek veri başlangıcını bul. */
+async function girdiVeriBasi(oku: AralikOkuyucu, g: ZipGirdi): Promise<number | null> {
+  const yerelBas = await oku(g.yerelOfset, g.yerelOfset + 29);
+  if (yerelBas.length < 30) return null;
+  return g.yerelOfset + 30 + yerelBas.readUInt16LE(26) + yerelBas.readUInt16LE(28);
+}
+
+/**
+ * Girdinin TAMAMI, olay döngüsünü KİLİTLEMEDEN çözülür (zlib iş parçacığında). Dev plaka gcode'u
+ * (onlarca MB) için: eşzamanlı çözme o süre boyunca yazıcı yoklamasını da durdurur.
+ */
+export async function zipGirdiVerisiTam(oku: AralikOkuyucu, g: ZipGirdi): Promise<Buffer | null> {
+  const veriBas = await girdiVeriBasi(oku, g);
+  if (veriBas == null || g.sikisikBoyut <= 0) return null;
+  const ham = await oku(veriBas, veriBas + g.sikisikBoyut - 1);
+  if (g.yontem === 0) return ham;
+  if (g.yontem !== 8) return null;
+  return await new Promise<Buffer | null>((coz) => zlib.inflateRaw(ham, (err, veri) => coz(err ? null : veri)));
+}
+
 /**
  * TEK bir zip girdisinin içeriği (yalnız o girdinin baytları okunur).
  *
@@ -141,12 +161,8 @@ export async function zipGirdiVerisi(
   g: ZipGirdi,
   enFazlaCikti?: number
 ): Promise<Buffer | null> {
-  // Yerel başlık değişken uzunlukta → başlığı okuyup gerçek veri başlangıcını bul.
-  const yerelBas = await oku(g.yerelOfset, g.yerelOfset + 29);
-  if (yerelBas.length < 30) return null;
-  const adUz = yerelBas.readUInt16LE(26);
-  const ekUz = yerelBas.readUInt16LE(28);
-  const veriBas = g.yerelOfset + 30 + adUz + ekUz;
+  const veriBas = await girdiVeriBasi(oku, g);
+  if (veriBas == null) return null;
 
   // Çıktı sınırı varsa, o kadarını üretecek kadar sıkışık bayt yeter (gcode ~5x sıkışır).
   const okunacak =

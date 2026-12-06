@@ -22,6 +22,10 @@ import { processSingleton } from "./process-singleton";
 import { bambuHataAciklamasi, bambuHataKodu, bambuModelOneki, hmsAciklamasi } from "./bambu-hms";
 import { uyariKisalt } from "../yazici-uyari";
 import { BAMBU_FILAMENT_PROFILI, renkKodu } from "./filament-tipleri";
+import {
+  atlamaBeklet, atlamaGonderildi, atlamaGorunumu, atlamaRaporuIsle, dizinGerekli, yeniAtlamaDurumu,
+  type AtlamaDurumu, type AtlamaGorunumu, type SatirDizini,
+} from "./bambu-atlama";
 import * as net from "node:net";
 import crypto from "node:crypto";
 
@@ -240,6 +244,7 @@ function ensureConn(host: string, accessCode: string, serial: string): Conn {
         Object.assign(conn.print, msg.print);
         conn.hasData = true;
         conn.lastMessageAt = Date.now();
+        atlamaTuru(conn, host, serial);
       }
     } catch {
       /* JSON olmayan mesajları yok say */
@@ -377,11 +382,21 @@ export async function getBambuStatus(host: string, accessCode: string, serial: s
     printErrorText,
     hmsCount: hmsArr.length,
     hmsCodes: warnings.map((w) => w.code),
-    warnings,
+    // Yazıcının atlamadığı parça uyarısı HMS listesine KARIŞMAZ (kod yok, duraklatma nedeni değil).
+    warnings: atlamaUyarisiEkle(warnings, host, serial),
     speedLevel: typeof p.spd_lvl === "number" ? p.spd_lvl : null,
     activeTray: aktif,
     statusReason: bambuStatusReason(gcodeState, printError, warnings, printErrorText),
   };
+}
+
+/** İptal edilen parça yazıcı tarafından atlanmadıysa kartta/telefonda görünen uyarı. */
+export const ATLANMADI_UYARISI = "Parça atlanmadı. Yazıcı iptal edilen parçayı basmaya devam ediyor.";
+
+function atlamaUyarisiEkle(warnings: BambuWarning[], host: string, serial: string): BambuWarning[] {
+  const d = atlamaDurumlari.get(atlamaAnahtari(host, serial));
+  if (!d?.atlanmayan.size) return warnings;
+  return [...warnings, { code: "", level: "serious", text: ATLANMADI_UYARISI }];
 }
 
 /**
@@ -566,10 +581,96 @@ export function atlananParcalar(print: Record<string, unknown> | undefined): num
   return ham.map((x) => Number(x)).filter((n) => Number.isFinite(n) && n > 0);
 }
 
-/** Şu an atlanmış parçalar (bellekteki son rapordan — ağ yok). */
-export function bambuAtlananlar(host: string, accessCode: string, serial: string): number[] {
+// ── Parça atlama: bekletme + gerçekten atlandı mı denetimi (mantık: bambu-atlama.ts) ─────────
+
+/** Yazıcı başına atlama durumu — süreç genelinde tek (bağlantı havuzuyla aynı gerekçe). */
+const atlamaDurumlari = processSingleton("bambuAtlamaDurumlari", () => new Map<string, AtlamaDurumu>());
+const atlamaAnahtari = (host: string, serial: string) => `${host}|${serial}`;
+
+function atlamaDurumuAl(host: string, serial: string): AtlamaDurumu {
+  const k = atlamaAnahtari(host, serial);
+  let d = atlamaDurumlari.get(k);
+  if (!d) {
+    d = yeniAtlamaDurumu();
+    atlamaDurumlari.set(k, d);
+  }
+  return d;
+}
+
+function isAdi(print: Record<string, unknown>): string | null {
+  const ad = print.subtask_name || print.gcode_file;
+  return typeof ad === "string" && ad ? ad : null;
+}
+
+function satirNo(print: Record<string, unknown>): number | null {
+  const n = Number(print.mc_print_line_number);
+  return Number.isFinite(n) && n > 0 ? n : null;
+}
+
+function skipKomutu(conn: Conn, serial: string, liste: number[], cb?: (err?: Error) => void): void {
+  conn.client.publish(
+    `device/${serial}/request`,
+    JSON.stringify({ print: { sequence_id: "0", command: "skip_objects", obj_list: liste } }),
+    { qos: 0 },
+    cb,
+  );
+}
+
+/** Her raporda: bekletilen atlamayı zamanı gelince gönder, atlanmış parçanın basılıp basılmadığına bak. */
+function atlamaTuru(conn: Conn, host: string, serial: string): void {
+  const sObj = atlananParcalar(conn.print);
+  let d = atlamaDurumlari.get(atlamaAnahtari(host, serial));
+  if (!d && sObj.length === 0) return; // hiç atlama yok → durum bile açılmaz
+  d ??= atlamaDurumuAl(host, serial);
+  const gcodeState = typeof conn.print.gcode_state === "string" ? conn.print.gcode_state : null;
+  const gonder = atlamaRaporuIsle(d, { is: isAdi(conn.print), durum: gcodeState, satir: satirNo(conn.print), sObj }, Date.now());
+  if (gonder && conn.connected) {
+    console.log(`[bambu] ${host}: bekletilen parça atlaması gönderiliyor (${gonder.join(",")})`);
+    skipKomutu(conn, serial, gonder, (err) => {
+      if (err) console.warn(`[bambu] ${host}: bekletilen atlama gönderilemedi:`, err.message);
+    });
+  }
+}
+
+/** Atlama görünümü: atlanan / devam edince atlanacak / yazıcının atlamadığı (bellekten — ağ yok). */
+export function bambuAtlamaGorunumu(host: string, accessCode: string, serial: string): AtlamaGorunumu {
   const conn = conns.get(connKey(host, serial, accessCode));
-  return conn?.hasData ? atlananParcalar(conn.print) : [];
+  const sObj = conn?.hasData ? atlananParcalar(conn.print) : [];
+  return atlamaGorunumu(atlamaDurumlari.get(atlamaAnahtari(host, serial)), sObj);
+}
+
+/** Şu an atlanmış parçalar — yazıcının atlamadığı kanıtlananlar HARİÇ (bellekten — ağ yok). */
+export function bambuAtlananlar(host: string, accessCode: string, serial: string): number[] {
+  return bambuAtlamaGorunumu(host, accessCode, serial).atlanan;
+}
+
+/**
+ * Denetim için dosyanın satır dizini gerekiyor mu? Gerekiyorsa işin adını döner (dizin o işe
+ * bağlanır). Atlanmış ya da bekleyen parça yokken hiçbir şey okunmaz.
+ */
+export function bambuAtlamaDiziniGerekli(host: string, accessCode: string, serial: string): string | null {
+  const conn = conns.get(connKey(host, serial, accessCode));
+  if (!conn?.hasData) return null;
+  const d = atlamaDurumlari.get(atlamaAnahtari(host, serial));
+  return dizinGerekli(d, atlananParcalar(conn.print)) ? d!.is : null;
+}
+
+/** Okunan satır dizinini işe bağla (iş bu arada değiştiyse yok sayılır). */
+export function bambuAtlamaDiziniVer(host: string, serial: string, is: string, dizin: SatirDizini): void {
+  const d = atlamaDurumlari.get(atlamaAnahtari(host, serial));
+  if (!d || d.is !== is) return;
+  d.dizin = dizin;
+  d.dizinIs = is;
+  d.sonSatir = null;
+}
+
+/** Yazıcının atlamadığı ve henüz bildirilmemiş parçalar — döndürülenler bildirildi sayılır. */
+export function bambuAtlanmayanBildirimleri(host: string, serial: string): number[] {
+  const d = atlamaDurumlari.get(atlamaAnahtari(host, serial));
+  if (!d) return [];
+  const yeni = [...d.atlanmayan].filter((id) => !d.bildirilen.has(id));
+  for (const id of yeni) d.bildirilen.add(id);
+  return yeni;
 }
 
 /**
@@ -579,13 +680,16 @@ export function bambuAtlananlar(host: string, accessCode: string, serial: string
  * atlananlarla BİRLEŞTİRİLİP gönderilir (yazıcı listeyi toptan yorumlasa da atlananlar geri
  * gelmez). Doğrulama: komuttan SONRA gelen raporun `s_obj` alanında kimliğin görünmesi.
  * Ölçüldü (23 Eyl 2026): A1 yazılımı 01.08'in raporu `s_obj` taşıyor.
+ *
+ * DURAKLATILMIŞKEN gönderilmez (`bekliyor: true` döner): o anda gönderilen atlama yazıcıda
+ * kabul görünüp UYGULANMIYOR (bkz. bambu-atlama.ts). İstek tutulur, devam edince gönderilir.
  */
 export async function bambuSkipObjects(
   host: string,
   accessCode: string,
   serial: string,
   ids: number[],
-): Promise<{ verified: boolean }> {
+): Promise<{ verified: boolean; bekliyor?: boolean }> {
   const conn = ensureConn(host, accessCode, serial);
   if (!conn.connected) throw new Error("Yazıcı bağlı değil — komut gönderilmedi.");
   if (!conn.hasData || Date.now() - conn.lastMessageAt > BAMBU_FRESH_MS) {
@@ -603,17 +707,24 @@ export async function bambuSkipObjects(
 
   const hedef = ids.filter((n) => Number.isFinite(n) && n > 0);
   if (!hedef.length) throw new Error("Atlanacak parça seçilmedi.");
-  const liste = [...new Set([...atlananParcalar(conn.print), ...hedef])];
+
+  const d = atlamaDurumuAl(host, serial);
+  if (durum === "PAUSE") {
+    // Yazıcının listesinde zaten olan parça yeniden istenmez (aynı listeyi göndermek yazıcı için
+    // değişiklik değil — ölçüldü).
+    const sObj = atlananParcalar(conn.print);
+    const yeni = hedef.filter((id) => !sObj.includes(id));
+    if (yeni.length) atlamaBeklet(d, isAdi(conn.print), yeni);
+    return { verified: false, bekliyor: yeni.length > 0 };
+  }
+
+  const liste = [...new Set([...atlananParcalar(conn.print), ...d.bekleyen.keys(), ...hedef])];
   const sentAfterMs = conn.lastMessageAt;
   // QoS 0 — diğer kontrol komutlarıyla aynı hayalet-komut koruması (bkz. bambuControl).
   await new Promise<void>((resolve, reject) => {
-    conn.client.publish(
-      `device/${serial}/request`,
-      JSON.stringify({ print: { sequence_id: "0", command: "skip_objects", obj_list: liste } }),
-      { qos: 0 },
-      (err) => (err ? reject(new Error("Komut yazıcıya iletilemedi.")) : resolve()),
-    );
+    skipKomutu(conn, serial, liste, (err) => (err ? reject(new Error("Komut yazıcıya iletilemedi.")) : resolve()));
   });
+  atlamaGonderildi(d, liste);
   publishPushall(conn, serial);
   const son = Date.now() + 8000;
   while (Date.now() < son) {

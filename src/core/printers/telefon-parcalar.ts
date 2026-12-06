@@ -14,7 +14,7 @@
  */
 import { processSingleton } from "./process-singleton";
 import { fetchMoonrakerObjects } from "./moonraker";
-import { bambuAtlananlar } from "./bambu";
+import { bambuAtlamaGorunumu } from "./bambu";
 import { bambuNesnePoligonlari } from "./bambu-objects";
 import { bambuParcaBilgisi } from "@/lib/bambu-parts";
 import { parcalariSirala, type PartPolygon } from "@/app/printers/part-map";
@@ -72,13 +72,17 @@ export async function moonrakerTelefonParcalari(
 
 export async function bambuTelefonParcalari(
   printerId: string, host: string, accessCode: string, serial: string, filename: string,
-): Promise<{ parcalar: YaziciParca[]; iptalParcalar: string[] }> {
+): Promise<{ parcalar: YaziciParca[]; iptalParcalar: string[]; bekleyenParcalar: string[]; atlanmayanParcalar: string[] }> {
   const parcalar = await onbellekli(`${printerId}|${filename}`, async () => {
     const bilgi = await bambuParcaBilgisi(printerId, filename);
     return bilgi?.etiketli ? telefonParcalari(bambuNesnePoligonlari(bilgi.nesneler)) : [];
   });
+  if (!parcalar.length) return { parcalar, iptalParcalar: [], bekleyenParcalar: [], atlanmayanParcalar: [] };
+  const g = bambuAtlamaGorunumu(host, accessCode, serial);
   return {
     parcalar,
-    iptalParcalar: parcalar.length ? bambuAtlananlar(host, accessCode, serial).map(String) : [],
+    iptalParcalar: g.atlanan.map(String),
+    bekleyenParcalar: g.bekleyen.map(String),
+    atlanmayanParcalar: g.atlanmayan.map(String),
   };
 }

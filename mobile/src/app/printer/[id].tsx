@@ -248,6 +248,8 @@ export default function YaziciEkrani() {
         <ParcaIptalKarti
           parcalar={d.parcalar}
           iptaller={d.iptalParcalar}
+          bekleyenler={d.bekleyenParcalar}
+          atlanmayanlar={d.atlanmayanParcalar}
           basilan={d.currentObject}
           mesgul={mesgul}
           onIptal={(p) => gonder(s, "exclude", p.ad)}
