@@ -245,6 +245,19 @@ export class HepsiburadaClient {
   }
 
   /**
+   * HB kataloğuyla EŞLEŞMİŞ ürünler — `matchedHbProductInfo[].images` görselin CDN şablonunu verir
+   * (`…/s/777/{size}/….jpg`). Katalog listesi görseli yalnız dosya adıyla verdiği için görsel buradan
+   * alınır (bkz. lib/hepsiburada-gorsel). Spring-pageable (page 0-tabanlı + size).
+   */
+  async listMatchedProducts(params: { page?: number; size?: number } = {}): Promise<unknown> {
+    const page = params.page ?? 0;
+    const size = params.size ?? 100;
+    return this.request<unknown>(
+      `${this.hosts.mpop}/product/api/products/products-by-merchant-and-status?merchantId=${encodeURIComponent(this.credentials.merchantId)}&productStatus=MATCHED&page=${page}&size=${size}`
+    );
+  }
+
+  /**
    * Paket statü listesi — `/orders` (Open) DIŞINDAKİ siparişler. status: "" = paketlenmiş/yolda,
    * "shipped" | "delivered" | "undelivered". **ÖZET döner (OrderNumber + tarih; tutar/kalem YOK)** →
    * tutarlar `getOrderDetail` ile çekilir. (DOĞRULANDI canlı: delivered 35, shipped 4, undelivered 1.)

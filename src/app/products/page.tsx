@@ -35,6 +35,7 @@ import { listeCekiminiDurdur, listeZamani, urunListesiGetir, urunListesiniYamala
 import { thumbUrl } from "@/lib/image";
 import { ProductPrintModal } from "@/components/products/ProductPrintModal";
 import { MatchListingModal } from "@/components/products/MatchListingModal";
+import { PazaryeriGorseli } from "@/components/products/pazaryeri-gorseli";
 import { SHOPIFY_OZET_ANAHTARI, ShopifyEkleDialog } from "@/components/products/ShopifyEkleDialog";
 import { fetchJson } from "@/lib/fetch-json";
 import { Skeleton } from "@/components/ui/skeleton";
@@ -3280,16 +3281,7 @@ function MarketplaceAddModal({
                         key={u.id}
                         className="w-full p-3 rounded-md flex items-center gap-3 border border-transparent hover:bg-muted/40"
                       >
-                        {u.imageUrl ? (
-                          <div className="w-10 h-10 rounded border bg-muted shrink-0 overflow-hidden">
-                            {/* eslint-disable-next-line @next/next/no-img-element */}
-                            <img src={u.imageUrl} alt={u.name} className="w-full h-full object-contain" />
-                          </div>
-                        ) : (
-                          <div className="w-10 h-10 rounded bg-muted shrink-0 flex items-center justify-center">
-                            <Package className="h-5 w-5 text-muted-foreground/60" />
-                          </div>
-                        )}
+                        <PazaryeriGorseli src={u.imageUrl} alt={u.name} />
                         <div className="flex-1 min-w-0">
                           <p className="text-sm font-medium line-clamp-1">{u.name}</p>
                           <p className="text-[10px] text-muted-foreground font-mono">

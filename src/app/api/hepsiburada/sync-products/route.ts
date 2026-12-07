@@ -10,6 +10,7 @@ import { getHepsiburadaCredentials } from "@/services/hepsiburada-settings";
 import { jsonError } from "@/lib/api-error";
 import { ensureRuntimeSchema } from "@/lib/runtime-schema";
 import { nowDbDateSql } from "@/lib/sqlite-date";
+import { hbGorselleriTopla } from "@/lib/hepsiburada-gorsel";
 
 /**
  * Hepsiburada ürün/listing senkronu (Shopify ana ürün kaynağı):
@@ -22,8 +23,9 @@ import { nowDbDateSql } from "@/lib/sqlite-date";
  * kilitli (isLocked), askıda/dondurulmuş (isSuspended/isFrozen) ATLANIR.
  *
  * İSİM/BARKOD: Listing API'si sadece sku/fiyat/stok verir → ürün ADI + HB barkodu KATALOG'tan
- * (all-products-of-merchant) merchantSku ile join edilir. (Görsel: katalog yalnız dosya adı verir,
- * çözülebilir CDN URL'i olmadığından şimdilik görsel yok.)
+ * (all-products-of-merchant) merchantSku ile join edilir. GÖRSEL: katalog yalnız dosya adı verir →
+ * adres eşleşmiş ürünler ucundan (MATCHED) gelir, yalnız havuz yazılırken ("add-new"/"full"); bu
+ * istek başarısız olursa senkron görselsiz sürer, var olan görsel silinmez (lib/hepsiburada-gorsel).
  */
 const Schema = z.object({
   mode: z.enum(["full", "add-new", "refresh-prices"]).default("full"),
@@ -85,6 +87,14 @@ export async function POST(req: NextRequest) {
     await ensureRuntimeSchema();
     const input = Schema.parse(await req.json().catch(() => ({})));
     const client = new HepsiburadaClient(await getHepsiburadaCredentials());
+    // Görseller isteğe bağlı: katalog/listing taramasıyla AYNI ANDA çekilir (~6 sayfa × 0,4 sn), hata
+    // senkronu durdurmaz. Yalnız fiyat yenilemede havuz yazılmadığı için hiç çekilmez.
+    const gorselSozu: Promise<Map<string, string>> | null =
+      input.mode === "refresh-prices"
+        ? null
+        : hbGorselleriTopla((sayfa) => client.listMatchedProducts({ page: sayfa, size: 100 })).catch(
+            () => new Map<string, string>()
+          );
 
     // 1) KATALOG: merchantSku → ürün adı + HB barkod + kategori (isim/barkod zenginleştirme).
     const catalog = new Map<string, CatalogInfo>();
@@ -194,11 +204,14 @@ export async function POST(req: NextRequest) {
       const writes: { sql: string; args: unknown[] }[] = [];
       const LISTING_SQL = `INSERT INTO Listing (id, productId, platform, externalId, externalSku, barcode, salePrice, listPrice, stock, isActive, lastSyncedAt, createdAt, updatedAt)
                VALUES (?, ?, 'hepsiburada', ?, ?, ?, ?, NULL, ?, 1, ${nowDbDateSql()}, ${nowDbDateSql()}, ${nowDbDateSql()})`;
+      // Görsel gelmediyse (istek düştü / ürün henüz eşleşmedi) kayıtlı görsel KORUNUR.
       const UNMATCHED_SQL = `INSERT INTO UnmatchedListing (id, platform, externalId, externalSku, barcode, name, categoryName, price, stock, imageUrl, lastSeenAt, createdAt)
-             VALUES (?, 'hepsiburada', ?, ?, ?, ?, ?, ?, ?, NULL, ${nowDbDateSql()}, ${nowDbDateSql()})
+             VALUES (?, 'hepsiburada', ?, ?, ?, ?, ?, ?, ?, ?, ${nowDbDateSql()}, ${nowDbDateSql()})
              ON CONFLICT(platform, externalId) DO UPDATE SET
                externalSku=excluded.externalSku, barcode=excluded.barcode, name=excluded.name,
-               categoryName=excluded.categoryName, price=excluded.price, stock=excluded.stock, lastSeenAt=${nowDbDateSql()}`;
+               categoryName=excluded.categoryName, price=excluded.price, stock=excluded.stock,
+               imageUrl=COALESCE(excluded.imageUrl, UnmatchedListing.imageUrl), lastSeenAt=${nowDbDateSql()}`;
+      const gorseller = gorselSozu ? await gorselSozu : new Map<string, string>();
 
       for (const f of fetched.values()) {
         // HB barkodu VEYA merchantSku ürünün barcode/sku'suyla tutarsa otomatik bağla; tutmazsa havuz.
@@ -217,7 +230,7 @@ export async function POST(req: NextRequest) {
         } else {
           writes.push({
             sql: UNMATCHED_SQL,
-            args: [`unmatched_hepsiburada_${f.hbSku || f.merchantSku}`, f.hbSku, f.merchantSku, f.hbBarcode, f.name, f.categoryName, Number.isFinite(f.price) ? f.price : 0, f.stock],
+            args: [`unmatched_hepsiburada_${f.hbSku || f.merchantSku}`, f.hbSku, f.merchantSku, f.hbBarcode, f.name, f.categoryName, Number.isFinite(f.price) ? f.price : 0, f.stock, gorseller.get(f.merchantSku) ?? null],
           });
           unmatched++;
         }
@@ -241,7 +254,7 @@ export async function POST(req: NextRequest) {
           ...keepIds
         );
       }
-      return { linked, unmatched };
+      return { linked, unmatched, images: gorseller.size };
     }
 
     let result: Record<string, number> = {};

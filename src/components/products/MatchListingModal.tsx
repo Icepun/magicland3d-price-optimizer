@@ -11,9 +11,10 @@ import {
 import { Input } from "@/components/ui/input";
 import { Button } from "@/components/ui/button";
 import { formatCurrency } from "@/lib/utils";
-import { Search, RefreshCw, Loader2, Package } from "lucide-react";
+import { Search, RefreshCw, Loader2 } from "lucide-react";
 import { toast } from "sonner";
 import { fetchJson } from "@/lib/fetch-json";
+import { PazaryeriGorseli } from "./pazaryeri-gorseli";
 
 interface UnmatchedListing {
   id: string;
@@ -238,20 +239,7 @@ export function MatchListingModal({
                   disabled={match.isPending}
                   className="w-full text-left p-3 rounded-md hover:bg-muted/60 transition-colors flex items-center gap-3 border border-transparent hover:border-primary/30 disabled:opacity-50"
                 >
-                  {u.imageUrl ? (
-                    <div className="w-10 h-10 rounded border bg-muted shrink-0 overflow-hidden">
-                      {/* eslint-disable-next-line @next/next/no-img-element */}
-                      <img
-                        src={u.imageUrl}
-                        alt={u.name}
-                        className="w-full h-full object-contain"
-                      />
-                    </div>
-                  ) : (
-                    <div className="w-10 h-10 rounded bg-muted shrink-0 flex items-center justify-center">
-                      <Package className="h-5 w-5 text-muted-foreground/60" />
-                    </div>
-                  )}
+                  <PazaryeriGorseli src={u.imageUrl} alt={u.name} />
                   <div className="flex-1 min-w-0">
                     <p className="text-sm font-medium line-clamp-1">{u.name}</p>
                     <p className="text-[10px] text-muted-foreground font-mono">

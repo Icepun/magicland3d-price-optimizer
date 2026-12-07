@@ -18,5 +18,11 @@ export function thumbUrl(url: string | null | undefined, px = 100): string | nul
   if (ty) {
     return `${ty[1]}/mnresize/${px}/${px}/${ty[2]}`;
   }
+  // Hepsiburada CDN: `/s/{klasör}/{boyut}/` yol parçası boyutu seçer (100, 200-200, 500-500 …;
+  // curl ile doğrulandı: 500-500 43KB → 100-100 ~4KB).
+  const hb = url.match(/^(https?:\/\/productimages\.hepsiburada\.net\/s\/\d+\/)[^/]+(\/.+)$/i);
+  if (hb) {
+    return `${hb[1]}${px}-${px}${hb[2]}`;
+  }
   return url;
 }
