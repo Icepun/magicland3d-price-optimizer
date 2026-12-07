@@ -909,6 +909,7 @@ export async function moonrakerStartExisting(host: string, port: number, filenam
       headMapping.forEach((head, idx) => { if (typeof head === "number" && head >= 0) tm[idx] = head; });
       if (Object.keys(tm).length) toolMap = tm;
     }
+    await yarimBosaltmayiKapat(host, port);
     await moonrakerGcodeScript(host, port, buildSnapmakerStartScript(filename, meta, prefs, toolMap));
     return;
   }
@@ -1063,8 +1064,75 @@ async function moonrakerGcodeScript(
   if (!res.ok) {
     const t = await res.text().catch(() => "");
     console.warn(`[moonraker] gcode script HTTP ${res.status}: ${t.slice(0, 200)}`);
+    if (/auto feeding batch is in progress/i.test(t)) throw new Error(BOSALTMA_SURUYOR);
     throw new Error(failMessage);
   }
+}
+
+const BOSALTMA_SURUYOR = "Yazıcıda filament boşaltma sürüyor — bitince tekrar başlat.";
+
+/**
+ * U1 boşaltma OTURUMU (`AUTO_FEEDING_BATCH` makrosunun `doing` değişkeni) baskıya engel mi?
+ *   • "temiz"   — oturum yok.
+ *   • "suruyor" — bir kafa gerçekten boşaltılıyor/ısınıyor (ana durum IDLE değil ya da kanal etkin).
+ *   • "yarim"   — oturum açık kalmış ama yazıcı boşta: kapatılabilir.
+ *
+ * NEDEN (8 Ara 2026, U1 Alt): boşaltmanın ortasında uygulama güncelleme için kapandı →
+ * `ACTION=STOP` hiç gitmedi, `doing` true kaldı ve yazıcı her başlatmayı "auto feeding batch is
+ * in progress, cannot start print!" diye reddetti; kullanıcı yalnız "Baskı başlatılamadı" gördü.
+ * Ana durum bilinmiyorsa (alan yok) temkinli: "suruyor" — gerçek boşaltmanın ısıtıcısı kapanmasın.
+ */
+export type BosaltmaOturumu = "temiz" | "yarim" | "suruyor";
+const ETKIN_KANAL = /(heating|doing|heat_finish|prepar)/i;
+
+export function bosaltmaOturumuKarari(status: unknown): BosaltmaOturumu {
+  const st = (status && typeof status === "object" ? status : {}) as Record<string, any>;
+  if (st["gcode_macro AUTO_FEEDING_BATCH"]?.doing !== true) return "temiz";
+  const ana = st.machine_state_manager?.main_state;
+  if (typeof ana !== "number" || ana !== 0) return "suruyor";
+  for (const yon of ["filament_feed left", "filament_feed right"]) {
+    const kanallar = st[yon];
+    if (!kanallar || typeof kanallar !== "object") continue;
+    for (const k of Object.values(kanallar as Record<string, any>)) {
+      if (ETKIN_KANAL.test(String(k?.channel_state ?? "")) || ETKIN_KANAL.test(String(k?.channel_action_state ?? ""))) {
+        return "suruyor";
+      }
+    }
+  }
+  return "yarim";
+}
+
+async function bosaltmaOturumuOku(host: string, port: number): Promise<BosaltmaOturumu | null> {
+  try {
+    const res = await mreq(
+      host, port,
+      `/printer/objects/query?gcode_macro%20AUTO_FEEDING_BATCH=doing&machine_state_manager&filament_feed%20left&filament_feed%20right`,
+      undefined, 4000,
+    );
+    if (!res.ok) return null;
+    return bosaltmaOturumuKarari(unwrap(await res.json())?.status);
+  } catch {
+    return null; // okunamadı → engel sayılmaz; yazıcı gerçekten reddederse mesaj yine anlaşılır
+  }
+}
+
+/**
+ * Snapmaker baskısından HEMEN ÖNCE: yarım kalmış boşaltma oturumunu kapat (`ACTION=STOP` yalnız
+ * ısıtıcıları kapatıp bayrağı siler, hareket yok). İki kafa arasında ana durum bir an IDLE olur →
+ * "yarim" ancak kısa bir aradan sonra İKİNCİ okumada da öyleyse kapatılır. Gerçek boşaltma
+ * sürüyorsa açık mesajla durur. Kapatıldıysa true.
+ */
+export async function yarimBosaltmayiKapat(host: string, port: number, opts: { teyitMs?: number } = {}): Promise<boolean> {
+  const ilk = await bosaltmaOturumuOku(host, port);
+  if (ilk == null || ilk === "temiz") return false;
+  if (ilk === "suruyor") throw new Error(BOSALTMA_SURUYOR);
+  await new Promise((r) => setTimeout(r, opts.teyitMs ?? 3000));
+  const ikinci = await bosaltmaOturumuOku(host, port);
+  if (ikinci == null || ikinci === "temiz") return false;
+  if (ikinci === "suruyor") throw new Error(BOSALTMA_SURUYOR);
+  console.warn("[moonraker] yarım kalmış filament boşaltma oturumu kapatılıyor (AUTO_FEEDING_BATCH ACTION=STOP)");
+  await moonrakerGcodeScript(host, port, "AUTO_FEEDING_BATCH ACTION=STOP", { timeoutMs: 15_000 });
+  return true;
 }
 
 /** Ham Moonraker metadata — Snapmaker WITH_PARAMETERS alanları için. Yükleme sonrası tarama
@@ -1532,6 +1600,7 @@ export async function moonrakerUploadAndPrint(
     if (ft) (meta as any).filament_type = ft;
   }
   // toolMap geçilir → metadata dizileri (filament_type/nozzle_temp/…) fiziksel kafalara hizalanır.
+  await yarimBosaltmayiKapat(host, port);
   await moonrakerGcodeScript(host, port, buildSnapmakerStartScript(filename, meta, opts.prefs, activeToolMap));
   // Yazıcıdaki dosya = parça iptali komutları eklenmiş G-code (sıkıştırılmış gittiyse yazıcı açar).
   // Kafa eşlemesi dosyada DEĞİL başlatma komutunda → bu boyut her eşlemede aynı dosyayı gösterir.
