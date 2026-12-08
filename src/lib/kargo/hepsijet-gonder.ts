@@ -14,6 +14,8 @@ import { barkodUret, stdGovdesi, type KargoKisisi } from "./hepsijet-govde";
 import { hepsijetHesabiOku } from "./hepsijet-hesap";
 import { hepsijetIlleri, hepsijetMahalleleri } from "./hepsijet-yerler";
 import { barkodlaGonderi, gonderiOzeti, siparisinAcikGonderisi } from "./kargo-gonderileri";
+import { kilitAl, kilitBirak } from "./kilit";
+import { onayiKapat } from "./kargo-onay";
 
 /**
  * KARGO OLUŞTUR (Shopify siparişi → HepsiJet). Berke'nin onayladığı akış (19 Kas 2026):
@@ -169,8 +171,35 @@ export interface KargoOlusturSonucu {
   etiketHazir: boolean;
 }
 
-/** HepsiJet gönderisini aç, kaydet, etiketi yerel kopyaya yaz. Basma ayrı adım (`hepsijetEtiketiBas`). */
+/** Aynı sipariş için başka bir bilgisayar (ya da otomatik kargo) şu an gönderi açıyor. */
+export class KargoMesgul extends KullaniciHatasi {
+  constructor() {
+    super("Bu siparişin kargosu şu an oluşturuluyor. Biraz sonra tekrar bak.");
+    this.name = "KargoMesgul";
+  }
+}
+
+/** Sipariş başına kilidin ömrü — HepsiJet isteği en çok ~30 sn sürer; çöken süreç kilidi bu kadar tutar. */
+const ACMA_KILIDI_OMRU_MS = 2 * 60_000;
+
+/**
+ * HepsiJet gönderisini aç, kaydet, etiketi yerel kopyaya yaz. Basma ayrı adım (`hepsijetEtiketiBas`).
+ *
+ * Sipariş başına KİLİTLİ: elle açma ile otomatik kargo (`kargo-otomatik`) ya da Mac ile Windows aynı
+ * anda aynı siparişe gönderi açarsa HepsiJet'te iki gönderi doğardı — kurye ikisi için de gelir.
+ */
 export async function kargoGonderisiAc(girdi: KargoOlusturGirdisi): Promise<KargoOlusturSonucu> {
+  await ensureRuntimeSchema();
+  const kilit = await kilitAl(`kargo.ac.${siparisKimligi(PLATFORM, girdi.siparisId)}`, ACMA_KILIDI_OMRU_MS);
+  if (!kilit) throw new KargoMesgul();
+  try {
+    return await kilitliAc(girdi);
+  } finally {
+    await kilitBirak(kilit);
+  }
+}
+
+async function kilitliAc(girdi: KargoOlusturGirdisi): Promise<KargoOlusturSonucu> {
   const [bilgi, { hj, ortam }, hesap, acik] = await Promise.all([
     siparisOku(girdi.siparisId),
     hepsijet(),
@@ -206,7 +235,6 @@ export async function kargoGonderisiAc(girdi: KargoOlusturGirdisi): Promise<Karg
   const zpl = zplBul(yanit.govde);
   if (zpl) kopyaKaydet(barkod, [zpl]);
   const simdi = Date.now();
-  await ensureRuntimeSchema();
   const satir = await remotePrisma.cargoShipment.create({
     data: {
       id: `cs_${randomUUID().replace(/-/g, "")}`,
@@ -223,6 +251,8 @@ export async function kargoGonderisiAc(girdi: KargoOlusturGirdisi): Promise<Karg
     },
   });
   console.info(`[kargo] HepsiJet gönderisi açıldı: ${bilgi.ad} → ${barkod} (${ortam})`);
+  // Otomatik kargonun "onayın gerekiyor" uyarısı (varsa) artık geçersiz.
+  await onayiKapat(satir.externalOrderId);
   return { gonderi: gonderiOzeti(satir), siparisNo: bilgi.ad, etiketHazir: Boolean(zpl) };
 }
 

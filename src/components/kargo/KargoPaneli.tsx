@@ -3,7 +3,7 @@
 import { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { toast } from "sonner";
-import { ChevronDown, Loader2, RefreshCw, Store, Truck, X } from "lucide-react";
+import { AlertTriangle, ChevronDown, Loader2, RefreshCw, Store, Truck, X } from "lucide-react";
 import { fetchJson } from "@/lib/fetch-json";
 import { cn } from "@/lib/utils";
 import { siparisKimligi } from "@/core/order-line-cost";
@@ -17,9 +17,25 @@ import { KARGO_DURUM_STILI, saatYaz } from "./kargo-stil";
 
 export const KARGO_GONDERILERI_ANAHTARI = ["kargo-gonderileri"] as const;
 
-/** Shopify siparişlerinin HepsiJet gönderileri ("sh-<no>" → özet). Sipariş listesinden AYRI, sık tazelenir. */
+/** Otomatik kargonun açamadığı, kullanıcının onayını bekleyen sipariş. */
+export interface KargoOnayi {
+  siparisId: string;
+  no: string;
+  neden: string;
+  an: number;
+}
+
+interface KargoVerisi {
+  gonderiler: Record<string, KargoGonderiOzeti>;
+  onaylar?: Record<string, KargoOnayi>;
+}
+
+/**
+ * Shopify siparişlerinin HepsiJet gönderileri ("sh-<no>" → özet) ve onay bekleyen siparişler.
+ * Sipariş listesinden AYRI, sık tazelenir.
+ */
 export function useKargoGonderileri(etkin: boolean) {
-  const q = useQuery<{ gonderiler: Record<string, KargoGonderiOzeti> }>({
+  const q = useQuery<KargoVerisi>({
     queryKey: KARGO_GONDERILERI_ANAHTARI,
     queryFn: () => fetchJson("/api/kargo/gonderiler"),
     enabled: etkin,
@@ -27,7 +43,7 @@ export function useKargoGonderileri(etkin: boolean) {
     refetchInterval: 60_000,
     refetchOnWindowFocus: true,
   });
-  return q.data?.gonderiler;
+  return { gonderiler: q.data?.gonderiler, onaylar: q.data?.onaylar };
 }
 
 interface KargoluSiparis {
@@ -37,16 +53,25 @@ interface KargoluSiparis {
   cargoProvider: string | null;
   hepsijetBarkodu?: string | null;
   kargoGonderisi?: KargoGonderiOzeti | null;
+  kargoOnayi?: KargoOnayi | null;
 }
 
 /**
  * Gönderiyi siparişe işle: etiket anahtarı (barkod) ve — Shopify'da henüz takip yoksa — takip
  * numarası/firma. İptal edilen gönderinin barkodu etikete ve takibe girmez.
  */
-export function kargoyuSipariseEkle<T extends KargoluSiparis>(o: T, gonderiler: Record<string, KargoGonderiOzeti> | undefined): T {
+export function kargoyuSipariseEkle<T extends KargoluSiparis>(
+  o: T,
+  gonderiler: Record<string, KargoGonderiOzeti> | undefined,
+  onaylar?: Record<string, KargoOnayi>
+): T {
   if (o.platform !== "shopify" || !gonderiler) return o;
-  const g = gonderiler[siparisKimligi("shopify", o.id)];
-  if (!g) return o;
+  const kimlik = siparisKimligi("shopify", o.id);
+  const g = gonderiler[kimlik];
+  if (!g) {
+    const onay = onaylar?.[kimlik];
+    return onay ? { ...o, kargoOnayi: onay } : o;
+  }
   const gecerli = g.durum !== "iptal";
   return {
     ...o,
@@ -57,8 +82,19 @@ export function kargoyuSipariseEkle<T extends KargoluSiparis>(o: T, gonderiler: 
   };
 }
 
-/** Satır başlığındaki küçük durum rozeti. */
-export function KargoDurumRozeti({ gonderi }: { gonderi?: KargoGonderiOzeti | null }) {
+/** Satır başlığındaki küçük durum rozeti. Gönderi yok ama otomatik kargo onay bekliyorsa sarı "Kargo onayı". */
+export function KargoDurumRozeti({ gonderi, onay }: { gonderi?: KargoGonderiOzeti | null; onay?: KargoOnayi | null }) {
+  if ((!gonderi || gonderi.durum === "iptal") && onay) {
+    return (
+      <span
+        className="inline-flex items-center gap-1 rounded-full bg-yellow-400/12 px-1.5 py-px text-[9px] font-semibold text-yellow-300 ring-1 ring-yellow-400/30 animate-in fade-in zoom-in-95 duration-300"
+        title={onay.neden}
+      >
+        <AlertTriangle className="h-2.5 w-2.5" />
+        Kargo onayı
+      </span>
+    );
+  }
   if (!gonderi || gonderi.durum === "iptal") return null;
   const stil = KARGO_DURUM_STILI[gonderi.durum];
   return (
@@ -87,7 +123,7 @@ export function KargoDurumRozeti({ gonderi }: { gonderi?: KargoGonderiOzeti | nu
 export function KargoPaneli({
   siparis,
 }: {
-  siparis: { id: string; orderNumber: string; statusKind: string; kargoGonderisi?: KargoGonderiOzeti | null };
+  siparis: { id: string; orderNumber: string; statusKind: string; kargoGonderisi?: KargoGonderiOzeti | null; kargoOnayi?: KargoOnayi | null };
 }) {
   const qc = useQueryClient();
   const [acik, setAcik] = useState(false);
@@ -97,8 +133,8 @@ export function KargoPaneli({
 
   const guncelle = (yeni: KargoGonderiOzeti | null) => {
     if (!yeni) return;
-    qc.setQueryData<{ gonderiler: Record<string, KargoGonderiOzeti> }>(KARGO_GONDERILERI_ANAHTARI, (eski) =>
-      eski ? { gonderiler: { ...eski.gonderiler, [siparisKimligi("shopify", siparis.id)]: yeni } } : eski
+    qc.setQueryData<KargoVerisi>(KARGO_GONDERILERI_ANAHTARI, (eski) =>
+      eski ? { ...eski, gonderiler: { ...eski.gonderiler, [siparisKimligi("shopify", siparis.id)]: yeni } } : eski
     );
   };
 
@@ -216,13 +252,22 @@ export function KargoPaneli({
       {olusturulabilir && (
         <>
           {g?.durum === "iptal" && <p className="text-[10px] text-muted-foreground">Önceki kargo iptal edildi.</p>}
+          {!g && siparis.kargoOnayi && (
+            <p className="flex items-start gap-1 text-[10px] leading-snug text-yellow-300 animate-in fade-in slide-in-from-bottom-1 duration-300">
+              <AlertTriangle className="mt-px h-3 w-3 shrink-0" />
+              <span className="min-w-0">{siparis.kargoOnayi.neden}</span>
+            </p>
+          )}
           <button
             type="button"
             onClick={() => setAcik(true)}
-            className="group inline-flex w-full items-center justify-center gap-1.5 rounded-md bg-gradient-to-r from-[#9B5CFF]/20 to-[#4F8CFF]/20 px-2.5 py-1.5 text-xs font-semibold text-foreground ring-1 ring-[#7A7EFF]/30 transition-all duration-200 hover:from-[#9B5CFF]/30 hover:to-[#4F8CFF]/30 hover:ring-[#7A7EFF]/50 active:scale-[0.98]"
+            className={cn(
+              "group inline-flex w-full items-center justify-center gap-1.5 rounded-md bg-gradient-to-r from-[#9B5CFF]/20 to-[#4F8CFF]/20 px-2.5 py-1.5 text-xs font-semibold text-foreground ring-1 ring-[#7A7EFF]/30 transition-all duration-200 hover:from-[#9B5CFF]/30 hover:to-[#4F8CFF]/30 hover:ring-[#7A7EFF]/50 active:scale-[0.98]",
+              !g && siparis.kargoOnayi && "ring-yellow-400/50 hover:ring-yellow-400/70"
+            )}
           >
             <Truck className="h-3.5 w-3.5 transition-transform duration-300 group-hover:translate-x-0.5" />
-            Kargo oluştur
+            {!g && siparis.kargoOnayi ? "Kontrol et ve oluştur" : "Kargo oluştur"}
           </button>
         </>
       )}
@@ -245,5 +290,53 @@ function ShopifySatiri({ g }: { g: KargoGonderiOzeti }) {
       <Store className="h-3 w-3 shrink-0" />
       <span className="min-w-0">{metin}</span>
     </p>
+  );
+}
+
+/**
+ * Siparişler'in üstünde: otomatik kargonun açamadığı, onayını bekleyen siparişler. "Kontrol et" iki
+ * sütunlu kargo ekranını açar; gönderi açılınca satır kendiliğinden kalkar.
+ */
+export function KargoOnayBandi({ siparisler }: { siparisler: { id: string; orderNumber: string; kargoOnayi: KargoOnayi }[] }) {
+  const [acik, setAcik] = useState<{ id: string; no: string } | null>(null);
+  if (siparisler.length === 0 && !acik) return null;
+  return (
+    <>
+      {siparisler.length > 0 && (
+        <div className="overflow-hidden rounded-xl border border-yellow-400/25 bg-yellow-400/[0.06] animate-in fade-in slide-in-from-top-2 duration-300 motion-reduce:animate-none">
+          <div className="flex items-center gap-2 px-3 pt-2.5 pb-1.5">
+            <span className="relative flex h-2 w-2">
+              <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-yellow-400 opacity-60 motion-reduce:animate-none" />
+              <span className="relative inline-flex h-2 w-2 rounded-full bg-yellow-400" />
+            </span>
+            <p className="text-xs font-semibold text-yellow-200">Kargo için onayın gerekiyor</p>
+            <span className="rounded-full bg-yellow-400/15 px-1.5 text-[10px] font-semibold tabular-nums text-yellow-200">{siparisler.length}</span>
+          </div>
+          <ul className="divide-y divide-yellow-400/10">
+            {siparisler.map((s, i) => (
+              <li
+                key={s.id}
+                className="flex items-center gap-3 px-3 py-1.5 animate-in fade-in slide-in-from-left-1 duration-300 motion-reduce:animate-none"
+                style={{ animationDelay: `${i * 50}ms`, animationFillMode: "both" }}
+              >
+                <span className="w-14 shrink-0 text-xs font-semibold tabular-nums">{s.orderNumber}</span>
+                <span className="min-w-0 flex-1 truncate text-[11px] text-muted-foreground" title={s.kargoOnayi.neden}>
+                  {s.kargoOnayi.neden}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setAcik({ id: s.id, no: s.orderNumber })}
+                  className="group inline-flex shrink-0 items-center gap-1 rounded-md bg-yellow-400/15 px-2 py-1 text-[11px] font-semibold text-yellow-100 ring-1 ring-yellow-400/30 transition-all duration-200 hover:bg-yellow-400/25 hover:ring-yellow-400/50 active:scale-[0.97]"
+                >
+                  <Truck className="h-3 w-3 transition-transform duration-300 group-hover:translate-x-0.5" />
+                  Kontrol et
+                </button>
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
+      {acik && <KargoOlusturDialog siparisId={acik.id} siparisNo={acik.no} onClose={() => setAcik(null)} />}
+    </>
   );
 }

@@ -29,7 +29,7 @@ export const MASAUSTU_BILDIRIM_TURLERI: readonly BildirimTuruBilgisi[] = [
   ...TELEFON_BILDIRIM_TURLERI,
   { anahtar: "stok", ad: "Stok", aciklama: "Bir ürünün stoğu bitince" },
   { anahtar: "filament", ad: "Filament", aciklama: "Bir filament bitince" },
-  { anahtar: "kargo", ad: "Kargo itirazı", aciklama: "Pazaryeri fazla desi kesince" },
+  { anahtar: "kargo", ad: "Kargo", aciklama: "Kargo onayın gerekince ya da fazla desi kesilince" },
 ];
 
 const GECERLI = new Set<string>(MASAUSTU_BILDIRIM_TURLERI.map((t) => t.anahtar));

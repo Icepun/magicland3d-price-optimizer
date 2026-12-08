@@ -9,7 +9,8 @@ import { notifyNewOrders, yeniSiparisAdayKimlikleri, type NotifyOrder } from "./
 import { processSingleton } from "@/core/printers/process-singleton";
 import { perfYaz } from "./server-perf-log";
 import { loadFilamentSettings } from "@/lib/filament-settings";
-import { ShopifyClient } from "@/services/shopify-client";
+import { ShopifyClient, type ShopifyOrder } from "@/services/shopify-client";
+import { otomatikKargoTuru } from "@/lib/kargo/kargo-otomatik";
 import { getShopifyCredentials } from "@/services/shopify-settings";
 import { TrendyolClient } from "@/services/trendyol-client";
 import { getTrendyolCredentials } from "@/services/trendyol-settings";
@@ -281,9 +282,14 @@ function hbText(...values: unknown[]): string {
 /** Trendyol'da hâlâ aksiyon bekleyen (hazırlanacak) statüler. */
 const TRENDYOL_ACTIONABLE = new Set(["Created", "Awaiting", "Picking", "Invoiced"]);
 
+/** Son taramanın ham Shopify listesi — otomatik kargo aynı listeyi kullanır (ikinci istek yok). */
+let sonShopifyListesi: ShopifyOrder[] = [];
+
 async function fetchShopifyScan(): Promise<ScanOrder[]> {
+  sonShopifyListesi = [];
   const client = new ShopifyClient(await getShopifyCredentials());
   const list = await client.listOrders({ sinceDays: 2, limit: 50 });
+  sonShopifyListesi = list;
   return list.map((o) => {
     const fulfillment = (o.fulfillmentStatus || "").toUpperCase();
     const financial = (o.financialStatus || "").toUpperCase();
@@ -644,6 +650,8 @@ async function scanTick(): Promise<void> {
       // ancak gövde tazelenince girer → burada bir kez canlı tazelenir (arkada, beklenmez).
       siparisGovdesiniTazele();
     }
+    // Yeni Shopify siparişine HepsiJet kargosu (adres emin değilse Siparişler'de onay ister).
+    if (sonShopifyListesi.length > 0 && !dbPaused()) await otomatikKargoTuru(sonShopifyListesi);
     const inventory = await loadInventory();
     const bildirimler = buildInventoryNotifications(inventory);
     const iz = JSON.stringify([bildirimler.map((b) => b.id), inventory.readTypes]);

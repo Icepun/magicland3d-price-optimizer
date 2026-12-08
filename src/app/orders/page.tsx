@@ -21,7 +21,7 @@ import Link from "next/link";
 import { thumbUrl } from "@/lib/image";
 import { fetchJson } from "@/lib/fetch-json";
 import { KargoDesiDuzenle } from "@/components/orders/KargoDesiDuzenle";
-import { KargoDurumRozeti, KargoPaneli, kargoyuSipariseEkle, useKargoGonderileri } from "@/components/kargo/KargoPaneli";
+import { KargoDurumRozeti, KargoOnayBandi, KargoPaneli, kargoyuSipariseEkle, useKargoGonderileri, type KargoOnayi } from "@/components/kargo/KargoPaneli";
 import type { KargoGonderiOzeti } from "@/core/kargo-gonderisi";
 import { ozetDonemEtiketi } from "@/lib/ozet-donemi";
 import { formatRelativeTime } from "@/lib/format";
@@ -214,6 +214,8 @@ interface UnifiedOrder {
   /** Shopify: uygulamadan açılan HepsiJet gönderisi (ayrı uçtan, canlı — `kargoyuSipariseEkle`). */
   hepsijetBarkodu?: string | null;
   kargoGonderisi?: KargoGonderiOzeti | null;
+  /** Shopify: otomatik kargo açamadı, kullanıcının onayını bekliyor. */
+  kargoOnayi?: KargoOnayi | null;
   /** Mikro ihracat (Trendyol) — müşterinin ülkesi; satış KDV'siz hesaplanır. */
   microExport?: { ulke: string | null } | null;
   /** Kalem/tutar bilgisi platformdan alınamadı → üstteki toplamlara girmez. */
@@ -718,10 +720,23 @@ export default function OrdersPage() {
   };
 
   // Kargo durumu sipariş listesinden ayrı ve sık tazelenir (liste önbellekli, kargo canlı).
-  const kargoGonderileri = useKargoGonderileri(Boolean(data?.orders?.some((o) => o.platform === "shopify")));
+  const { gonderiler: kargoGonderileri, onaylar: kargoOnaylari } = useKargoGonderileri(
+    Boolean(data?.orders?.some((o) => o.platform === "shopify"))
+  );
   const orders = useMemo(
-    () => (data?.orders ?? []).map((o) => kargoyuSipariseEkle(o, kargoGonderileri)),
-    [data, kargoGonderileri]
+    () => (data?.orders ?? []).map((o) => kargoyuSipariseEkle(o, kargoGonderileri, kargoOnaylari)),
+    [data, kargoGonderileri, kargoOnaylari]
+  );
+  // Otomatik kargonun açamadığı, hâlâ gönderilmeyi bekleyen siparişler (en eski üstte).
+  const kargoOnayBekleyenler = useMemo(
+    () =>
+      orders
+        .filter(
+          (o): o is typeof o & { kargoOnayi: KargoOnayi } =>
+            Boolean(o.kargoOnayi) && !o.kargoGonderisi && (o.statusKind === "pending" || o.statusKind === "processing")
+        )
+        .sort((a, b) => a.kargoOnayi.an - b.kargoOnayi.an),
+    [orders]
   );
   const summary = data?.summary;
   const dakikaDamgasi = useDakika();
@@ -1424,6 +1439,8 @@ export default function OrdersPage() {
           </Button>
         </div>
       )}
+
+      <KargoOnayBandi siparisler={kargoOnayBekleyenler} />
 
       {/* Durum filtreleri — hazırlık görünümünün kapsamı zaten sabit, orada gösterilmez. */}
       {view === "liste" && (
@@ -2509,7 +2526,10 @@ const OrderRow = memo(function OrderRow({
               <span className="font-semibold text-sm tabular-nums">{order.orderNumber}</span>
               <span className="text-[11px] text-muted-foreground">{fmtDate(order.date)}</span>
               <EtiketBasildiIsareti siparis={order} />
-              <KargoDurumRozeti gonderi={order.kargoGonderisi} />
+              <KargoDurumRozeti
+                gonderi={order.kargoGonderisi}
+                onay={order.statusKind === "pending" || order.statusKind === "processing" ? order.kargoOnayi : null}
+              />
               {order.microExport && (
                 <span
                   className="inline-flex items-center gap-1 rounded-full bg-sky-500/12 px-1.5 py-px text-[9px] font-semibold text-sky-500 animate-in fade-in zoom-in-95 duration-300"

@@ -13,6 +13,9 @@ import { hepsijetKimligi } from "@/services/hepsijet-settings";
 import { ShopifyClient } from "@/services/shopify-client";
 import { getShopifyCredentials } from "@/services/shopify-settings";
 import { takiptekiGonderiler, type GonderiSatiri } from "./kargo-gonderileri";
+import { eskiGonderileriBenimse } from "./kargo-benimse";
+import { hepsijetHesabiOku } from "./hepsijet-hesap";
+import { kilitAl, kilitBirak } from "./kilit";
 
 /**
  * KARGO TAKİBİ — uygulamadan açılan HepsiJet gönderilerinin durumunu çeker ve Shopify'ı
@@ -23,7 +26,11 @@ import { takiptekiGonderiler, type GonderiSatiri } from "./kargo-gonderileri";
  *  • TEST ORTAMI gönderisi Shopify'a ASLA yazılmaz (gerçek müşteriye sahte takip maili gitmesin).
  *
  * Mac ve Windows aynı anda açık olabilir: Shopify adımı satırı koşullu güncellemeyle SAHİPLENEREK
- * yapılır (çift gönderim açılmasın). Durum yazımı yalnız değişen satıra yapılır.
+ * yapılır (çift gönderim / çift teslim olayı olmasın). Durum yazımı yalnız değişen satıra yapılır.
+ *
+ * Her turun başında panelden açılmış, Shopify'da HepsiJet barkoduyla gönderilmiş ama teslim
+ * işaretlenmemiş siparişler de takibe alınır (`kargo-benimse`, 8 Ara 2026) — yalnız bulut
+ * veritabanında (test sunucusunun yerel kopyası gerçek siparişleri benimsemesin).
  */
 
 const TUR_ARALIGI_MS = 10 * 60_000;
@@ -50,6 +57,8 @@ export interface KargoTuruSonucu {
   degisen: number;
   shopifyGonderildi: number;
   shopifyTeslim: number;
+  /** Panelden açılmış olup bu turda takibe alınan gönderi sayısı. */
+  benimsenen: number;
 }
 
 /** Tek tur (aynı anda ikinci tur başlamaz; çağıran süren turu bekler). */
@@ -63,16 +72,17 @@ export function kargoTakibiTuru(): Promise<KargoTuruSonucu> {
 }
 
 async function tur(): Promise<KargoTuruSonucu> {
-  const sonuc: KargoTuruSonucu = { sorgulanan: 0, degisen: 0, shopifyGonderildi: 0, shopifyTeslim: 0 };
-  const satirlar = await takiptekiGonderiler();
-  if (satirlar.length === 0) return sonuc;
-
+  const sonuc: KargoTuruSonucu = { sorgulanan: 0, degisen: 0, shopifyGonderildi: 0, shopifyTeslim: 0, benimsenen: 0 };
   let kimlik;
   try {
     kimlik = await hepsijetKimligi();
   } catch {
     return sonuc; // HepsiJet kurulu değil
   }
+  sonuc.benimsenen = await benimsemeAdimi(kimlik.ortam);
+
+  const satirlar = await takiptekiGonderiler();
+  if (satirlar.length === 0) return sonuc;
   // Yalnız şu an seçili ortamın gönderileri sorgulanabilir (öbürünün oturumu yok).
   const izlenecek = satirlar.filter((s) => s.environment === kimlik.ortam && !kargoSonDurumMu(s.status));
   const hj = new HepsijetClient(kimlik);
@@ -117,6 +127,24 @@ async function tur(): Promise<KargoTuruSonucu> {
     }
   }
   return sonuc;
+}
+
+/**
+ * Panelden açılmış gönderileri takibe al. İsteğe bağlı adım: hata turu DURDURMAZ. Yalnız canlı
+ * HepsiJet + bulut veritabanı (testte `MLHUB_KARGO_BENIMSE=1`).
+ */
+async function benimsemeAdimi(ortam: string): Promise<number> {
+  const bulut = Boolean(process.env.TURSO_DATABASE_URL?.trim()) || process.env.MLHUB_KARGO_BENIMSE === "1";
+  if (ortam !== "prod" || !bulut) return 0;
+  try {
+    const hesap = await hepsijetHesabiOku();
+    if (!hesap) return 0;
+    const shopify = new ShopifyClient(await getShopifyCredentials());
+    return (await eskiGonderileriBenimse(shopify, hesap.barkodOnEki)).length;
+  } catch (hata) {
+    console.warn("[kargo] Panelden açılan gönderiler okunamadı:", hata instanceof Error ? hata.message : hata);
+    return 0;
+  }
 }
 
 function gercekGonderimMi(id: string | null | undefined): id is string {
@@ -205,7 +233,25 @@ async function shopifyGonderildiIsaretle(shopify: ShopifyClient, s: GonderiSatir
   }
 }
 
+/**
+ * Teslim işaretini bu bilgisayar adına sahiplen (iki masaüstü aynı turda DELIVERED olayını iki kez
+ * yazmasın → müşteriye iki "teslim edildi" maili). Geçici `AppSetting` satırı; iş bitince silinir,
+ * çökmüş sahiplik 10 dk sonra devralınır.
+ */
 async function shopifyTeslimIsaretle(shopify: ShopifyClient, s: GonderiSatiri): Promise<boolean> {
+  const sahip = await kilitAl(`kargo.teslim.${s.barcode}`, SAHIPLIK_OMRU_MS);
+  if (!sahip) return false;
+  try {
+    // Sahiplenene kadar başka bilgisayar bitirmiş olabilir.
+    const taze = await remotePrisma.cargoShipment.findUnique({ where: { barcode: s.barcode }, select: { shopifyDeliveredAtMs: true } });
+    if (taze?.shopifyDeliveredAtMs != null) return false;
+    return await teslimYaz(shopify, s);
+  } finally {
+    await kilitBirak(sahip);
+  }
+}
+
+async function teslimYaz(shopify: ShopifyClient, s: GonderiSatiri): Promise<boolean> {
   const id = s.shopifyFulfillmentId as string;
   try {
     await shopify.teslimEdildiIsaretle(id, new Date(s.lastEventAtMs ?? Date.now()));

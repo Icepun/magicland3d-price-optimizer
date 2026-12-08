@@ -15,6 +15,7 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { cn } from "@/lib/utils";
 import { baglantiDurumu, type BaglantiTonu } from "@/lib/baglanti-ozeti";
 import { HepsijetHesapKarti } from "@/components/kargo/HepsijetHesapKarti";
+import { OtomatikKargoKarti } from "@/components/kargo/OtomatikKargoKarti";
 import { N11Karti } from "@/components/entegrasyon/N11Karti";
 import { PlugZap, RefreshCw, ShieldCheck, ShoppingBag, Settings2, Plus, KeyRound, Store, Truck, CheckCircle2 } from "lucide-react";
 
@@ -955,6 +956,7 @@ function HepsijetTab() {
         </Card>
       )}
 
+      <OtomatikKargoKarti />
       <HepsijetHesapKarti />
     </div>
   );
