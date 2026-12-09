@@ -12,6 +12,11 @@
  *
  * Yalnız "Accepted" kalemler iade sayılır: "Created"/"WaitingInAction" henüz sonuçlanmamış,
  * "Cancelled"/"Rejected" ise iade olmamış taleplerdir.
+ *
+ * KISMİ İADE (Berke'nin kararı, 9 Ara 2026: "iade edilen ürünü düş"): çok ürünlü pakette yalnız
+ * bir ürün iade edilince paket yine "Delivered" kalır ve tutarı (totalPrice) DEĞİŞMEZ. İade edilen
+ * satır talepteki `orderLine.id` ile siparişin satır kimliğinden bulunur; ciro, komisyon ve ürün
+ * maliyeti o satır kadar düşülür (`trendyolKismiIade`). Satır bulunamazsa tahmin YAPILMAZ.
  */
 
 /** İade talebinin bu kuralın okuduğu kısmı — alanların hepsi savunmalı okunur. */
@@ -48,6 +53,11 @@ export interface TrendyolPaketIadesi {
   kabulAdet: number;
   /** Kabul edilmiş kalemi olan sipariş satırı sayısı. */
   satirSayisi: number;
+  /**
+   * Sipariş satırı kimliği (`orderLine.id`) → kabul edilmiş adet. Kimliği gelmeyen satır burada
+   * YOKTUR — o paketin kısmi iadesi satıra bağlanamaz, tutara dokunulmaz.
+   */
+  satirAdetleri?: Record<string, number>;
 }
 
 export type TrendyolIadeDurumu = "tam" | "kismi";
@@ -81,7 +91,7 @@ export function trendyolIadeleri(
   talepler: readonly TrendyolIadeTalebi[]
 ): Map<string, TrendyolPaketIadesi> {
   const gorulen = new Set<string>();
-  const sonuc = new Map<string, { kabulAdet: number; satirlar: Set<string> }>();
+  const sonuc = new Map<string, { kabulAdet: number; satirlar: Set<string>; adetler: Record<string, number> }>();
   for (const talep of talepler) {
     const anahtar = paketAnahtari(talep?.orderOutboundPackageId);
     if (!anahtar) continue;
@@ -93,15 +103,19 @@ export function trendyolIadeleri(
           ci?.id == null ? `${anahtar}:${satirKimligi}:${kalemSirasi}` : String(ci.id);
         if (gorulen.has(kalemKimligi)) continue;
         gorulen.add(kalemKimligi);
-        const paket = sonuc.get(anahtar) ?? { kabulAdet: 0, satirlar: new Set<string>() };
+        const paket = sonuc.get(anahtar) ?? { kabulAdet: 0, satirlar: new Set<string>(), adetler: {} };
         paket.kabulAdet += 1;
         paket.satirlar.add(satirKimligi);
+        if (kalem?.orderLine?.id != null) paket.adetler[satirKimligi] = (paket.adetler[satirKimligi] ?? 0) + 1;
         sonuc.set(anahtar, paket);
       }
     }
   }
   return new Map(
-    [...sonuc].map(([anahtar, p]) => [anahtar, { kabulAdet: p.kabulAdet, satirSayisi: p.satirlar.size }])
+    [...sonuc].map(([anahtar, p]) => [
+      anahtar,
+      { kabulAdet: p.kabulAdet, satirSayisi: p.satirlar.size, satirAdetleri: p.adetler },
+    ])
   );
 }
 
@@ -117,6 +131,70 @@ export function trendyolIadeDurumu(
   if (!iade || iade.kabulAdet <= 0) return null;
   if (!Number.isFinite(paketAdet) || paketAdet <= 0) return null;
   return iade.kabulAdet >= paketAdet ? "tam" : "kismi";
+}
+
+/** Kısmi iadenin sipariş satırlarına uygulanmış hâli (satır sırası siparişteki sırayla aynı). */
+export interface TrendyolKismiIade {
+  /** İade sonrası KALAN adet — kâr hesabına giren adet. */
+  kalanAdetler: number[];
+  /** İade edilen adet — kargoya çıkmış ama geri gelmiş (gidiş kargosunun desisine girer). */
+  iadeAdetleri: number[];
+  /** Müşteriye geri ödenen tutar: satır fiyatı (indirimli) × iade adedi, TL. */
+  iadeTutari: number;
+  /** İade düşülmüş paket tutarı — siparişin cirosu. */
+  kalanTutar: number;
+}
+
+const kurus = (tl: number) => Math.round(tl * 100) / 100;
+
+/**
+ * KISMİ İADEYİ SATIRLARA UYGULA — masaüstü ve telefon aynı fonksiyonu çağırır.
+ *
+ * Ölçüldü (9 Ara 2026, 11895812516): paket 869,98 = iki satırın `price` toplamı (434,99 + 434,99);
+ * talepteki `orderLine.id` siparişin satır `id`'siyle aynı. Satıcının ödeme kaydında iade hareketi
+ * 449,99 borç + 15 kupon iptali = 434,99 — yani geri ödenen tutar satırın `price`'ı.
+ *
+ * BİLİNMEYEN ≠ İADE: iade edilen her adet bir satıra bağlanamıyorsa (kimlik yok/eşleşmiyor, adet
+ * satırı aşıyor, fiyat geçersiz) null döner — çağıran eski davranışa (yalnız işaret) düşer.
+ */
+export function trendyolKismiIade(
+  satirlar: ReadonlyArray<{
+    id?: string | number | null;
+    lineId?: string | number | null;
+    quantity?: number | string | null;
+    price?: number | string | null;
+  }>,
+  iade: TrendyolPaketIadesi | undefined,
+  paketTutari: number
+): TrendyolKismiIade | null {
+  if (!iade || iade.kabulAdet <= 0 || !iade.satirAdetleri) return null;
+  if (!Number.isFinite(paketTutari) || paketTutari <= 0) return null;
+  const kalan = { ...iade.satirAdetleri };
+  let bagli = 0;
+  const kalanAdetler: number[] = [];
+  const iadeAdetleri: number[] = [];
+  let iadeTutari = 0;
+  for (const satir of satirlar) {
+    const adet = Number(satir?.quantity ?? 1);
+    const kimlik = satir?.id ?? satir?.lineId;
+    const anahtar = kimlik == null ? null : String(kimlik);
+    const istenen = anahtar != null ? kalan[anahtar] ?? 0 : 0;
+    if (anahtar != null) delete kalan[anahtar];
+    if (istenen > 0) {
+      const fiyat = Number(satir?.price);
+      if (!Number.isFinite(adet) || adet < istenen || !Number.isFinite(fiyat) || fiyat < 0) return null;
+      iadeTutari += fiyat * istenen;
+      bagli += istenen;
+    }
+    kalanAdetler.push(Number.isFinite(adet) ? adet - istenen : adet);
+    iadeAdetleri.push(istenen);
+  }
+  // Talepteki bir satır siparişte yok ya da kimliksiz kabul kalemi var → hiçbir şeye dokunma.
+  if (Object.keys(kalan).length > 0 || bagli !== iade.kabulAdet) return null;
+  iadeTutari = kurus(iadeTutari);
+  const kalanTutar = kurus(paketTutari - iadeTutari);
+  if (iadeTutari <= 0 || kalanTutar <= 0) return null;
+  return { kalanAdetler, iadeAdetleri, iadeTutari, kalanTutar };
 }
 
 /**

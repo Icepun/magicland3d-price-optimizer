@@ -254,6 +254,8 @@ export function computeOrderProfit(
       paymentFee: line.paymentFee ?? null,
       internationalFee: line.internationalFee ?? null,
       stoppage: line.stoppage ?? null,
+      // Kargoya çıkıp geri gelen adet (Trendyol kısmi iadesi) — masaüstü route.ts ile aynı.
+      iadeAdet: line.iadeAdet ?? null,
     };
     if (ozelUrun) {
       return { unitPrice: line.unitPrice, quantity: line.quantity, product: ozelUrun, ...satirEk };

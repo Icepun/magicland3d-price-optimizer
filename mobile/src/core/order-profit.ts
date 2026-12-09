@@ -70,6 +70,13 @@ export interface OrderProfitLine {
   unitPrice: number;
   /** İade sonrası KALAN adet. 0 = satır tamamen iade edildi → kâra hiç girmez. */
   quantity: number;
+  /**
+   * KARGOYA ÇIKIP GERİ GELEN adet (Trendyol kısmi iadesi, `core/trendyol-iade.ts`). Ciroya,
+   * komisyona ve ürün maliyetine GİRMEZ (ürün geri geldi, parası iade edildi) ama gidiş kargosunun
+   * kutusundaydı → desisi kargoya eklenir; gidiş kargosu iadeyle ucuzlamaz. Verilmezse 0.
+   * Kargolanmadan iade/iptal edilen adet (Shopify) buraya YAZILMAZ — o kutuya hiç girmedi.
+   */
+  iadeAdet?: number | null;
   /** null = ürün eşleşmedi / maliyeti girilmemiş → kâra girmez. */
   product: OrderProfitProduct | null;
   /**
@@ -304,6 +311,9 @@ export function computeOrderProfit(input: OrderProfitInput): OrderProfitResult {
   let missingDesiQty = 0;
   let totalDesi = 0;
   let soloCargo: number | null = null;
+  // Kargoya çıkıp geri gelen adetler (`iadeAdet`): yalnız gidiş kutusunun desisine girer.
+  let iadeDesi = 0;
+  let iadeBilinmeyenAdet = 0;
   // Sipariş dökümünde gösterilecek kalem toplamı (kâr hesabına EKSTRA girmez — yalnız rapor).
   let urunVePaketleme = 0;
   // İndirilecek KDV: kâra "+" olarak eklenen KDV paylarının aynısı, ayrıca toplanır.
@@ -324,6 +334,14 @@ export function computeOrderProfit(input: OrderProfitInput): OrderProfitResult {
     // sayıp siparişi boş yere kısmi işaretliyor ya da eşleşmişse motorun qty = max(1, …) tabanı
     // yüzünden İADE EDİLEN ürünün TAM maliyetini kesmeye devam ediyordu.
     const quantity = Number.isFinite(line.quantity) ? line.quantity : 0;
+    const iadeAdet = Number.isFinite(line.iadeAdet) && (line.iadeAdet as number) > 0 ? (line.iadeAdet as number) : 0;
+    if (iadeAdet > 0) {
+      // Desi kuralı satılan satırla aynı: maliyeti bilinen üründe kendi desisi (yoksa 1), bilinmeyende
+      // aşağıda eşleşenlerin ortalaması.
+      const ip = line.product;
+      if (ip && ip.productionCostKnown) iadeDesi += (ip.desi != null && ip.desi >= 0 ? ip.desi : 1) * iadeAdet;
+      else iadeBilinmeyenAdet += iadeAdet;
+    }
     if (quantity <= 0) continue;
     totalQty += quantity;
     const p = line.product;
@@ -504,11 +522,16 @@ export function computeOrderProfit(input: OrderProfitInput): OrderProfitResult {
 
   // Maliyeti bilinmeyen adetler de KUTUDA — desilerini yok saymak kargo baremini olduğundan ucuz
   // seçtiriyordu (kâr şişiyordu). Eşleşenlerin ortalamasıyla tahmin et, YUKARI yuvarla (tedbirli).
+  // Ortalama YALNIZ satılan eşleşmiş adetlerden (iade edilenlerin desisi eklenmeden önce).
+  const ortalamaDesi = totalDesi / matchedQty;
   if (unmatchedQty > 0) {
-    totalDesi += Math.ceil((totalDesi / matchedQty) * unmatchedQty);
+    totalDesi += Math.ceil(ortalamaDesi * unmatchedQty);
   }
   // Komisyonu bilinmeyen satırların desisi BİLİNİYOR → kutuya aynen girer.
   totalDesi += commissionUnknownDesi;
+  // İade edilen adetler de gidiş kutusundaydı.
+  totalDesi += iadeDesi;
+  if (iadeBilinmeyenAdet > 0) totalDesi += Math.ceil(ortalamaDesi * iadeBilinmeyenAdet);
 
   // Shopify gibi platformlarda müşteri tarafından ödenen kargo, satır fiyatlarına değil sipariş
   // toplamına girer. Tersine sipariş-geneli indirim de satır toplamını aşağı çekebilir. Farkı KDV
@@ -590,6 +613,9 @@ export function computeOrderProfit(input: OrderProfitInput): OrderProfitResult {
     unmatchedLines === 0 &&
     commissionUnknownLines === 0 &&
     elleDesi == null &&
+    // Kutuda iade edilen başka ürün de vardı → tek ürünün ilan kargosu geçerli değil.
+    iadeDesi === 0 &&
+    iadeBilinmeyenAdet === 0 &&
     soloCargo != null;
   // PAZARYERİ TARİFESİ (Trendyol / Hepsiburada) — siparişin tarihinde tarife varsa kural tablosunun
   // yerine geçer: fiyat; tutar bandı, desi, firma, hızlı teslimat ve kargoya verme süresine göre
@@ -710,7 +736,7 @@ export function computeOrderProfit(input: OrderProfitInput): OrderProfitResult {
     missingDesiLines,
     missingDesiQty,
     // Desi elle girildiyse kargo tahmine dayanmıyor.
-    desiEstimated: elleDesi == null && (missingDesiLines > 0 || unmatchedQty > 0),
+    desiEstimated: elleDesi == null && (missingDesiLines > 0 || unmatchedQty > 0 || iadeBilinmeyenAdet > 0),
     orderRevenueAdjustment,
     orderRevenueAdjustmentNet,
     outputVat,

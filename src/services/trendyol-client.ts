@@ -179,6 +179,9 @@ export interface TrendyolSettlementPage {
 }
 
 export interface TrendyolOrderLine {
+  /** Satır kimliği — iade talebindeki `orderLine.id` ile aynı (ölçüldü 9 Ara 2026). */
+  id?: number | string;
+  lineId?: number | string;
   productName?: string;
   barcode?: string;
   merchantSku?: string;

@@ -15,6 +15,7 @@ import { trendyolKusurluIadeleri, type TyKusurluIade } from "@core/trendyol-kusu
 import {
   trendyolIadeDurumu,
   trendyolIadeleri,
+  trendyolKismiIade,
   trendyolTalepleriniTopla,
   type TrendyolPaketIadesi,
   type TrendyolTalepSayfasi,
@@ -76,6 +77,9 @@ interface TyOrder {
   agreedDeliveryDate?: number;
   packageHistories?: unknown;
   lines?: {
+    /** Satır kimliği — iade talebindeki `orderLine.id` ile aynı (masaüstü TrendyolOrderLine). */
+    id?: number | string;
+    lineId?: number | string;
     productName?: string;
     quantity?: number;
     barcode?: string;
@@ -178,6 +182,16 @@ export async function getTrendyolOrders(historyDays = 30): Promise<UnifiedOrder[
     for (const { key, o } of rows) {
       if (seen.has(key)) continue; // pencere sınırı çakışması olursa çift sayma
       seen.add(key);
+      const iade = iadeler.get(key);
+      const durum = trendyolIadeDurumu(
+        (o.lines ?? []).reduce((t, l) => t + Number(l.quantity ?? 1), 0),
+        iade
+      );
+      const iptal = TRENDYOL_STATUS_KINDS[o.status]?.kind === "cancelled";
+      const paketTutari = Number(o.totalPrice ?? o.grossAmount ?? 0);
+      // Kısmi iade: iade edilen adet kalemden, tutarı ciroda düşülür — masaüstü route.ts ile AYNI çekirdek.
+      const kismi = durum === "kismi" && !iptal ? trendyolKismiIade(o.lines ?? [], iade, paketTutari) : null;
+      const kargoBaglami = trendyolKargoBaglami(o);
       orders.push({
         id: key,
         platform: "trendyol" as const,
@@ -188,28 +202,23 @@ export async function getTrendyolOrders(historyDays = 30): Promise<UnifiedOrder[
         date: trendyolDateToUtc(o.orderDate)?.getTime() ?? null,
         // Bütün adetleri kabul edilmiş iade → "İade" (ciro/kâr dışı). Zaten iptal/iade görünen
         // paketin adı korunur; kısmi iadede tutara dokunulmaz — masaüstüyle aynı.
-        status:
-          TRENDYOL_STATUS_KINDS[o.status]?.kind !== "cancelled" &&
-          trendyolIadeDurumu(
-            (o.lines ?? []).reduce((t, l) => t + Number(l.quantity ?? 1), 0),
-            iadeler.get(key)
-          ) === "tam"
-            ? "Returned"
-            : o.status,
+        status: !iptal && durum === "tam" ? "Returned" : o.status,
         customer: [o.customerFirstName, o.customerLastName].filter(Boolean).join(" ") || null,
         // Masaüstüyle birebir savunmalı alanlar (totalPrice gelmezse NaN ciroya bulaşmasın).
-        total: Number(o.totalPrice ?? o.grossAmount ?? 0),
+        total: kismi ? kismi.kalanTutar : paketTutari,
         // Mikro ihracat → satış KDV'siz (masaüstü route.ts ile aynı çekirdek fonksiyonu).
         microExport: trendyolMikroIhracat(o),
         trackingNumber: o.cargoTrackingNumber ? String(o.cargoTrackingNumber) : null,
         cargoProvider: o.cargoProviderName ?? null,
         // Kargo tarifesi: hızlı teslimat + zamanında → avantajlı tablo (masaüstüyle aynı çekirdek).
-        kargo: trendyolKargoBaglami(o),
+        // Kısmi iadede barem tutarı GÖNDERİNİN tutarı (gidiş kargosu iadeyle değişmez) — masaüstüyle aynı.
+        kargo: kismi ? { ...kargoBaglami, baremTutari: paketTutari } : kargoBaglami,
         gecikme: trendyolGecikmesi(o, Date.now()),
         kusurlu: kusurlular.get(key) ?? null,
-        items: (o.lines ?? []).map((l) => ({
+        items: (o.lines ?? []).map((l, i) => ({
           name: l.productName ?? l.barcode ?? "Ürün",
-          quantity: Number(l.quantity ?? 1),
+          quantity: kismi ? kismi.kalanAdetler[i] : Number(l.quantity ?? 1),
+          ...(kismi && kismi.iadeAdetleri[i] > 0 ? { iadeAdet: kismi.iadeAdetleri[i] } : {}),
           unitPrice: Number(l.price ?? 0),
           // Trendyol order satırı barcode verir ("merchantSku" literal'i çöp → ele) — masaüstü route.ts:338.
           matchKeys: [l.barcode, l.sku, l.merchantSku].filter(
@@ -222,7 +231,7 @@ export async function getTrendyolOrders(historyDays = 30): Promise<UnifiedOrder[
           // Siparişte kesilen oran (masaüstü route.ts ile aynı çekirdek çevirici).
           commissionRate: siparisKomisyonKesri(l.commission),
           // Satış KDV'si, stopaj, uluslararası hizmet bedeli — masaüstüyle AYNI çekirdek kuralı.
-          ...tyKalemHesabi(l, Number(l.price ?? 0) * Number(l.quantity ?? 1), {
+          ...tyKalemHesabi(l, Number(l.price ?? 0) * (kismi ? kismi.kalanAdetler[i] : Number(l.quantity ?? 1)), {
             mikroIhracat: trendyolMikroIhracat(o) != null,
           }),
         })),

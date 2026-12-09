@@ -117,6 +117,8 @@ interface UnifiedOrderItem {
   ozelMaliyetTum?: boolean;
   /** Satır adı elle bir ürüne bağlandı ("Ürüne bağla"). */
   elleBagli?: boolean;
+  /** Bu satırdan iade edilen adet (Trendyol) — `quantity` kalan adettir. */
+  returnedQuantity?: number;
 }
 interface UnifiedOrder {
   platform: OrderPlatform;
@@ -224,6 +226,8 @@ interface UnifiedOrder {
   statusUnknown?: boolean;
   /** Bu siparişte iade edilmiş kalem sayısı. */
   returnedLineCount?: number;
+  /** İade edilen kalemler ciro ve kârdan düşüldü. */
+  returnDeducted?: boolean;
   isManual?: boolean;
   manualOrderId?: string | null;
   editHref?: string | null;
@@ -2685,6 +2689,8 @@ const OrderRow = memo(function OrderRow({
                     Boolean(it.name?.trim()) &&
                     (!it.productId || it.elleBagli === true);
                   const clickable = Boolean(it.productId) || opensManualEditor;
+                  const iadeAdet = it.returnedQuantity ?? 0;
+                  const tamamenIade = iadeAdet > 0 && it.quantity <= 0;
                   const rowCls = cn(
                     "flex items-center gap-2.5 -mx-1 px-1 py-0.5 rounded-md transition-colors",
                     costMissing && "bg-[#7A7EFF]/10 ring-1 ring-inset ring-[#7A7EFF]/25",
@@ -2692,8 +2698,15 @@ const OrderRow = memo(function OrderRow({
                   );
                   const body = (
                     <>
-                      <Thumb src={it.image} size="h-9 w-9" />
-                      <span className="flex-1 min-w-0 truncate text-xs text-foreground/90">
+                      <span className={cn("shrink-0 transition-opacity", tamamenIade && "opacity-50")}>
+                        <Thumb src={it.image} size="h-9 w-9" />
+                      </span>
+                      <span
+                        className={cn(
+                          "flex-1 min-w-0 truncate text-xs text-foreground/90",
+                          tamamenIade && "text-muted-foreground line-through decoration-rose-300/50"
+                        )}
+                      >
                         {it.name}
                         {it.madeToOrder && (
                           <span className="ml-1.5 text-[9px] text-[#A9AEFF]">· sipariş üzerine</span>
@@ -2714,7 +2727,15 @@ const OrderRow = memo(function OrderRow({
                         )}
                       </span>
                       {clickable && <ArrowUpRight className="h-3 w-3 text-muted-foreground/60 shrink-0" />}
-                      <span className="tabular-nums text-xs text-muted-foreground shrink-0">×{it.quantity}</span>
+                      {iadeAdet > 0 && (
+                        <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-rose-400/10 px-1.5 py-0.5 text-[10px] font-medium text-rose-300 ring-1 ring-inset ring-rose-400/25 animate-in fade-in zoom-in-95 duration-300 motion-reduce:animate-none">
+                          <RotateCcw className="h-2.5 w-2.5" />
+                          {tamamenIade ? `×${iadeAdet} iade edildi` : `${iadeAdet} iade`}
+                        </span>
+                      )}
+                      {!tamamenIade && (
+                        <span className="tabular-nums text-xs text-muted-foreground shrink-0">×{it.quantity}</span>
+                      )}
                     </>
                   );
                   if ((ozelMaliyetAcilir || baglanabilir) && order.platform !== "manual") {
@@ -3155,7 +3176,9 @@ const OrderRow = memo(function OrderRow({
                 )}
                 {!isCancelled && (order.returnedLineCount ?? 0) > 0 && (
                   <p className="text-[10px] text-[#A9AEFF]/90">
-                    {order.returnedLineCount} ürün iade edilmiş — ciro düşülmedi.
+                    {order.returnDeducted
+                      ? `${order.returnedLineCount} ürün iade edildi — ciro ve kârdan düşüldü.`
+                      : `${order.returnedLineCount} ürün iade edilmiş — ciro düşülmedi.`}
                   </p>
                 )}
                 {order.statusUnknown && (

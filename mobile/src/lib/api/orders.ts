@@ -59,6 +59,11 @@ export interface OrderItem {
   dispatchDays?: number | null;
   /** Müşterinin ödediği birim fiyat (Hepsiburada) — kargo bareminin tutarı (masaüstü RawLine ile birebir). */
   paidUnitPrice?: number | null;
+  /**
+   * Kargoya çıkıp İADE edilen adet (Trendyol kısmi iadesi) — `quantity` kalan adettir. Masaüstü
+   * RawLine.returnedQuantity ile birebir; kâr çekirdeğine `iadeAdet` olarak gider.
+   */
+  iadeAdet?: number | null;
 }
 
 export interface UnifiedOrder {

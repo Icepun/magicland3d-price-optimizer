@@ -5,6 +5,7 @@ import {
   TRENDYOL_TALEP_SAYFA_TAVANI,
   trendyolIadeDurumu,
   trendyolIadeleri,
+  trendyolKismiIade,
   trendyolTalepleriniTopla,
   type TrendyolIadeTalebi,
 } from "./trendyol-iade";
@@ -28,7 +29,9 @@ function talep(
 describe("trendyolIadeleri", () => {
   it("anahtar ASIL gönderi paketi: ty-<orderOutboundPackageId>", () => {
     const sonuc = trendyolIadeleri([talep(3989713907, [{ satir: 1, durumlar: ["Accepted", "Accepted"] }])]);
-    expect([...sonuc.entries()]).toEqual([["ty-3989713907", { kabulAdet: 2, satirSayisi: 1 }]]);
+    expect([...sonuc.entries()]).toEqual([
+      ["ty-3989713907", { kabulAdet: 2, satirSayisi: 1, satirAdetleri: { "1": 2 } }],
+    ]);
   });
 
   it("yalnız kabul edilen kalemler sayılır (iptal edilmiş / bekleyen talep iade değildir)", () => {
@@ -42,7 +45,7 @@ describe("trendyolIadeleri", () => {
 
   it("aynı talep iki sayfada gelirse bir kez sayılır", () => {
     const t = talep(7, [{ satir: 1, durumlar: ["Accepted"] }]);
-    expect(trendyolIadeleri([t, t]).get("ty-7")).toEqual({ kabulAdet: 1, satirSayisi: 1 });
+    expect(trendyolIadeleri([t, t]).get("ty-7")).toEqual({ kabulAdet: 1, satirSayisi: 1, satirAdetleri: { "1": 1 } });
   });
 
   it("paketi belli olmayan talep hiçbir siparişe yazılmaz", () => {
@@ -66,7 +69,7 @@ describe("trendyolIadeleri", () => {
         { satir: 2, durumlar: ["Accepted"] },
       ]),
     ]);
-    expect(sonuc.get("ty-4")).toEqual({ kabulAdet: 2, satirSayisi: 2 });
+    expect(sonuc.get("ty-4")).toEqual({ kabulAdet: 2, satirSayisi: 2, satirAdetleri: { "1": 1, "2": 1 } });
   });
 });
 
@@ -107,5 +110,53 @@ describe("trendyolTalepleriniTopla", () => {
 
   it("içerik dizi değilse boş sayılır", async () => {
     expect(await trendyolTalepleriniTopla(async () => ({ content: null }))).toEqual([]);
+  });
+});
+
+describe("trendyolKismiIade (Berke'nin kararı 9 Ara 2026: iade edilen ürün ciro ve kârdan düşülür)", () => {
+  // Ölçülen sipariş 11895812516: iki satır × 434,99 = 869,98; yalnız 6306086959 iade edildi.
+  const satirlar = [
+    { id: 6306086959, quantity: 1, price: 434.99 },
+    { id: 6306086958, quantity: 1, price: 434.99 },
+  ];
+  const iade = trendyolIadeleri([talep(4407040772, [{ satir: 6306086959, durumlar: ["Accepted"] }])]).get("ty-4407040772");
+
+  it("iade edilen satır kalemden, tutarı ciroda düşülür", () => {
+    expect(trendyolKismiIade(satirlar, iade, 869.98)).toEqual({
+      kalanAdetler: [0, 1],
+      iadeAdetleri: [1, 0],
+      iadeTutari: 434.99,
+      kalanTutar: 434.99,
+    });
+  });
+
+  it("çok adetli satırda yalnız iade edilen adet düşülür", () => {
+    const iki = trendyolIadeleri([talep(9, [{ satir: 1, durumlar: ["Accepted"] }])]).get("ty-9");
+    expect(trendyolKismiIade([{ id: 1, quantity: 3, price: 100 }], iki, 300)).toMatchObject({
+      kalanAdetler: [2],
+      iadeAdetleri: [1],
+      kalanTutar: 200,
+    });
+  });
+
+  it("satır kimliği `lineId` alanında da olabilir", () => {
+    expect(trendyolKismiIade([{ lineId: 6306086959, quantity: 1, price: 434.99 }, { lineId: 6306086958, quantity: 1, price: 434.99 }], iade, 869.98)?.kalanTutar).toBe(434.99);
+  });
+
+  it("BİLİNMEYEN ≠ İADE: satıra bağlanamayan iadede hiçbir şeye dokunulmaz", () => {
+    // Talepteki satır siparişte yok.
+    expect(trendyolKismiIade([{ id: 1, quantity: 1, price: 10 }, { id: 2, quantity: 1, price: 10 }], iade, 20)).toBeNull();
+    // Kimliksiz talep kalemi (`orderLine.id` yok).
+    const kimliksiz = trendyolIadeleri([
+      { orderOutboundPackageId: 5, items: [{ orderLine: null, claimItems: [{ id: "x", claimItemStatus: { name: "Accepted" } }] }] },
+    ]).get("ty-5");
+    expect(trendyolKismiIade(satirlar, kimliksiz, 869.98)).toBeNull();
+    // İade adedi satırı aşıyor.
+    const fazla = trendyolIadeleri([talep(6, [{ satir: 6306086959, durumlar: ["Accepted", "Accepted"] }])]).get("ty-6");
+    expect(trendyolKismiIade(satirlar, fazla, 869.98)).toBeNull();
+    // Eski kayıt (satır adedi bilgisi yok) ve geçersiz paket tutarı.
+    expect(trendyolKismiIade(satirlar, { kabulAdet: 1, satirSayisi: 1 }, 869.98)).toBeNull();
+    expect(trendyolKismiIade(satirlar, iade, 0)).toBeNull();
+    expect(trendyolKismiIade(satirlar, undefined, 869.98)).toBeNull();
   });
 });

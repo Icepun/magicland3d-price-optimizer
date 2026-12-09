@@ -51,7 +51,7 @@ import { isPersistableOrderId } from "@/core/trendyol-order-id";
 import { trendyolDateToIso } from "@/core/trendyol-date";
 import { trendyolOrderId } from "@/core/trendyol-order-id";
 import { buildTrendyolWindows } from "@/lib/trendyol-windows";
-import { trendyolIadeDurumu } from "@/core/trendyol-iade";
+import { trendyolIadeDurumu, trendyolKismiIade } from "@/core/trendyol-iade";
 import { ACIK_SIPARIS_TURLERI, siparisListedeKalir } from "@/core/order-window";
 import { trendyolIadeleriniGecmiseIsle, trendyolTalepSonuclariniOku } from "@/lib/trendyol-iadeleri";
 import {
@@ -135,6 +135,8 @@ export interface UnifiedOrderItem {
   ozelMaliyetTum?: boolean;
   /** Satır kendi anahtarıyla eşleşmedi; kullanıcı ADINI bir ürüne bağladı ("Ürüne bağla"). */
   elleBagli?: boolean;
+  /** Bu satırdan iade edilen adet (Trendyol kısmi iadesi) — `quantity` kalan adettir. */
+  returnedQuantity?: number;
 }
 
 export interface UnifiedOrder {
@@ -254,8 +256,10 @@ export interface UnifiedOrder {
    * gösterilir (BİLİNMEYEN ≠ SIFIR, ama bilinmeyen ≠ satış da değil).
    */
   statusUnknown?: boolean;
-  /** Bu siparişte iade/iptal edilmiş kalem sayısı (tutar platformdan geldiği gibi kalır). */
+  /** Bu siparişte iade/iptal edilmiş kalem sayısı. */
   returnedLineCount?: number;
+  /** İade edilen kalemler ciro ve kârdan DÜŞÜLDÜ (false/boş: tutar platformdan geldiği gibi). */
+  returnDeducted?: boolean;
   isManual?: boolean;
   manualOrderId?: string;
   editHref?: string;
@@ -313,7 +317,10 @@ interface SummaryQuality {
   unknownStatusOrders: number;
   /** Hangi durum adı kaç siparişte geldi (kullanıcı bunu bize iletebilsin diye ham adıyla). */
   unknownStatuses: Array<{ status: string; orderCount: number }>;
-  /** İçinde iade edilmiş kalem bulunan sipariş sayısı (ciro platformdan geldiği gibi). */
+  /**
+   * İçinde iade edilmiş kalem bulunan ama iadesi ciroya DÜŞÜLEMEYEN sipariş sayısı (iade satıra
+   * bağlanamadı → tutar platformdan geldiği gibi). Düşülen kısmi iadeler burada sayılmaz.
+   */
   partialReturnOrders: number;
   /** Kargolanıp geri gelen (zararı kârdan düşülen) sipariş sayısı ve toplam zarar (TL, net). */
   returnLossOrders: number;
@@ -455,6 +462,11 @@ type RawLine = {
   dispatchDays?: number | null;
   /** Müşterinin ödediği birim fiyat (Hepsiburada: indirim öncesi değil) — kargo bareminin tutarı. */
   paidUnitPrice?: number | null;
+  /**
+   * Kargoya çıkıp İADE edilen adet (Trendyol kısmi iadesi) — `quantity` kalan adettir. Kâr çekirdeğine
+   * `iadeAdet` olarak gider (yalnız gidiş kargosunun desisine girer).
+   */
+  returnedQuantity?: number;
 };
 
 const matchKeyList = (...values: unknown[]): string[] =>
@@ -770,8 +782,10 @@ async function computeOrdersBodyInner(
     dataIncomplete?: boolean;
     /** Durum adı tanınmadı → toplamlara ve finans geçmişine girmez, sayısı gösterilir. */
     statusUnknown?: boolean;
-    /** İade/iptal işaretli kalem sayısı (paket tutarına dokunulmaz). */
+    /** İade/iptal işaretli kalem sayısı. */
     returnedLineCount?: number;
+    /** Kısmi iade ciro ve kalemlerden düşüldü (core/trendyol-iade → trendyolKismiIade). */
+    returnDeducted?: boolean;
     /** Kargo tarifesinin fiyatı seçtiği bilgiler (firma, hızlı teslimat, kargoya verme süresi). */
     kargo?: KargoBaglami | null;
     /** Kargoya verildikten sonra geri geldi → iki yön kargo zararı (core/order-profit computeReturnLoss). */
@@ -950,22 +964,27 @@ async function computeOrdersBodyInner(
       seenTy.add(id);
       let st = trendyolStatus(o.status);
       // Çok kalemli siparişte TEK kalemin iadesi paket durumuna yansımıyor: satır
-      // durumundan sayılır. Paket tutarının bu durumda ne olduğu doğrulanmadığı için
-      // ciroya DOKUNMUYORUZ — yalnız kullanıcıya "bu siparişte iade var" diyoruz.
+      // durumundan sayılır. Satır durumu iadenin TUTARINI söylemediği için bu yoldan ciroya
+      // dokunulmaz — yalnız "bu siparişte iade var" denir (kabul edilmiş talep varsa aşağıda düşülür).
       let returnedLineCount = (o.lines ?? []).filter((l) =>
         isReturnedLineStatus(l.orderLineItemStatusName)
       ).length;
       // Kabul edilmiş iade talebi: paket "Delivered" görünse de para geri verildi. Bütün adetler
-      // iade edildiyse sipariş İADE olur (ciro/kâr dışı); bir kısmıysa yalnız işaretlenir.
+      // iade edildiyse sipariş İADE olur (ciro/kâr dışı). Bir kısmıysa iade edilen adet kalemden,
+      // tutarı ciroda düşülür (Berke'nin kararı, 9 Ara 2026); satıra bağlanamazsa yalnız işaretlenir.
       const iade = iadeler.get(id);
       const paketAdet = (o.lines ?? []).reduce((t, l) => t + Number(l.quantity ?? 1), 0);
       const iadeDurumu = trendyolIadeDurumu(paketAdet, iade);
+      const paketTutari = Number(o.totalPrice ?? o.grossAmount ?? 0);
+      let kismi: ReturnType<typeof trendyolKismiIade> = null;
       if (iadeDurumu === "tam" && st.kind !== "cancelled") {
         st = { ...TRENDYOL_STATUS.Returned, unknown: false };
       } else if (iadeDurumu === "kismi" && iade) {
         returnedLineCount = Math.max(returnedLineCount, iade.satirSayisi);
+        if (st.kind !== "cancelled") kismi = trendyolKismiIade(o.lines ?? [], iade, paketTutari);
       }
       const mikroIhracat = trendyolMikroIhracat(o);
+      const kargoBaglami = trendyolKargoBaglami(o);
       buffer.push({
         platform: "trendyol",
         // Paket id'si henüz yoksa GEÇİCİ kimlik: listede görünür, kalıcı kayda yazılmaz.
@@ -978,12 +997,14 @@ async function computeOrdersBodyInner(
         statusLabel: st.label,
         statusUnknown: st.unknown,
         returnedLineCount: st.kind === "cancelled" ? 0 : returnedLineCount,
-        total: Number(o.totalPrice ?? o.grossAmount ?? 0),
+        ...(kismi ? { returnDeducted: true } : {}),
+        total: kismi ? kismi.kalanTutar : paketTutari,
         currency: "TRY",
         customer: [o.customerFirstName, o.customerLastName].filter(Boolean).join(" ") || null,
-        lines: (o.lines ?? []).map((l) => ({
+        lines: (o.lines ?? []).map((l, i) => ({
           name: l.productName ?? l.barcode ?? "Ürün",
-          quantity: Number(l.quantity ?? 1),
+          quantity: kismi ? kismi.kalanAdetler[i] : Number(l.quantity ?? 1),
+          ...(kismi && kismi.iadeAdetleri[i] > 0 ? { returnedQuantity: kismi.iadeAdetleri[i] } : {}),
           unitPrice: Number(l.price ?? 0),
           image: null,
           // Trendyol order satırı barcode verir ("merchantSku" literal'i çöp → ele)
@@ -993,14 +1014,19 @@ async function computeOrdersBodyInner(
           // Trendyol satırda o satışın oranını YÜZDE verir (21; kampanyada 13.2 gibi kesirli).
           commissionRate: siparisKomisyonKesri(l.commission),
           // Satış KDV'si, stopaj ve (mikro ihracatta) uluslararası hizmet bedeli — core/ty-kesinti.
-          ...tyKalemHesabi(l, Number(l.price ?? 0) * Number(l.quantity ?? 1), { mikroIhracat: mikroIhracat != null }),
+          ...tyKalemHesabi(
+            l,
+            Number(l.price ?? 0) * (kismi ? kismi.kalanAdetler[i] : Number(l.quantity ?? 1)),
+            { mikroIhracat: mikroIhracat != null }
+          ),
         })),
         trackingNumber: o.cargoTrackingNumber ? String(o.cargoTrackingNumber) : null,
         cargoProvider: o.cargoProviderName ?? null,
         // Mikro ihracat (yurt dışı müşteri) — ölçüldü 15 Kas 2026: alan her pakette geliyor.
         microExport: mikroIhracat,
         // Kargo tarifesi: hızlı teslimat + zamanında → avantajlı tablo (core/kargo-tarife).
-        kargo: trendyolKargoBaglami(o),
+        // Kısmi iadede kargo barem tutarı GÖNDERİNİN tutarıdır (iade sonradan geldi, gidiş kargosu değişmez).
+        kargo: kismi ? { ...kargoBaglami, baremTutari: paketTutari } : kargoBaglami,
         kargoIadesi: kargoluIadeMi("trendyol", o.status, iadeDurumu === "tam"),
         gecikme: trendyolGecikmesi(o, Date.now()),
         kusurlu: kusurlular.get(id) ?? null,
@@ -1622,6 +1648,8 @@ async function computeOrdersBodyInner(
       profitLines.push({
         unitPrice: l.unitPrice,
         quantity: l.quantity,
+        // Kargoya çıkıp geri gelen adet: ciro/maliyet dışı, gidiş kargosunun desisine girer.
+        iadeAdet: l.returnedQuantity ?? null,
         // Siparişte kesilen oran varsa komisyon ondan hesaplanır (çekirdek önceliği uygular).
         orderCommissionRate: l.commissionRate ?? null,
         saleVatRate: l.saleVatRate ?? null,
@@ -1654,13 +1682,16 @@ async function computeOrdersBodyInner(
         image,
         productId: m?.id ?? null,
         madeToOrder: m?.madeToOrder ?? false,
-        // Çekirdekteki "kâra girmez" koşulunun aynısı (order-profit.ts).
-        costMissing: ozelUrun ? !ozelUrun.productionCostKnown : !m || !m.productionCostKnown,
+        // Çekirdekteki "kâra girmez" koşulunun aynısı (order-profit.ts). Tamamen iade edilmiş satır
+        // (kalan 0) kâra hiç girmez → "maliyet eksik" de sayılmaz.
+        costMissing:
+          l.quantity > 0 && (ozelUrun ? !ozelUrun.productionCostKnown : !m || !m.productionCostKnown),
         // Geçici kimlikli siparişte (paket numarası henüz yok) kayıt açılmaz — kimlik değişince boşta kalırdı.
         satirAnahtari: isPersistableOrderId(r.platform, r.id) ? anahtar : undefined,
         ozelMaliyet: Boolean(ozelUrun),
         ozelMaliyetTum: Boolean(ozelUrun && ozelBulunan?.tumSiparisler),
         elleBagli,
+        ...(l.returnedQuantity ? { returnedQuantity: l.returnedQuantity } : {}),
       };
     });
 
@@ -1863,6 +1894,7 @@ async function computeOrdersBodyInner(
       dataIncomplete: r.dataIncomplete,
       statusUnknown: r.statusUnknown,
       returnedLineCount: r.returnedLineCount,
+      ...(r.returnDeducted ? { returnDeducted: true } : {}),
     });
   }
 
@@ -2145,7 +2177,8 @@ async function computeOrdersBodyInner(
       unknownStatuses.set(o.statusLabel, (unknownStatuses.get(o.statusLabel) ?? 0) + 1);
       continue;
     }
-    if ((o.returnedLineCount ?? 0) > 0) partialReturnOrders += 1;
+    // Düşülemeyen kısmi iade uyarısı — düşülenler zaten ciroya doğru yansıdı.
+    if ((o.returnedLineCount ?? 0) > 0 && !o.returnDeducted) partialReturnOrders += 1;
     const currency = normalizedCurrency(o.currency);
     // Farklı para birimlerini kur dönüşümü olmadan TL toplamına eklemek yanlış sonuç üretir.
     // Sipariş listede kendi para birimiyle kalır; yalnızca 30 günlük TL özeti dışında tutulur.

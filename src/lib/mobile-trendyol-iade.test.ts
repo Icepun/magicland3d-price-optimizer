@@ -52,6 +52,8 @@ interface TelefonSiparisi {
   id: string;
   status: string;
   total: number;
+  items: Array<{ name: string; quantity: number; iadeAdet?: number | null }>;
+  kargo?: { baremTutari?: number | null } | null;
 }
 
 async function telefonSiparisleri(): Promise<TelefonSiparisi[]> {
@@ -125,6 +127,44 @@ describe("telefon Trendyol iadeleri", () => {
     const [o] = await telefonSiparisleri();
     expect(o.status).toBe("Delivered");
     expect(h.istekler.some((u) => u.includes("/claims"))).toBe(true);
+  });
+
+  it("kısmi iade: iade edilen ürün kalemden ve tutardan düşülür — masaüstüyle aynı kural", async () => {
+    h.siparisler = [
+      {
+        id: 7,
+        orderNumber: "S-7",
+        orderDate: Date.now() - 3 * 86_400_000,
+        status: "Delivered",
+        totalPrice: 612.17,
+        lines: [
+          { id: 71, productName: "Kardan Adam Kase", quantity: 1, price: 324.09, barcode: "K1" },
+          { id: 72, productName: "Noel Baba Kase", quantity: 1, price: 288.08, barcode: "N1" },
+        ],
+      },
+    ];
+    h.talepler = [
+      {
+        orderNumber: "S-7",
+        orderOutboundPackageId: 7,
+        items: [
+          // Kalemsiz talep satırı (ölçüldü: iadesi istenmeyen ürün de talepte görünebiliyor).
+          { orderLine: { id: 71 }, claimItems: [] },
+          { orderLine: { id: 72 }, claimItems: [{ id: "c-72", claimItemStatus: { name: "Accepted" } }] },
+        ],
+      },
+    ];
+
+    const [o] = await telefonSiparisleri();
+
+    expect(o.status).toBe("Delivered");
+    expect(o.total).toBe(324.09);
+    expect(o.items.map((i) => [i.name, i.quantity, i.iadeAdet ?? 0])).toEqual([
+      ["Kardan Adam Kase", 1, 0],
+      ["Noel Baba Kase", 0, 1],
+    ]);
+    // Gidiş kargosunun barem tutarı gönderinin tutarı.
+    expect(o.kargo?.baremTutari).toBe(612.17);
   });
 
   it("çekirdek kopyası masaüstüyle birebir", () => {

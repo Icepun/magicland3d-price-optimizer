@@ -330,3 +330,74 @@ describe("Trendyol kesilen desi ve gecikme faturaları", () => {
     expect(f.gecikme).toEqual([{ tarih: 1786510830000, tutar: 100 }]);
   });
 });
+
+describe("Trendyol kısmi iade hareketi (Berke'nin kararı 9 Ara 2026: iade edilen ürün düşülür)", () => {
+  /**
+   * Canlı ölçüm (9 Ara 2026, sipariş 11895812516): iki ürün × 449,99, ikisine de 15 TL kupon;
+   * yalnız M3DKAKMLT iade edildi. İade ve kupon iptali İADE kargosunun paketine (4415279677) yazıldı.
+   */
+  const no = "11895812516";
+  const asil = 4407040772;
+  const iadePaketi = 4415279677;
+  const satislar = [
+    { id: "s1", orderNumber: no, shipmentPackageId: asil, barcode: "M3DPST15MLT", credit: 449.99, debt: 0, commissionAmount: 85.5, sellerRevenue: 364.49 },
+    { id: "s2", orderNumber: no, shipmentPackageId: asil, barcode: "M3DKAKMLT", credit: 449.99, debt: 0, commissionAmount: 94.5, sellerRevenue: 355.49 },
+  ];
+  const kuponlar = [
+    { id: "c1", orderNumber: no, shipmentPackageId: asil, barcode: "M3DPST15MLT", credit: 0, debt: 15, commissionAmount: 2.85, sellerRevenue: 12.15 },
+    { id: "c2", orderNumber: no, shipmentPackageId: asil, barcode: "M3DKAKMLT", credit: 0, debt: 15, commissionAmount: 3.15, sellerRevenue: 11.85 },
+  ];
+  const iade = { id: "r1", orderNumber: no, shipmentPackageId: iadePaketi, barcode: "M3DKAKMLT", credit: 0, debt: 449.99, commissionAmount: 94.5, sellerRevenue: 355.49 };
+  const kuponIptali = { id: "x1", orderNumber: no, shipmentPackageId: iadePaketi, barcode: "M3DKAKMLT", credit: 15, debt: 0, commissionAmount: 3.15, sellerRevenue: 11.85 };
+
+  it("iade paketine yazılan iade + kupon iptali ASIL pakete netlenir — siparişin iade düşülmüş tutarıyla birebir", () => {
+    const { aggregates, skippedTransactions } = aggregateTrendyolSaleSettlements(satislar, {
+      coupons: kuponlar,
+      couponCancels: [kuponIptali],
+      returns: [iade],
+    });
+    expect(skippedTransactions).toBe(0);
+    expect(aggregates).toHaveLength(1);
+    expect(aggregates[0]).toMatchObject({
+      externalOrderId: `ty-${asil}`,
+      grossRevenue: 434.99,
+      commission: 82.65,
+      transactionCount: 6,
+    });
+  });
+
+  it("iade hareketi henüz yoksa satış eskisi gibi kalır, kupon iptali atlanır", () => {
+    const { aggregates, skippedTransactions } = aggregateTrendyolSaleSettlements(satislar, {
+      coupons: kuponlar,
+      couponCancels: [kuponIptali],
+    });
+    expect(aggregates[0]).toMatchObject({ grossRevenue: 869.98, commission: 174 });
+    expect(skippedTransactions).toBe(1);
+  });
+
+  it("tamamen iade edilen paket netlenmez (sipariş zaten 'İade' sayılıyor)", () => {
+    const tekSatis = [satislar[1]];
+    const { aggregates } = aggregateTrendyolSaleSettlements(tekSatis, {
+      coupons: [kuponlar[1]],
+      couponCancels: [kuponIptali],
+      returns: [iade],
+    });
+    expect(aggregates[0]).toMatchObject({ grossRevenue: 434.99, commission: 91.35 });
+  });
+
+  it("aynı barkodu taşıyan iki satış paketi varsa tahmin yapılmaz", () => {
+    const ikinciPaket = { ...satislar[1], id: "s3", shipmentPackageId: 999 };
+    const { aggregates, skippedTransactions } = aggregateTrendyolSaleSettlements([...satislar, ikinciPaket], {
+      returns: [iade],
+    });
+    expect(aggregates.find((a) => a.externalOrderId === `ty-${asil}`)?.grossRevenue).toBe(899.98);
+    expect(aggregates.find((a) => a.externalOrderId === "ty-999")?.grossRevenue).toBe(449.99);
+    expect(skippedTransactions).toBe(1);
+  });
+
+  it("satışı pencerede olmayan iade hiçbir siparişe yazılmaz", () => {
+    const { aggregates, skippedTransactions } = aggregateTrendyolSaleSettlements([], { returns: [iade] });
+    expect(aggregates).toHaveLength(0);
+    expect(skippedTransactions).toBe(1);
+  });
+});

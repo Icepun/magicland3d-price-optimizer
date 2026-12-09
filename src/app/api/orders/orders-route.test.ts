@@ -487,6 +487,52 @@ describe("siparişler ucu — Trendyol iadeleri", () => {
     expect(h.state.gecmisIadeler).toEqual(["ty-501", "ty-502"]);
   });
 
+  it("kısmi iade (Berke'nin kararı 9 Ara 2026): iade edilen ürün kalemden ve cirodan düşülür", async () => {
+    // Ölçülen biçim (11895812516): iki satır × 434,99; talepteki orderLine.id = satırın id'si.
+    h.state.trendyolPages = [
+      [
+        {
+          id: 701,
+          orderNumber: "TY-701",
+          status: "Delivered",
+          orderDate: Date.now(),
+          totalPrice: 869.98,
+          lines: [
+            { id: 7011, barcode: "KAS-1", productName: "Kaşıklık", quantity: 1, price: 434.99, commission: 21 },
+            { id: 7012, barcode: "BIB-1", productName: "Biblo", quantity: 1, price: 434.99, commission: 19 },
+          ],
+        },
+      ],
+    ];
+    h.state.trendyolClaims = [
+      {
+        orderNumber: "TY-701",
+        orderOutboundPackageId: 701,
+        items: [{ orderLine: { id: 7011 }, claimItems: [{ id: "c-1", claimItemStatus: { name: "Accepted" } }] }],
+      },
+    ];
+
+    const body = await fetchOrders();
+    const order = body.orders.find((o: any) => o.id === "ty-701");
+
+    expect(order).toMatchObject({
+      statusKind: "delivered",
+      total: 434.99,
+      returnedLineCount: 1,
+      returnDeducted: true,
+      itemCount: 1,
+    });
+    expect(order.items[0]).toMatchObject({ name: "Kaşıklık", quantity: 0, returnedQuantity: 1, costMissing: false });
+    expect(order.items[1]).toMatchObject({ name: "Biblo", quantity: 1 });
+    expect(order.items[1].returnedQuantity).toBeUndefined();
+    // Düşülen iade "ciro düşülmedi" uyarısına girmez; ciro iade düşülmüş tutar.
+    expect(body.summary.quality.partialReturnOrders).toBe(0);
+    expect(body.summary.trendyol).toMatchObject({ revenue: 434.99, orderCount: 1 });
+    // Kalıcı kayda da düşülmüş tutar ve kalan adet yazılır (Raporlar aynı rakamı görür).
+    const kayit = h.state.persisted.find((o: any) => o.id === "ty-701");
+    expect(kayit).toMatchObject({ total: 434.99, statusKind: "delivered" });
+  });
+
   it("iade ucu alınamazsa siparişler ETKİLENMEZ", async () => {
     h.state.trendyolPages = [[tyPaket(601, 1)]];
     h.state.trendyolClaims = new Error("claims 500");

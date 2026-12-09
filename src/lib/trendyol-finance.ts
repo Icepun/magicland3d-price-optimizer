@@ -88,6 +88,41 @@ export interface TrendyolSettlementAdjustments {
    */
   discounts?: TrendyolSettlementItem[];
   discountCancels?: TrendyolSettlementItem[];
+  /**
+   * İADE ("İade") — KISMİ iadede iade edilen ürünün tutarı borç olarak düşülür, komisyonu geri verilir.
+   *
+   * ⚠️ ÖLÇÜLDÜ (9 Ara 2026, 11895812516): iade hareketi ve onunla gelen kupon iptali ASIL paketin
+   * değil İADE kargosunun paketine yazılıyor (4415279677 ≠ 4407040772). Bu yüzden sipariş numarası +
+   * barkodla asıl pakete bağlanır: satış 899,98 − kupon 30 − iade 449,99 + kupon iptali 15 = 434,99
+   * (siparişin iade düşülmüş tutarıyla birebir), komisyon 174,00 − 94,50 + 3,15 = 82,65.
+   * Paket TAMAMEN iade edildiyse (net ≤ 0) hiç uygulanmaz — sipariş zaten "İade" sayılır.
+   */
+  returns?: TrendyolSettlementItem[];
+}
+
+/** Hareketin sipariş brütüne etkisi: borç − alacak (yönden bağımsız mutlak değerle kullanılır). */
+function hareketTutarlari(item: TrendyolSettlementItem) {
+  const commission = finiteNumber(item.commissionAmount) ?? 0;
+  const amount = (finiteNumber(item.debt) ?? 0) - (finiteNumber(item.credit) ?? 0);
+  const sellerShare = finiteNumber(item.sellerRevenue) ?? amount - commission;
+  return { amount: Math.abs(amount), commission: Math.abs(commission), sellerShare: Math.abs(sellerShare) };
+}
+
+/** Satış hareketlerinden: sipariş numarası → (paket anahtarı → o paketteki barkodlar). */
+function satisPaketleri(items: TrendyolSettlementItem[]): Map<string, Map<string, Set<string>>> {
+  const sonuc = new Map<string, Map<string, Set<string>>>();
+  for (const item of items) {
+    const orderNumber = cleanId(item.orderNumber);
+    const key = orderKeyOf(item);
+    if (!orderNumber || !key) continue;
+    const paketler = sonuc.get(orderNumber) ?? new Map<string, Set<string>>();
+    const barkodlar = paketler.get(key) ?? new Set<string>();
+    const barkod = cleanId(item.barcode);
+    if (barkod) barkodlar.add(barkod);
+    paketler.set(key, barkodlar);
+    sonuc.set(orderNumber, paketler);
+  }
+  return sonuc;
 }
 
 export function aggregateTrendyolSaleSettlements(
@@ -100,6 +135,8 @@ export function aggregateTrendyolSaleSettlements(
   const sales = aggregateSales(items);
   const byOrder = new Map(sales.aggregates.map((row) => [row.externalOrderId, row]));
   let skippedTransactions = sales.skippedTransactions;
+  // Satışla eşleşmeyen kupon/indirim İPTALLERİ: iade paketine yazılmış olabilir → iade grubunda denenir.
+  const iadePaketiIptalleri: TrendyolSettlementItem[] = [];
 
   for (const [list, direction] of [
     [adjustments.coupons ?? [], -1],
@@ -115,7 +152,8 @@ export function aggregateTrendyolSaleSettlements(
       const sellerShare = finiteNumber(item.sellerRevenue) ?? amount - commission;
       // Satışı bu pencerede olmayan kupon hiçbir siparişe yazılmaz (yarım tutar üretmesin).
       if (!current) {
-        skippedTransactions++;
+        if (direction === 1 && (adjustments.returns?.length ?? 0) > 0) iadePaketiIptalleri.push(item);
+        else skippedTransactions++;
         continue;
       }
       // Kupon: tutarı (borç) sipariş brütünden düşer, kuponun komisyonu iade edilir.
@@ -126,6 +164,8 @@ export function aggregateTrendyolSaleSettlements(
       current.transactionCount++;
     }
   }
+
+  skippedTransactions += iadeleriNetle(byOrder, items, adjustments.returns ?? [], iadePaketiIptalleri);
 
   // Netleşince eksiye düşen paket (eksik/tutarsız hareket) kâra işlenmesin.
   const aggregates: TrendyolCommissionAggregate[] = [];
@@ -140,6 +180,70 @@ export function aggregateTrendyolSaleSettlements(
     aggregates.push(row);
   }
   return { aggregates, skippedTransactions };
+}
+
+/**
+ * KISMİ İADEYİ ASIL PAKETE NETLE (bkz. `TrendyolSettlementAdjustments.returns`). Hareketler yazıldıkları
+ * İADE paketine göre gruplanır; grup, iade edilen barkodların HEPSİNİ taşıyan TEK satış paketine
+ * bağlanır (birden fazla aday ya da hiç aday yoksa tahmin yapılmaz). Döndürdüğü sayı uygulanmayan
+ * hareket adedidir.
+ */
+function iadeleriNetle(
+  byOrder: Map<string, TrendyolCommissionAggregate>,
+  satislar: TrendyolSettlementItem[],
+  iadeler: TrendyolSettlementItem[],
+  iptaller: TrendyolSettlementItem[]
+): number {
+  if (iadeler.length === 0) return iptaller.length;
+  const paketlerByNo = satisPaketleri(satislar);
+  const gruplar = new Map<string, { iadeler: TrendyolSettlementItem[]; iptaller: TrendyolSettlementItem[] }>();
+  for (const [liste, tur] of [[iadeler, "iadeler"], [iptaller, "iptaller"]] as const) {
+    for (const item of liste) {
+      const key = orderKeyOf(item);
+      if (!key) continue;
+      const grup = gruplar.get(key) ?? { iadeler: [], iptaller: [] };
+      grup[tur].push(item);
+      gruplar.set(key, grup);
+    }
+  }
+  let atlanan = iadeler.length + iptaller.length;
+  for (const [key, grup] of gruplar) {
+    if (grup.iadeler.length === 0) continue; // iadesiz iptal: eski davranış (atlanır)
+    const orderNumber = cleanId(grup.iadeler[0].orderNumber);
+    const barkodlar = grup.iadeler.map((i) => cleanId(i.barcode));
+    let hedef: string | null = byOrder.has(key) ? key : null;
+    if (!hedef && orderNumber && barkodlar.every((b): b is string => b != null)) {
+      const adaylar = [...(paketlerByNo.get(orderNumber) ?? new Map<string, Set<string>>())]
+        .filter(([paket, kodlar]) => byOrder.has(paket) && barkodlar.every((b) => kodlar.has(b as string)))
+        .map(([paket]) => paket);
+      if (adaylar.length === 1) hedef = adaylar[0];
+    }
+    const current = hedef ? byOrder.get(hedef) : undefined;
+    if (!current) continue;
+    let gelir = current.grossRevenue;
+    let komisyon = current.commission;
+    let satici = current.sellerRevenue;
+    for (const item of grup.iadeler) {
+      const t = hareketTutarlari(item);
+      gelir -= t.amount;
+      komisyon -= t.commission;
+      satici -= t.sellerShare;
+    }
+    for (const item of grup.iptaller) {
+      const t = hareketTutarlari(item);
+      gelir += t.amount;
+      komisyon += t.commission;
+      satici += t.sellerShare;
+    }
+    // Tamamen iade edilmiş paket (ya da tutarsız hareket) → dokunma.
+    if (gelir <= 0.005 || komisyon < -0.005 || satici < -0.005) continue;
+    current.grossRevenue = gelir;
+    current.commission = Math.max(0, komisyon);
+    current.sellerRevenue = Math.max(0, satici);
+    current.transactionCount += grup.iadeler.length + grup.iptaller.length;
+    atlanan -= grup.iadeler.length + grup.iptaller.length;
+  }
+  return atlanan;
 }
 
 function aggregateSales(
@@ -242,7 +346,7 @@ async function fetchSettlements(
   client: TrendyolClient,
   startDate: number,
   endDate: number,
-  transactionType: "Sale" | "Coupon" | "CouponCancel" | "Discount" | "DiscountCancel"
+  transactionType: "Sale" | "Coupon" | "CouponCancel" | "Discount" | "DiscountCancel" | "Return"
 ): Promise<TrendyolSettlementItem[]> {
   const items: TrendyolSettlementItem[] = [];
 
@@ -286,12 +390,14 @@ export async function syncTrendyolActualCommissions(
   const startDate = endDate - days * DAY_MS;
   // Satış + satıcı kuponu (ve iptali): kupon ayrı hareket olarak düşülüyor — netlenmezse ödeme
   // siparişten büyük görünür ve gerçek komisyon kâra işlenemez (bkz. aggregateTrendyolSaleSettlements).
-  const [sales, coupons, couponCancels, discounts, discountCancels] = await Promise.all([
+  // Kısmi iade ("Return") ayrı hareket ve İADE paketine yazılıyor — asıl pakete netlenir.
+  const [sales, coupons, couponCancels, discounts, discountCancels, returns] = await Promise.all([
     fetchSettlements(client, startDate, endDate, "Sale"),
     fetchSettlements(client, startDate, endDate, "Coupon"),
     fetchSettlements(client, startDate, endDate, "CouponCancel"),
     fetchSettlements(client, startDate, endDate, "Discount"),
     fetchSettlements(client, startDate, endDate, "DiscountCancel"),
+    fetchSettlements(client, startDate, endDate, "Return"),
   ]);
   const unique = uniqueSettlements(sales);
   const { aggregates, skippedTransactions } = aggregateTrendyolSaleSettlements(unique, {
@@ -299,6 +405,7 @@ export async function syncTrendyolActualCommissions(
     couponCancels: uniqueSettlements(couponCancels),
     discounts: uniqueSettlements(discounts),
     discountCancels: uniqueSettlements(discountCancels),
+    returns: uniqueSettlements(returns),
   });
   const syncedAt = new Date();
 
