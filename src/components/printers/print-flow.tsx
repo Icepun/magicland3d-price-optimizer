@@ -68,7 +68,7 @@ export function parcaBilgisi(m: PrintableModel): ParcaBilgisi {
 }
 export interface PrinterSlot { slot: number; color: string; type: string; empty?: boolean }
 export type PrintProg = {
-  stage: "download" | "status" | "pack" | "upload" | "start" | "confirm" | "parts" | "done";
+  stage: "download" | "status" | "settle" | "pack" | "upload" | "start" | "confirm" | "parts" | "done";
   pct: number | null;
   /** Bu aşamanın tahmini kalan süresi (sn). Hesaplanamıyorsa null — o zaman hiç gösterilmez. */
   kalanSn?: number | null;
@@ -172,7 +172,7 @@ export async function runPrintStream(
       const line = buf.slice(0, nl).trim();
       buf = buf.slice(nl + 1);
       if (!line) continue;
-      let ev: { stage: string; pct?: number | null; message?: string; retry?: number; of?: number };
+      let ev: { stage: string; pct?: number | null; message?: string; retry?: number; of?: number; kalanSn?: number };
       try { ev = JSON.parse(line); } catch { continue; }
       if (typeof ev.retry === "number") {
         yeniden = { n: ev.retry, toplam: typeof ev.of === "number" ? ev.of : ev.retry };
@@ -181,6 +181,11 @@ export async function runPrintStream(
       if (ev.stage === "error") errMsg = ev.message || "Baskı başlatılamadı";
       else if (ev.stage === "done") ok = true;
       else if (ev.stage === "warn") uyari = ev.message || null;
+      else if (ev.stage === "settle") {
+        // Önceki baskı az önce bitti: yazıcı toparlanıyor — sunucunun geri sayımı (60 sn'lik pencere).
+        const kalan = typeof ev.kalanSn === "number" ? Math.max(0, ev.kalanSn) : null;
+        onProgress({ stage: "settle", pct: kalan != null ? Math.round(((60 - Math.min(60, kalan)) / 60) * 100) : null, kalanSn: kalan, yeniden: null });
+      }
       else if (ev.stage === "status" || ev.stage === "start" || ev.stage === "confirm" || ev.stage === "parts") ilerle(ev.stage, null);
       else if (ev.stage === "download") ilerle("download", ev.pct ?? null); // R2 → sunucu (gerçek %)
       else if (ev.stage === "pack") ilerle("pack", ev.pct ?? null); // U1: gönderim öncesi sıkıştırma
@@ -210,13 +215,14 @@ export function PrintProgress({ p }: { p: PrintProg }) {
   const label =
     p.stage === "download" ? "Buluttan indiriliyor…"
       : p.stage === "status" ? "Yazıcı kontrol ediliyor…"
+      : p.stage === "settle" ? "Yazıcı önceki baskıyı bitiriyor…"
         : p.stage === "pack" ? "Dosya sıkıştırılıyor…"
           : p.stage === "start" ? "Baskı komutu gönderiliyor…"
             : p.stage === "confirm" ? "Yazıcı baskıya hazırlanıyor…"
             : p.stage === "parts" ? "Seçtiğin parçalar iptal ediliyor…"
               : p.stage === "done" ? "Başlatıldı 🎉"
                 : "Yazıcıya yükleniyor…";
-  const showPct = (p.stage === "upload" || p.stage === "download" || p.stage === "pack") && p.pct != null;
+  const showPct = (p.stage === "upload" || p.stage === "download" || p.stage === "pack" || p.stage === "settle") && p.pct != null;
   return (
     <div className="space-y-1.5 rounded-lg border bg-muted/30 p-2.5">
       <div className="flex items-center justify-between text-[11px]">

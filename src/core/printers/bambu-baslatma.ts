@@ -37,3 +37,44 @@ export function baslatmaKarari(once: BaslatmaOncesi, simdi: BaslatmaRaporu): Bas
   if (durum === "FAILED") return (once.gcodeState ?? "").toUpperCase() === "FAILED" ? "bekle" : "red";
   return "bekle";
 }
+
+/**
+ * BİTİŞ SONRASI TOPARLANMA — baskı biter bitmez gönderilen yeni iş başlamıyor.
+ *
+ * 10 Ara 2026, A2L (iki kez, ikisi de önceki baskı biter bitmez): biri komutu hiç almadı (25 sn'de
+ * baskıya geçmedi), öteki işi aldı ama PREPARE'de (stg_cur 77) takılı kaldı — hata kodu yok, makara
+ * yüklenmedi, tabla hedefi 0, önceki işin %100 / katman 87/100'ü yerinde. Berke: "genelde bir baskı
+ * biter bitmez başka bir baskı başlatmak istediğimde oluyor". Aradaki baskılar sorunsuz başladı.
+ * Çare: yazıcı bitişten sonra kısa süre toparlansın; o sürede yeni iş gönderilmez.
+ */
+export const BITIS_SONRASI_BEKLEME_MS = 60_000;
+
+/** Bitişten sonra daha ne kadar beklenmeli (ms). Bitiş görülmediyse 0. */
+export function bitisBeklemesiMs(bitisAni: number | null, simdi: number): number {
+  if (bitisAni == null || bitisAni <= 0) return 0;
+  return Math.max(0, bitisAni + BITIS_SONRASI_BEKLEME_MS - simdi);
+}
+
+/** Baskı biten (ya da durdurulan) bir işten sonra yazıcının geçtiği durumlar. */
+const BITIS_DURUMLARI: readonly string[] = ["FINISH", "FAILED", "IDLE"];
+const IS_DURUMLARI: readonly string[] = ["RUNNING", "PREPARE", "PAUSE", "SLICING"];
+
+/** Durum geçişi bir işin BİTİŞİ mi? (Çalışan / hazırlanan / duraklatılmış → bitti / durdu / boşta.) */
+export function isBittiMi(onceki: string | null | undefined, simdi: string | null | undefined): boolean {
+  const a = (onceki ?? "").toUpperCase();
+  const b = (simdi ?? "").toUpperCase();
+  return IS_DURUMLARI.includes(a) && BITIS_DURUMLARI.includes(b);
+}
+
+/**
+ * HAZIRLIKTA TAKILDI MI — PREPARE "başladı" sayılıyordu; takılan iş de PREPARE'de kaldığı için
+ * uygulama "Başlatıldı" diyordu. Gerçek başlangıçta yazıcı saniyeler içinde tablayı ısıtmaya başlar
+ * (ya da doğrudan RUNNING'e geçer). Takılı işte tabla hedefi 0 ve nozul hedefi düşük kalır.
+ */
+export const TAKILMA_SURESI_MS = 75_000;
+
+export function gercektenBasladiMi(s: { gcodeState: string | null; bedTarget: number; nozzleTarget: number }): boolean {
+  const d = (s.gcodeState ?? "").toUpperCase();
+  if (d === "RUNNING") return true;
+  return s.bedTarget > 0 || s.nozzleTarget >= 150;
+}

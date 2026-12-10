@@ -9,8 +9,8 @@ import { jsonError } from "@/lib/api-error";
 import { getR2Config, getObjectBytesWithProgress, type R2Config } from "@/lib/r2";
 import { moonrakerUploadAndPrint, moonrakerStartExisting, moonrakerFileSize, moonrakerBaslangictaAtla } from "@/core/printers/moonraker";
 import { yuklenenBoyutOku, yuklenenBoyutYaz } from "@/lib/yuklenen-boyut";
-import { bambuUploadAndPrint, bambuStartExisting, bambuRemoteFileSize, getBambuStatus, getBambuAmsDurumu, bambuRaporBekle, bambuBaslangictaAtla } from "@/core/printers/bambu";
-import { baslatmaKarari, type BaslatmaOncesi } from "@/core/printers/bambu-baslatma";
+import { bambuUploadAndPrint, bambuStartExisting, bambuRemoteFileSize, getBambuStatus, getBambuAmsDurumu, bambuRaporBekle, bambuBaslangictaAtla, bambuBitisBeklemesiMs } from "@/core/printers/bambu";
+import { baslatmaKarari, gercektenBasladiMi, TAKILMA_SURESI_MS, type BaslatmaOncesi } from "@/core/printers/bambu-baslatma";
 import { secilmeyenParcalariBosalt } from "@/core/printers/bambu-bosaltma";
 import { amsKarari } from "@/core/printers/ams-karari";
 import { readModelColors, is3mfSliced, readBambuPrintMeta, readModelMeta } from "@/core/printers/model-colors";
@@ -37,7 +37,7 @@ export const dynamic = "force-dynamic";
 /**
  * Modeli yazıcıya yükle + baskıyı başlat. Yanıt = NDJSON akışı (satır satır ilerleme):
  *   {stage:"download",pct} · {stage:"status"} · {stage:"pack",pct} (yalnız U1: sıkıştırma) ·
- *   {stage:"upload",pct[,cached]} · {stage:"start"} · {stage:"confirm"} ·
+ *   {stage:"settle",kalanSn} (önceki baskı az önce bitti) · {stage:"upload",pct[,cached]} · {stage:"start"} · {stage:"confirm"} ·
  *   {stage:"parts"} (seçilen parçalar iptal ediliyor) · {stage:"warn",message} (baskıyı durdurmayan
  *   uyarı) · {stage:"done"} · {stage:"error",message}
  *
@@ -137,6 +137,18 @@ export async function POST(req: NextRequest, { params }: { params: Promise<{ id:
             ? await getBambuAmsDurumu(printer.host, printer.accessCode!, printer.serial!).catch(() => null)
             : null;
           const amsVar = amsDurum?.amsVar ?? null;
+
+          // BİTİŞ SONRASI TOPARLANMA: önceki baskı az önce bittiyse yazıcıya kısa süre tanınır —
+          // biter bitmez gönderilen iş başlamıyordu (bkz. bambu-baslatma.ts). Geri sayım gösterilir.
+          if (isBambu) {
+            for (;;) {
+              const kalan = bambuBitisBeklemesiMs(printer.host, printer.accessCode!, printer.serial!);
+              if (kalan <= 0) break;
+              send({ stage: "settle", kalanSn: Math.ceil(kalan / 1000) });
+              await new Promise((r) => setTimeout(r, Math.min(1000, kalan)));
+            }
+            send({ stage: "status" });
+          }
 
           // ── 0) YAZICIDA HAZIR MI? — kimlik: ada gömülü içerik-MD5 + bayt-bayt boyut eşleşmesi.
           // Bambu'da payload metası (sliced/colors/plate) da DB'de hazır olmalı; eksikse normal yol
@@ -397,6 +409,25 @@ export async function POST(req: NextRequest, { params }: { params: Promise<{ id:
               }
               send({ stage: "error", message: "Yazıcı baskıyı reddetti (FAILED). HMS kodunu kontrol edin." });
               printerErrored = true; break;
+            }
+            // HAZIRLIKTA TAKILDI MI? PREPARE "başladı" sayılıyor ama takılan iş de PREPARE'de kalıyor
+            // (10 Ara 2026, A2L). Gerçek başlangıçta tabla saniyeler içinde ısınmaya başlar.
+            if (confirmed) {
+              const takilmaSiniri = Date.now() + TAKILMA_SURESI_MS;
+              let basladi = false;
+              let sonRapor2 = Date.now();
+              while (Date.now() < takilmaSiniri) {
+                const s = await getBambuStatus(printer.host, printer.accessCode!, printer.serial!);
+                if (gercektenBasladiMi(s)) { basladi = true; break; }
+                if (s.printError && s.printError !== 0 && s.printError !== (bambuOnceki.printError ?? 0)) break;
+                send({ stage: "confirm" });
+                sonRapor2 = await bambuRaporBekle(printer.host, printer.accessCode!, printer.serial!, sonRapor2, 1600);
+              }
+              if (!basladi) {
+                send({ stage: "error", message: "Yazıcı dosyayı aldı ama hazırlıkta takıldı. Karttan iptal edip yeniden başlat." });
+                printerErrored = true;
+                confirmed = false;
+              }
             }
             // DÜRÜSTLÜK: doğrulanamadıysa "Başlatıldı" DEME.
             if (!printerErrored && !confirmed) {

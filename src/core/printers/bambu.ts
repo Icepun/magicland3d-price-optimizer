@@ -19,7 +19,7 @@
 import mqtt, { type MqttClient } from "mqtt";
 import * as tls from "node:tls";
 import { processSingleton } from "./process-singleton";
-import type { BaslatmaOncesi } from "./bambu-baslatma";
+import { bitisBeklemesiMs, isBittiMi, type BaslatmaOncesi } from "./bambu-baslatma";
 import { bambuHataAciklamasi, bambuHataKodu, bambuModelOneki, hmsAciklamasi } from "./bambu-hms";
 import { uyariKisalt } from "../yazici-uyari";
 import { BAMBU_FILAMENT_PROFILI, renkKodu } from "./filament-tipleri";
@@ -138,6 +138,8 @@ interface Conn {
   disconnectedAt: number; // son kopma zamanı — kısa reconnect bloklarında "çevrimdışı" titremesin
   connectedAt: number; // son BAŞARILI bağlanma zamanı — "bağlandı ama hiç veri gelmedi" bekçisi için
   lastPushallAt: number; // pushall istek sıklığı sınırı (A1 donanımı sık pushall sevmez)
+  /** Son işin bittiği/durdurulduğu an (gcode_state geçişi) — yeni iş bundan sonra kısa süre gönderilmez. */
+  bitisAni: number;
 }
 
 /**
@@ -191,7 +193,7 @@ function ensureConn(host: string, accessCode: string, serial: string): Conn {
 
   const conn: Conn = {
     client, print: {}, connected: false, lastError: null, hasData: false,
-    lastMessageAt: 0, disconnectedAt: 0, connectedAt: 0, lastPushallAt: 0,
+    lastMessageAt: 0, disconnectedAt: 0, connectedAt: 0, lastPushallAt: 0, bitisAni: 0,
   };
   conns.set(k, conn);
 
@@ -239,6 +241,10 @@ function ensureConn(host: string, accessCode: string, serial: string): Conn {
           delete conn.print.layer_num;
           delete conn.print.total_layer_num;
           delete conn.print.print_error;
+        }
+        // İŞ BİTTİ mi? (bkz. bambu-baslatma.ts: biter bitmez gönderilen iş başlamıyor.)
+        if (typeof msg.print.gcode_state === "string" && isBittiMi(conn.print.gcode_state, msg.print.gcode_state)) {
+          conn.bitisAni = Date.now();
         }
         // Bambu artımlı (yalnızca değişen alanlar) gönderir → birleştir. Aynı anahtarlar üzerine
         // yazılır (sınırsız büyümez); ams/hms gibi diziler referansla değişir.
@@ -1027,6 +1033,11 @@ export async function bambuSetSpeedLevel(
  *
  * Bağlantı yoksa/rapor gelmezse tavana kadar bekler — yani en kötü ihtimalde eski davranış.
  */
+/** Son işin bitişinden sonra yeni iş için daha ne kadar beklenmeli (ms). Bitiş görülmediyse 0. */
+export function bambuBitisBeklemesiMs(host: string, accessCode: string, serial: string): number {
+  return bitisBeklemesiMs(ensureConn(host, accessCode, serial).bitisAni || null, Date.now());
+}
+
 export async function bambuRaporBekle(
   host: string,
   accessCode: string,
