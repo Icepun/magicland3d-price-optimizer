@@ -4,6 +4,7 @@ import { satiriEsle, urunIndeksiKur, type UrunIndeksi } from "@core/order-match"
 import {
   computeReturnLoss,
   kargoSatiriEtiketi,
+  kdvIadesiKalemleri,
   resolveOrderProfit,
   type OrderProfitInput,
   type OrderProfitLine,
@@ -159,6 +160,11 @@ export interface SiparisDokumu {
   /** Gerçek komisyon geldiyse tahminle farkı göstermek için. */
   komisyonTahmini: number;
   urunVePaketleme: number;
+  /** Ayrı satırlar (toplamları `urunVePaketleme`). */
+  urunMaliyeti: number;
+  paketleme: number;
+  /** Yüzdesel gider kuralları (brüt TL). */
+  giderKurallari: number;
   kargo: number;
   kargoGercek: boolean;
   /** Tarifeden tahmin edildiyse hangi fiyat ("Trendyol Express · sabit fiyat"). */
@@ -184,6 +190,12 @@ export interface SiparisDokumu {
   reklamPayi: number;
   /** Kargo geliri (+) / sipariş indirimi (−). */
   kargoGeliri: number;
+  /** Satışın içindeki KDV — masaüstü dökümüyle aynı satır. */
+  satisKdv: number;
+  /** Ödenen faturaların içindeki (indirilecek) KDV — kâra geri eklenir. */
+  kdvIadesi: number;
+  /** KDV iadesinin hangi faturalardan geldiği (masaüstüyle aynı çekirdek: `kdvIadesiKalemleri`). */
+  kdvIadesiKalemleri: { anahtar: string; tutar: number }[];
   /** Kargolanıp geri gelen siparişin zarar kalemleri; değilse null. */
   iade: ReturnLoss | null;
 }
@@ -378,6 +390,9 @@ export function computeOrderProfit(
     komisyonEksik: r.actualCommission == null && r.profitPartial,
     komisyonTahmini: r.estimatedCommission,
     urunVePaketleme: r.productAndPackagingCost,
+    urunMaliyeti: r.productCost,
+    paketleme: r.packagingCost,
+    giderKurallari: r.variableExpense,
     kargo: r.cargoCost,
     kargoGercek: r.actualCargo != null,
     // Kaç desiden ve nereden hesaplandığı — masaüstüyle AYNI çekirdek metni.
@@ -405,6 +420,9 @@ export function computeOrderProfit(
     stopaj: r.stoppage,
     reklamPayi: r.adCost,
     kargoGeliri: r.orderRevenueAdjustment,
+    satisKdv: r.outputVat,
+    kdvIadesi: r.inputVatCredit,
+    kdvIadesiKalemleri: kdvIadesiKalemleri(r),
     iade,
   };
 

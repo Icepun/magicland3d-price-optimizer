@@ -11,6 +11,15 @@ import { kargoDesiOku } from "@core/kargo-desi";
 import type { OrderProfit, SiparisDokumu } from "@/lib/order-profit";
 import { color, space } from "@/theme/tokens";
 
+/** KDV iadesi kalemlerinin adı (masaüstüyle aynı — `@core/order-profit` `kdvIadesiKalemleri`). */
+const KDV_KALEM_ADI: Record<string, string> = {
+  komisyon: "komisyondan",
+  kargo: "kargodan",
+  bedeller: "bedellerden",
+  gider: "giderlerden",
+  urun: "ürün ve paketlemeden",
+};
+
 /**
  * SİPARİŞ KÂR DÖKÜMÜ — masaüstü Siparişler satırındaki "Kargo & Kâr" kutusunun telefondaki karşılığı:
  * komisyon, ürün + paketleme, kargo, pazaryeri bedelleri, cezalar, reklam payı; iade edilen
@@ -42,6 +51,22 @@ export function SiparisDokumKarti({
       </FadeInView>
     );
 
+  // CİRO — döküm yukarıdan aşağı toplanınca net kâra varılır (masaüstüyle aynı fiş düzeni).
+  ekle(
+    "ciro",
+    <Satir
+      ad="Ciro"
+      adTon="default"
+      tutar={profit.revenue}
+      isaret=""
+      alt={
+        Math.abs(d.kargoGeliri) >= 0.01
+          ? `içinde ${d.kargoGeliri >= 0 ? "kargo geliri" : "sipariş indirimi"} ${formatCurrency(Math.abs(d.kargoGeliri))}`
+          : undefined
+      }
+      altSolda
+    />
+  );
   // Komisyon — pazaryeri gerçek tutarı bildirdiyse o, tahminden farkıyla.
   const fark = d.komisyonKaynagi === "gercek" && Math.abs(d.komisyon - d.komisyonTahmini) >= 0.01 ? d.komisyon - d.komisyonTahmini : null;
   const oranMetni = d.komisyonOranlari
@@ -73,7 +98,15 @@ export function SiparisDokumKarti({
       }
     />
   );
-  if (d.urunVePaketleme > 0) ekle("urun", <Satir ad="Ürün + paketleme" tutar={d.urunVePaketleme} />);
+  if (d.urunVePaketleme > 0) {
+    if (d.urunMaliyeti != null && d.paketleme != null) {
+      ekle("urun", <Satir ad="Ürün maliyeti" tutar={d.urunMaliyeti} />);
+      if (d.paketleme >= 0.005) ekle("paketleme", <Satir ad="Paketleme" tutar={d.paketleme} />);
+    } else {
+      // Eski önbellek kaydı: tek satır.
+      ekle("urun", <Satir ad="Ürün + paketleme" tutar={d.urunVePaketleme} />);
+    }
+  }
   if (d.kargo > 0) {
     ekle(
       "kargo",
@@ -113,20 +146,34 @@ export function SiparisDokumKarti({
     ekle("tahsilat", <Satir ad={siparis?.platform === "n11" ? "Pazarlama ve hizmet bedeli" : "Tahsilat bedeli"} rozet={d.tahsilatGercek ? <Pill color={color.good}>gerçek</Pill> : null} tutar={d.tahsilatBedeli} />);
   }
   if (d.uluslararasiBedel > 0) ekle("uluslararasi", <Satir ad="Uluslararası hizmet bedeli" tutar={d.uluslararasiBedel} />);
+  if ((d.giderKurallari ?? 0) >= 0.005) ekle("gider", <Satir ad="Gider kuralları" tutar={d.giderKurallari} />);
   if (d.kargoKuralYok) ekle("kargo-yok", <Not metin="Kargo kuralı yok — kargo 0 sayıldı." vurgu />);
   // Shopify: kargoyu gerçekte kaç desiyle çıkardıysan düzelt (masaüstündeki "Desi" ile aynı kayıt).
   if (siparis?.platform === "shopify" && !d.kargoGercek) {
     ekle("kargo-desi", <KargoDesiDuzenleyici siparisId={siparis.id} desi={d.kargoDesi} elle={d.kargoDesiElle} />);
   }
   if (d.reklamPayi > 0) ekle("reklam", <Satir ad="Reklam payı" tutar={d.reklamPayi} />);
-  if (Math.abs(d.kargoGeliri) >= 0.01) {
-    ekle(
-      "kargo-geliri",
-      <Satir ad="Kargo geliri / sipariş indirimi" tutar={Math.abs(d.kargoGeliri)} isaret={d.kargoGeliri >= 0 ? "+" : "−"} ton={d.kargoGeliri >= 0 ? "good" : "dim"} />
-    );
-  }
-  if (d.stopaj > 0) {
-    ekle("stopaj", <Satir ad="Stopaj" rozet={<Txt v="small" tone="faint">kâra girmez</Txt>} tutar={d.stopaj} isaret="" ton="faint" />);
+  // KDV — masaüstüyle aynı: satırların toplamı net kâr; kısmi hesapta toplam tutmadığı için yok.
+  if (!profit.partial) {
+    if ((d.satisKdv ?? 0) >= 0.005) ekle("kdv", <Satir ad="KDV" tutar={d.satisKdv} />);
+    if ((d.kdvIadesi ?? 0) >= 0.005) {
+      ekle(
+        "kdv-iade",
+        <Satir
+          ad="KDV iadesi"
+          tutar={d.kdvIadesi}
+          isaret="+"
+          ton="good"
+          // Hangi faturalardan geldiği — gizli kalmasın.
+          alt={
+            (d.kdvIadesiKalemleri ?? []).length > 0
+              ? (d.kdvIadesiKalemleri ?? []).map((k) => `${KDV_KALEM_ADI[k.anahtar] ?? k.anahtar} ${formatCurrency(k.tutar)}`).join(" · ")
+              : undefined
+          }
+          altSolda
+        />
+      );
+    }
   }
 
   return (
@@ -147,6 +194,11 @@ export function SiparisDokumKarti({
           </View>
         </View>
       </FadeInView>
+      {d.stopaj > 0 ? (
+        <FadeInView index={baslangic + sira + 1} step={45}>
+          <Satir ad="Stopaj" rozet={<Txt v="small" tone="faint">kâra girmez</Txt>} tutar={d.stopaj} isaret="" ton="faint" />
+        </FadeInView>
+      ) : null}
       </View>
     </Bolum>
   );

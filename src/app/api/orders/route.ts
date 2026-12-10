@@ -64,6 +64,7 @@ import {
   computeReturnLoss,
   gercekKesintiToplami,
   kargoSatiriEtiketi,
+  kdvIadesiKalemleri,
   resolveOrderProfit,
   type OrderProfitInput,
   type OrderProfitLine,
@@ -231,6 +232,12 @@ export interface UnifiedOrder {
   cargoCost?: number;
   /** Ürün + paketleme maliyeti (TL). */
   productAndPackagingCost?: number;
+  /** Dökümde ayrı satırlar: ürün (üretim) ve paketleme; yüzdesel gider kuralları. */
+  productCost?: number;
+  packagingCost?: number;
+  variableExpense?: number;
+  /** KDV iadesinin hangi faturalardan geldiği (dökümde KDV iadesi satırının altında). */
+  inputVatParts?: Array<{ anahtar: string; tutar: number }>;
   orderRevenueAdjustment?: number;
   /** Satıştan doğan (hesaplanan) KDV — kalıcı finans geçmişine taşınır. */
   outputVat?: number | null;
@@ -1880,6 +1887,10 @@ async function computeOrdersBodyInner(
       adCost: pr.adCost,
       cargoCost: pr.cargoCost,
       productAndPackagingCost: pr.productAndPackagingCost,
+      productCost: pr.productCost,
+      packagingCost: pr.packagingCost,
+      variableExpense: pr.variableExpense,
+      inputVatParts: kdvIadesiKalemleri(pr),
       orderRevenueAdjustment: pr.orderRevenueAdjustment,
       // KDV motorun çıktısından aynen taşınır — snapshot'a yazılıp aylık özete girer.
       outputVat: pr.outputVat,

@@ -209,6 +209,14 @@ interface UnifiedOrder {
   /** Ürün + paketleme maliyeti (TL). */
   productAndPackagingCost?: number;
   orderRevenueAdjustment?: number;
+  /** Satışın içindeki KDV ve ödenen faturaların içindeki (indirilecek) KDV — dökümde satır olarak. */
+  outputVat?: number | null;
+  inputVatCredit?: number | null;
+  /** Dökümde ayrı satırlar (eski önbellek gövdesinde yok → "Ürün + paketleme" tek satır). */
+  productCost?: number;
+  packagingCost?: number;
+  variableExpense?: number;
+  inputVatParts?: Array<{ anahtar: string; tutar: number }>;
   trackingNumber: string | null;
   cargoProvider: string | null;
   /** Hepsiburada paket numarası (paketlendiyse) — kargo etiketi için. */
@@ -310,6 +318,15 @@ interface OrdersResponse {
     error?: string;
   };
 }
+
+/** KDV iadesi kalemlerinin dökümdeki adı (core/order-profit `kdvIadesiKalemleri`). */
+const KDV_KALEM_ADI: Record<string, string> = {
+  komisyon: "komisyondan",
+  kargo: "kargodan",
+  bedeller: "bedellerden",
+  gider: "giderlerden",
+  urun: "ürün ve paketlemeden",
+};
 
 // Raporlar/Panel ile AYNI palet: Trendyol marka turuncusu, Hepsiburada mavi, Shopify yeşil, Elle lavanta.
 const PLATFORM_INFO = {
@@ -2877,6 +2894,13 @@ const OrderRow = memo(function OrderRow({
                     />
                   </span>
                 </div>
+                {/* Kargo geliri / sipariş indirimi cironun İÇİNDE — ayrıca toplanmaz, yalnız ne kadarının o olduğu yazar. */}
+                {!isCancelled && Math.abs(order.orderRevenueAdjustment ?? 0) >= 0.01 && (
+                  <div className="-mt-1 flex items-center justify-between text-[10px] text-muted-foreground/70">
+                    <span>{(order.orderRevenueAdjustment ?? 0) >= 0 ? "içinde kargo geliri" : "içinde sipariş indirimi"}</span>
+                    <span className="tabular-nums">{fmtMoney2(Math.abs(order.orderRevenueAdjustment ?? 0), orderCurrency)}</span>
+                  </div>
+                )}
                 {/* Komisyon: pazaryeri GERÇEK tutarı bildirdiyse o gösterilir ve tahminden
                     farkı belirtilir. Rakama dokunulmaz — yalnız görünür kılınır. */}
                 {isTryOrder && commission != null && !(isCancelled && order.returnLoss) && (
@@ -2902,6 +2926,7 @@ const OrderRow = memo(function OrderRow({
                     </span>
                     <span className="text-right">
                       <span className="block tabular-nums font-medium">
+                        {commission > 0 ? "−" : ""}
                         {fmtMoney2(commission, orderCurrency)}
                       </span>
                       {commissionPartial && (
@@ -2925,6 +2950,9 @@ const OrderRow = memo(function OrderRow({
                     </span>
                   </div>
                 )}
+                {/* İptal/iade siparişte sonuç burada (iade zararı kalemleri altında); normal siparişte net kâr
+                    dökümün EN ALTINDA — satırlar yukarıdan aşağı toplanınca ona varılır. */}
+                {isCancelled && (
                 <div className="flex items-center justify-between">
                   <span className="text-muted-foreground">
                     {isCancelled && order.returnLoss && isTryOrder ? "İade zararı" : "Net kâr"}
@@ -2957,6 +2985,7 @@ const OrderRow = memo(function OrderRow({
                     <span className="text-muted-foreground">— maliyet girilmemiş</span>
                   )}
                 </div>
+                )}
                 {/* İADE ZARARI — satış ve komisyon geri verildi; kargo iki yön ve hizmet bedeli kaldı. */}
                 {isCancelled && order.returnLoss && isTryOrder && (
                   <div className="space-y-1 animate-in fade-in slide-in-from-top-1 duration-300">
@@ -3002,12 +3031,27 @@ const OrderRow = memo(function OrderRow({
                 {/* MALİYET KALEMLERİ — "neye ne kadar gidiyor" tek bakışta görünsün.
                     Kargo eskiden hiçbir yerde yazmıyordu; düşülüp düşülmediği anlaşılmıyordu. */}
                 {!isCancelled && (order.productAndPackagingCost ?? 0) > 0 && (
-                  <div className="flex items-center justify-between text-[10px]">
-                    <span className="text-muted-foreground">Ürün + paketleme</span>
-                    <span className="tabular-nums text-muted-foreground">
-                      −{fmtMoney2(order.productAndPackagingCost ?? 0, orderCurrency)}
-                    </span>
-                  </div>
+                  order.productCost != null && order.packagingCost != null ? (
+                    <>
+                      <div className="flex items-center justify-between text-[10px]">
+                        <span className="text-muted-foreground">Ürün maliyeti</span>
+                        <span className="tabular-nums text-muted-foreground">−{fmtMoney2(order.productCost, orderCurrency)}</span>
+                      </div>
+                      {order.packagingCost >= 0.005 && (
+                        <div className="flex items-center justify-between text-[10px]">
+                          <span className="text-muted-foreground">Paketleme</span>
+                          <span className="tabular-nums text-muted-foreground">−{fmtMoney2(order.packagingCost, orderCurrency)}</span>
+                        </div>
+                      )}
+                    </>
+                  ) : (
+                    <div className="flex items-center justify-between text-[10px]">
+                      <span className="text-muted-foreground">Ürün + paketleme</span>
+                      <span className="tabular-nums text-muted-foreground">
+                        −{fmtMoney2(order.productAndPackagingCost ?? 0, orderCurrency)}
+                      </span>
+                    </div>
+                  )
                 )}
                 {!isCancelled && (order.cargoCost ?? 0) > 0 && (
                   <div className="flex items-center justify-between text-[10px]">
@@ -3103,16 +3147,11 @@ const OrderRow = memo(function OrderRow({
                     </span>
                   </div>
                 )}
-                {/* Stopaj vergiden mahsup edilir → kârdan düşülmez, yalnız bilgi olarak gösterilir. */}
-                {!isCancelled && (order.stoppage ?? 0) > 0 && (
+                {/* Yüzdesel gider kuralları (Gider kuralları sayfası) — kural yoksa satır çıkmaz. */}
+                {!isCancelled && (order.variableExpense ?? 0) >= 0.005 && (
                   <div className="flex items-center justify-between text-[10px]">
-                    <span className="text-muted-foreground/80">
-                      Stopaj
-                      <span className="ml-1 text-muted-foreground/60">kâra girmez</span>
-                    </span>
-                    <span className="tabular-nums text-muted-foreground/80">
-                      {fmtMoney2(order.stoppage ?? 0, orderCurrency)}
-                    </span>
+                    <span className="text-muted-foreground">Gider kuralları</span>
+                    <span className="tabular-nums text-muted-foreground">−{fmtMoney2(order.variableExpense ?? 0, orderCurrency)}</span>
                   </div>
                 )}
                 {/* Kargo kuralı bulunamadıysa 0 sayıldı — sessiz kalmasın, kâr yüksek görünüyor. */}
@@ -3137,13 +3176,58 @@ const OrderRow = memo(function OrderRow({
                     </span>
                   </div>
                 )}
-                {/* İptal/iade siparişte kâr ayrıntısı yanıltıcı olur — hiçbir toplama girmiyor. */}
-                {!isCancelled && Math.abs(order.orderRevenueAdjustment ?? 0) >= 0.01 && (
-                  <div className="flex items-center justify-between text-[10px]">
-                    <span className="text-muted-foreground">Kargo geliri / sipariş indirimi</span>
+                {/* KDV — satışın içindeki KDV düşülür, ödenen faturaların (komisyon, kargo, bedeller, filament,
+                    paketleme) içindeki KDV geri eklenir. Ciro dahil satırların toplamı net kâr
+                    (core/order-profit-dokum.test). Kısmi hesapta toplam zaten tutmadığı için gösterilmez. */}
+                {!isCancelled && isTryOrder && order.profit != null && !order.profitPartial && (order.outputVat ?? 0) >= 0.005 && (
+                  <div className="flex items-center justify-between text-[10px] animate-in fade-in duration-300">
+                    <span className="text-muted-foreground">KDV</span>
                     <span className="tabular-nums text-muted-foreground">
-                      {(order.orderRevenueAdjustment ?? 0) >= 0 ? "+" : ""}
-                      {fmtMoney2(order.orderRevenueAdjustment ?? 0, orderCurrency)}
+                      −{fmtMoney2(order.outputVat ?? 0, orderCurrency)}
+                    </span>
+                  </div>
+                )}
+                {!isCancelled && isTryOrder && order.profit != null && !order.profitPartial && (order.inputVatCredit ?? 0) >= 0.005 && (
+                  <div className="flex items-center justify-between text-[10px] animate-in fade-in duration-300">
+                    <span className="text-muted-foreground">KDV iadesi</span>
+                    <span className="tabular-nums text-emerald-400/90">
+                      +{fmtMoney2(order.inputVatCredit ?? 0, orderCurrency)}
+                    </span>
+                  </div>
+                )}
+                {/* KDV iadesi hangi faturalardan geliyor — gizli kalmasın. */}
+                {!isCancelled && isTryOrder && order.profit != null && !order.profitPartial && (order.inputVatParts?.length ?? 0) > 0 && (
+                  <p className="-mt-1 text-right text-[9.5px] leading-snug text-muted-foreground/60 animate-in fade-in duration-300">
+                    {(order.inputVatParts ?? [])
+                      .map((k) => `${KDV_KALEM_ADI[k.anahtar] ?? k.anahtar} ${fmtMoney2(k.tutar, orderCurrency)}`)
+                      .join(" · ")}
+                  </p>
+                )}
+                {/* NET KÂR — yukarıdaki satırların toplamı (ciro − tüm kesintiler − KDV + KDV iadesi). */}
+                {!isCancelled && (
+                  <div className="flex items-center justify-between border-t border-border/40 pt-1.5">
+                    <span className="font-medium text-foreground/90">Net kâr</span>
+                    {!isTryOrder ? (
+                      <span className="text-[#C9D2F2]">— {orderCurrency} için kur dönüşümü yok</span>
+                    ) : order.profit != null ? (
+                      <span className={cn("tabular-nums font-semibold", profitColor)}>
+                        {order.profit >= 0 ? "+" : ""}
+                        <AnimatedNumber value={order.profit} format={(n) => fmtMoney2(n, orderCurrency)} />
+                      </span>
+                    ) : (
+                      <span className="text-muted-foreground">— maliyet girilmemiş</span>
+                    )}
+                  </div>
+                )}
+                {/* Stopaj vergiden mahsup edilir → kârdan düşülmez, yalnız bilgi olarak gösterilir. */}
+                {!isCancelled && (order.stoppage ?? 0) > 0 && (
+                  <div className="flex items-center justify-between text-[10px]">
+                    <span className="text-muted-foreground/80">
+                      Stopaj
+                      <span className="ml-1 text-muted-foreground/60">kâra girmez</span>
+                    </span>
+                    <span className="tabular-nums text-muted-foreground/80">
+                      {fmtMoney2(order.stoppage ?? 0, orderCurrency)}
                     </span>
                   </div>
                 )}

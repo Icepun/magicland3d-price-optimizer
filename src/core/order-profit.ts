@@ -185,6 +185,13 @@ export interface OrderProfitResult {
   cargoCost: number;
   /** Ürün + paketleme maliyeti toplamı (brüt TL) — dökümde satır olarak gösterilir. */
   productAndPackagingCost: number;
+  /** Dökümde ayrı satırlar: ürün (üretim) maliyeti ve paketleme (sipariş başına kalemler dahil). Toplamları yukarıdaki. */
+  productCost: number;
+  packagingCost: number;
+  /** Yüzdesel gider kurallarının bu siparişe düşen tutarı (brüt TL); kural yoksa 0. */
+  variableExpense: number;
+  /** Girdilerin (komisyon, kargo, bedeller, paketleme, filament) KDV oranı (%) — KDV iadesi dökümü için. */
+  inputVatRate: number;
   /** Kural/listing üzerinden siparişe düşülen brüt komisyon. */
   estimatedCommission: number;
   /**
@@ -316,6 +323,9 @@ export function computeOrderProfit(input: OrderProfitInput): OrderProfitResult {
   let iadeBilinmeyenAdet = 0;
   // Sipariş dökümünde gösterilecek kalem toplamı (kâr hesabına EKSTRA girmez — yalnız rapor).
   let urunVePaketleme = 0;
+  let urunToplami = 0;
+  let paketlemeToplami = 0;
+  let degiskenGider = 0;
   // İndirilecek KDV: kâra "+" olarak eklenen KDV paylarının aynısı, ayrıca toplanır.
   let inputVatCredit = 0;
   const matchedCategories = new Set<string>();
@@ -448,6 +458,10 @@ export function computeOrderProfit(input: OrderProfitInput): OrderProfitResult {
     inputVatCredit += sim.inputVatCredit;
     // Döküm için: ürün + paketleme maliyeti (sipariş ölçeğinde).
     urunVePaketleme += sim.productCost + sim.packagingCost;
+    urunToplami += sim.productCost;
+    paketlemeToplami += sim.packagingCost;
+    // Yüzdesel gider kuralları (sabit gider siparişe bir kez, aşağıda) — dökümde görünsün.
+    degiskenGider += sim.variableExpenses;
     estimatedCommission += sim.commissionCost;
     if (typeof line.paymentFee === "number" && Number.isFinite(line.paymentFee)) {
       paymentFee += Math.max(0, line.paymentFee);
@@ -489,6 +503,10 @@ export function computeOrderProfit(input: OrderProfitInput): OrderProfitResult {
       cargoCost: 0,
       cargoInputVat: 0,
       productAndPackagingCost: 0,
+      productCost: 0,
+      packagingCost: 0,
+      variableExpense: 0,
+      inputVatRate: vatRate,
       estimatedCommission: 0,
       orderRateLines: 0,
       fixedExpense: 0,
@@ -710,6 +728,10 @@ export function computeOrderProfit(input: OrderProfitInput): OrderProfitResult {
     cargoCost: cargo.gross,
     cargoInputVat: cargo.inputVat,
     productAndPackagingCost: urunVePaketleme + sharedPackagingCost,
+    productCost: urunToplami,
+    packagingCost: paketlemeToplami + sharedPackagingCost,
+    variableExpense: degiskenGider,
+    inputVatRate: vatRate,
     estimatedCommission,
     orderRateLines,
     fixedExpense: orderFixed,
@@ -935,6 +957,44 @@ export function computeReturnLoss(input: OrderProfitInput, actual?: ReturnLossAc
     // Gerçek gidiş kaydı varsa kural gerekmez; yoksa ve hiçbir kural/tarife uymadıysa eksik.
     cargoRuleMissing: gidisGercek == null && !kuralBulundu,
   };
+}
+
+/**
+ * KDV İADESİ NEREDEN GELİYOR — dökümde "KDV iadesi" satırının altına yazılır (Berke, 10 Ara 2026:
+ * "nasıl hesaplanıyorsa her şeyi görmemiz lazım"). Her fatura kaleminin içindeki KDV: komisyon,
+ * kargo, hizmet/tahsilat/uluslararası bedeller ve gider kuralları; kalan pay ürün (KDV'li malzeme)
+ * ve paketlemenin içindeki KDV'dir. Reklamın KDV'si yoktur (yurt dışı fatura). Toplam = inputVatCredit.
+ */
+export function kdvIadesiKalemleri(r: {
+  inputVatCredit: number;
+  inputVatRate?: number;
+  estimatedCommission: number;
+  actualCommission?: number | null;
+  cargoInputVat?: number;
+  fixedExpense: number;
+  paymentFee: number;
+  internationalFee: number;
+  variableExpense?: number;
+}): Array<{ anahtar: "komisyon" | "kargo" | "bedeller" | "gider" | "urun"; tutar: number }> {
+  const oran = typeof r.inputVatRate === "number" && r.inputVatRate > 0 ? r.inputVatRate : 0;
+  if (!(r.inputVatCredit > 0) || oran <= 0) return [];
+  const pay = oran / (100 + oran);
+  const komisyon = (r.actualCommission ?? r.estimatedCommission) * pay;
+  const kargo = r.cargoInputVat ?? 0;
+  const bedeller = (r.fixedExpense + r.paymentFee + r.internationalFee) * pay;
+  const gider = (r.variableExpense ?? 0) * pay;
+  const urun = r.inputVatCredit - komisyon - kargo - bedeller - gider;
+  return (
+    [
+      { anahtar: "komisyon" as const, tutar: komisyon },
+      { anahtar: "kargo" as const, tutar: kargo },
+      { anahtar: "bedeller" as const, tutar: bedeller },
+      { anahtar: "gider" as const, tutar: gider },
+      { anahtar: "urun" as const, tutar: urun },
+    ]
+      .map((k) => ({ ...k, tutar: Math.round(k.tutar * 100) / 100 }))
+      .filter((k) => k.tutar >= 0.01)
+  );
 }
 
 /** Komisyon dışındaki uygulanmış gerçek kesintilerin toplamı (TL); hiçbiri yoksa null. */
