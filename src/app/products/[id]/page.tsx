@@ -235,6 +235,12 @@ export default function ProductDetailPage({
     refetchOnMount: "always",
     networkMode: "always", // yerel sunucu — internet kopukken de ulaşılır
   });
+  // n11 kartı hesap bağlıysa ilan olmasa da görünür ("Bu Platforma Ekle"); Ürünler sayfasıyla aynı anahtar.
+  const { data: baglantilar } = useQuery<{ n11?: boolean }>({
+    queryKey: ["integrations-status"],
+    queryFn: () => fetchJson("/api/integrations/status"),
+    networkMode: "always",
+  });
   // Önbellekten açılan detay da telefonda değişen stoğu göstersin (tek küçük sorgu).
   useFreshStocks(detayAlindi || undefined);
 
@@ -1166,7 +1172,7 @@ export default function ProductDetailPage({
               "shopify",
               "trendyol",
               "hepsiburada",
-              ...(product.listings.some((l) => l.platform === "n11") ? (["n11"] as const) : []),
+              ...(baglantilar?.n11 || product.listings.some((l) => l.platform === "n11") ? (["n11"] as const) : []),
             ] as const).map((platform, i) => {
               const listing = product.listings.find((l) => l.platform === platform);
               const platformPreview = preview?.platforms.find((p) => p.platform === platform);

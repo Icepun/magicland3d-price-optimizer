@@ -251,10 +251,11 @@ export async function POST(req: NextRequest) {
         Array<{ id: string; barcode: string; commissionRate: number | null; commissionSource: string | null }>
       >(`SELECT id, barcode, commissionRate, commissionSource FROM Product`);
       const barcodeToProductId = new Map(prods.map((p) => [p.barcode, p.id]));
-      const listed = await prisma.$queryRawUnsafe<Array<{ productId: string }>>(
-        `SELECT productId FROM Listing WHERE platform = 'trendyol'`
-      );
+      const listed = await prisma.$queryRawUnsafe<
+        Array<{ productId: string; externalId: string | null; barcode: string | null; externalSku: string | null }>
+      >(`SELECT productId, externalId, barcode, externalSku FROM Listing WHERE platform = 'trendyol'`);
       const listedSet = new Set(listed.map((l) => l.productId));
+      const ilanByProduct = new Map(listed.map((l) => [l.productId, l]));
 
       // Eşleşmeyen havuzun mevcut hâli — yazmadan ÖNCE diff'lemek için. Eskiden her senkronda
       // havuzdaki tüm kayıtlar (yüzlerce) olduğu gibi yeniden yazılıyordu.
@@ -382,9 +383,20 @@ export async function POST(req: NextRequest) {
       const KOMISYON_SQL =
         `UPDATE Product SET commissionRate = ?, commissionSource = 'trendyol', ` +
         `commissionUpdatedAt = ${nowDbDateSql()}, updatedAt = ${nowDbDateSql()} WHERE id = ?`;
+      // Ürün → Trendyol kaydı İLANIN anahtarlarıyla bulunur (fiyat tazelemeyle aynı öncelik): Shopify'dan
+      // gelip Trendyol ilanı elle eşleştirilen üründe Product.barcode Shopify'ınkidir ve yalnız ona
+      // bakılınca komisyon hiç yazılmıyordu (10 Ara 2026: 6 ilan "Komisyon gir" diye bekliyordu).
+      const byExternalId = uniqueIndex(fetched.values(), (f) => f.trendyolId);
+      const bySku = uniqueIndex(fetched.values(), (f) => f.sku);
       for (const pr of prods) {
         if (pr.commissionSource && pr.commissionSource !== "trendyol") continue; // başka kaynak → dokunma
-        const f = fetched.get(pr.barcode);
+        const ilan = ilanByProduct.get(pr.id);
+        const f = matchByPriority<FetchedTrendyol>([
+          [ilan?.externalId ?? null, byExternalId],
+          [ilan?.barcode ?? null, fetched],
+          [ilan?.externalSku ?? null, bySku],
+          [pr.barcode, fetched],
+        ]);
         const yeniOran = f?.commissionRate ?? null;
         if (yeniOran == null) continue;
         if (pr.commissionRate != null && Math.abs(pr.commissionRate - yeniOran) < 0.0001) continue;

@@ -35,6 +35,7 @@ import { listeCekiminiDurdur, listeZamani, urunListesiGetir, urunListesiniYamala
 import { thumbUrl } from "@/lib/image";
 import { ProductPrintModal } from "@/components/products/ProductPrintModal";
 import { MatchListingModal } from "@/components/products/MatchListingModal";
+import { n11IlanlariniEsitle } from "@/lib/n11-esitle-istemci";
 import { PazaryeriGorseli } from "@/components/products/pazaryeri-gorseli";
 import { SHOPIFY_OZET_ANAHTARI, ShopifyEkleDialog } from "@/components/products/ShopifyEkleDialog";
 import { fetchJson } from "@/lib/fetch-json";
@@ -166,7 +167,7 @@ interface Product {
   hasCost: boolean;
   missingDesi: boolean;
   platforms: Array<{
-    platform: "shopify" | "trendyol" | "hepsiburada";
+    platform: "shopify" | "trendyol" | "hepsiburada" | "n11";
     listingId: string;
     salePrice: number;
     stock: number;
@@ -474,7 +475,7 @@ const ProductRow = memo(function ProductRow({
   onAliasChange: (value: string) => void;
   onAliasCommit: () => void;
   onAliasCancel: () => void;
-  onMatch: (productId: string, productName: string, platform: "trendyol" | "hepsiburada") => void;
+  onMatch: (productId: string, productName: string, platform: "trendyol" | "hepsiburada" | "n11") => void;
   onToggleHidden: (id: string, hidden: boolean) => void;
   onDelete: (id: string, name: string) => void;
   onToggleMadeToOrder: (id: string, value: boolean) => void;
@@ -734,7 +735,7 @@ const ProductRow = memo(function ProductRow({
                 size="sm"
                 className="h-7 rounded-lg border-white/10 bg-white/[0.03] px-2 text-[11px] transition hover:bg-[#7A7EFF]/15 hover:text-foreground active:scale-95"
                 title={`Bu ürünü ${PLATFORM_LABEL[platform]} ilanıyla eşleştir`}
-                onClick={() => onMatch(product.id, product.name, platform as "trendyol" | "hepsiburada")}
+                onClick={() => onMatch(product.id, product.name, platform as "trendyol" | "hepsiburada" | "n11")}
               >
                 <Link2 className="h-3 w-3 mr-1" />
                 Eşleştir
@@ -1166,7 +1167,7 @@ export default function ProductsPage() {
   const [matchModal, setMatchModal] = useState<{
     productId: string;
     productName: string;
-    platform: "trendyol" | "hepsiburada";
+    platform: "trendyol" | "hepsiburada" | "n11";
   } | null>(null);
   const queryClient = useQueryClient();
 
@@ -1663,7 +1664,7 @@ export default function ProductsPage() {
   }, []);
   const handleAliasCancel = useCallback(() => setAliasEdit(null), []);
   const handleMatch = useCallback(
-    (productId: string, productName: string, platform: "trendyol" | "hepsiburada") =>
+    (productId: string, productName: string, platform: "trendyol" | "hepsiburada" | "n11") =>
       setMatchModal({ productId, productName, platform }),
     []
   );
@@ -3112,9 +3113,13 @@ function MarketplaceAddModal({
   // Eklenen ürünler pencere kapanınca TEK seferde listeye gelir: her "Ekle"de bütün liste soğuktan
   // yeniden hesaplanıyordu (denetim bulgusu).
   const eklendiRef = useRef(false);
+  // Trendyol/HB ilanından ürün eklendiyse aynı stok kodlu n11 ilanı da bağlansın diye önce n11 eşitlenir;
+  // liste yine TEK kez (eşitlemeden sonra) tazelenir.
+  const pazaryeriEklendiRef = useRef(false);
   useEffect(
     () => () => {
-      if (eklendiRef.current) void qc.invalidateQueries({ queryKey: ["products"] });
+      if (pazaryeriEklendiRef.current) void n11IlanlariniEsitle(qc, [], { tumListe: true });
+      else if (eklendiRef.current) void qc.invalidateQueries({ queryKey: ["products"] });
     },
     [qc]
   );
@@ -3152,6 +3157,7 @@ function MarketplaceAddModal({
     onSuccess: () => {
       // Modal AÇIK kalır (peş peşe ekleme): eklenen listeden düşer; ürün listesi kapanışta tazelenir.
       eklendiRef.current = true;
+      if (platform !== "n11") pazaryeriEklendiRef.current = true;
       qc.invalidateQueries({ queryKey: ["unmatched-listings"] });
       qc.invalidateQueries({ queryKey: ["products"], refetchType: "none" });
       qc.invalidateQueries({ queryKey: ["dashboard"] });

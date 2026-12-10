@@ -43,7 +43,24 @@ export async function POST(
     }
 
     // Barkod UNIQUE — aynı barkodlu ürün zaten varsa yeni ürün yaratma, eşleştirmeye yönlendir.
-    const existing = await prisma.product.findUnique({ where: { barcode: u.barcode } });
+    // İlan zaten bir ürüne BAĞLIYSA da (elle eşleştirilmiş: ürün barkodu farklı) ikinci ürün yaratılmaz.
+    const [existing, bagliIlan] = await Promise.all([
+      prisma.product.findUnique({ where: { barcode: u.barcode } }),
+      prisma.listing.findFirst({
+        where: {
+          platform: u.platform,
+          OR: [
+            ...(u.externalId ? [{ externalId: u.externalId }] : []),
+            ...(u.barcode ? [{ barcode: u.barcode }] : []),
+          ],
+        },
+        select: { id: true },
+      }),
+    ]);
+    if (bagliIlan) {
+      await prisma.$executeRawUnsafe(`DELETE FROM UnmatchedListing WHERE id = ?`, id);
+      return NextResponse.json({ error: "Bu ilan zaten bir ürüne bağlı." }, { status: 409 });
+    }
     if (existing) {
       return NextResponse.json(
         { error: "Bu barkodlu ürün zaten var — 'Ürün Seç' ile eşleştirebilirsin." },

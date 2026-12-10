@@ -15,6 +15,7 @@ import { Search, RefreshCw, Loader2 } from "lucide-react";
 import { toast } from "sonner";
 import { fetchJson } from "@/lib/fetch-json";
 import { PazaryeriGorseli } from "./pazaryeri-gorseli";
+import { n11IlanlariniEsitle } from "@/lib/n11-esitle-istemci";
 
 interface UnmatchedListing {
   id: string;
@@ -27,7 +28,7 @@ interface UnmatchedListing {
 }
 
 /**
- * Pazaryeri (Trendyol/HB) listing'ini mevcut bir ürüne EŞLEŞTİRME modalı.
+ * Pazaryeri (Trendyol / HB / n11) listing'ini mevcut bir ürüne EŞLEŞTİRME modalı.
  * İki yol: (1) Barkod/SKU yapıştır → Enter → havuzda tam eşleşeni bul → bağla (barkod otomatik girilir).
  *          (2) Listeden seç → bağla. Eşleşince listing.barcode otomatik set edilir.
  *
@@ -49,6 +50,22 @@ export function MatchListingModal({
 }) {
   const qc = useQueryClient();
   const platformLabel = platform === "hepsiburada" ? "Hepsiburada" : platform === "n11" ? "n11" : "Trendyol";
+
+  /**
+   * Eşleşme sonrası ortak tazeleme. Ürün DETAYI da işaretlenir: Ürünler'den eşleştirince detay sayfası
+   * önbellekteki eski hâliyle açılıyor, yeni ilan görünmüyordu (10 Ara 2026). Ardından n11 hemen eşitlenir:
+   * n11 ilanının komisyonu yazılır, Trendyol/HB ilanıyla aynı stok kodlu n11 ilanı da kendiliğinden bağlanır.
+   */
+  const eslesmeSonrasi = () => {
+    qc.invalidateQueries({ queryKey: ["products"] });
+    qc.invalidateQueries({ queryKey: ["unmatched-listings"] });
+    qc.invalidateQueries({ queryKey: ["dashboard"] });
+    qc.invalidateQueries({ queryKey: ["product", productId] });
+    qc.invalidateQueries({ queryKey: ["profit-preview", productId] });
+    qc.invalidateQueries({ queryKey: ["price-lab", productId] });
+    onMatched?.();
+    void n11IlanlariniEsitle(qc, [productId]);
+  };
   const [search, setSearch] = useState("");
   const [quickCode, setQuickCode] = useState("");
   const [debouncedSearch, setDebouncedSearch] = useState("");
@@ -76,10 +93,7 @@ export function MatchListingModal({
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ unmatchedListingId, productId }),
         });
-        qc.invalidateQueries({ queryKey: ["products"] });
-        qc.invalidateQueries({ queryKey: ["unmatched-listings"] });
-        qc.invalidateQueries({ queryKey: ["dashboard"] });
-        onMatched?.();
+        eslesmeSonrasi();
         toast.success("Ürün eşleştirildi");
         return res;
       } catch (e) {
@@ -114,10 +128,7 @@ export function MatchListingModal({
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ unmatchedListingId: hit.id, productId }),
       });
-      qc.invalidateQueries({ queryKey: ["products"] });
-      qc.invalidateQueries({ queryKey: ["unmatched-listings"] });
-      qc.invalidateQueries({ queryKey: ["dashboard"] });
-      onMatched?.();
+      eslesmeSonrasi();
       return hit;
     },
     onSuccess: (hit) => {

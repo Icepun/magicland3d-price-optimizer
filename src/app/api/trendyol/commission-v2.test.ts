@@ -13,6 +13,7 @@
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
+import { matchByPriority, uniqueIndex } from "@/core/order-match";
 
 const SENKRON = readFileSync(
   join(process.cwd(), "src/app/api/trendyol/sync-products/route.ts"),
@@ -68,5 +69,38 @@ describe("elle girilen oran korunuyor", () => {
 
   it("toplu yazma kullanılıyor", () => {
     expect(SENKRON).toContain("batchWrite(komisyonYazma)");
+  });
+});
+
+describe("elle eşleştirilmiş üründe oran İLANIN anahtarıyla bulunuyor", () => {
+  // 10 Ara 2026: Shopify'dan gelip Trendyol ilanı elle bağlanan 6 ürün "Komisyon gir" diye bekliyordu —
+  // oran yalnız Product.barcode ile aranıyordu, o da Shopify'ın barkoduydu.
+  const kayit = { trendyolId: "1738193952", sku: "M3DBLN", commissionRate: 0.21 };
+  const fetched = new Map([["M3DBLNMLT", kayit]]);
+  const byExternalId = uniqueIndex(fetched.values(), (f) => f.trendyolId);
+  const bySku = uniqueIndex(fetched.values(), (f) => f.sku);
+  const bul = (ilan: { externalId: string | null; barcode: string | null; externalSku: string | null } | undefined, urunBarkodu: string) =>
+    matchByPriority([
+      [ilan?.externalId ?? null, byExternalId],
+      [ilan?.barcode ?? null, fetched],
+      [ilan?.externalSku ?? null, bySku],
+      [urunBarkodu, fetched],
+    ]);
+
+  it("ürün barkodu Shopify'ınki olsa da ilan barkodu tutar", () => {
+    expect(bul({ externalId: null, barcode: "M3DBLNMLT", externalSku: null }, "shopify-variant-1")?.commissionRate).toBe(0.21);
+  });
+
+  it("ilan kimliği barkoddan önce gelir", () => {
+    expect(bul({ externalId: "1738193952", barcode: "BASKA", externalSku: null }, "x")).toBe(kayit);
+  });
+
+  it("ilanı olmayan eski ürün yine kendi barkoduyla bulunur", () => {
+    expect(bul(undefined, "M3DBLNMLT")).toBe(kayit);
+  });
+
+  it("rota komisyonu ilan anahtarlarıyla arıyor", () => {
+    expect(SENKRON).toContain("[ilan?.barcode ?? null, fetched]");
+    expect(SENKRON).toContain("[pr.barcode, fetched]");
   });
 });

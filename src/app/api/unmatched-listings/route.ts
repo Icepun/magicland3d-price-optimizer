@@ -17,7 +17,7 @@ interface UnmatchedRow {
 }
 
 /**
- * Henüz bir Shopify ana ürününe bağlanmamış Trendyol/HB listing'lerini döndürür.
+ * Henüz hiçbir ürüne bağlanmamış pazaryeri (Trendyol / HB / n11) ilanlarını döndürür.
  */
 export async function GET(req: NextRequest) {
   await ensureRuntimeSchema();
@@ -25,21 +25,31 @@ export async function GET(req: NextRequest) {
   const platform = searchParams.get("platform");
   const search = searchParams.get("search");
 
-  const filters: string[] = [];
+  /**
+   * ZATEN BAĞLI olan kayıt havuzda gösterilmez. Senkronlar havuzu yalnız ÜRÜN barkoduyla eşleştirdiği
+   * için elle eşleştirilmiş ilan (Shopify ürünü + Trendyol/HB ilanı) her senkronda havuza geri
+   * yazılıyordu: ölçüldü 10 Ara 2026, gösterilen 200 kaydın Trendyol'da 96'sı, HB'de 105'i bağlıydı —
+   * "Ekle" bunlardan ikinci bir ürün yaratabiliyordu. Aynı platformda aynı kimlik/barkod = aynı ilan.
+   */
+  const filters: string[] = [
+    `NOT EXISTS (SELECT 1 FROM Listing l WHERE l.platform = u.platform AND (
+       (u.externalId IS NOT NULL AND u.externalId <> '' AND l.externalId = u.externalId)
+       OR (u.barcode <> '' AND l.barcode = u.barcode)))`,
+  ];
   const params: unknown[] = [];
 
   if (platform) {
-    filters.push("platform = ?");
+    filters.push("u.platform = ?");
     params.push(platform);
   }
   if (search) {
-    filters.push("(barcode LIKE ? OR externalSku LIKE ? OR name LIKE ?)");
+    filters.push("(u.barcode LIKE ? OR u.externalSku LIKE ? OR u.name LIKE ?)");
     const like = `%${search}%`;
     params.push(like, like, like);
   }
 
-  const where = filters.length > 0 ? `WHERE ${filters.join(" AND ")}` : "";
-  const sql = `SELECT * FROM UnmatchedListing ${where} ORDER BY lastSeenAt DESC LIMIT 200`;
+  const where = `WHERE ${filters.join(" AND ")}`;
+  const sql = `SELECT u.* FROM UnmatchedListing u ${where} ORDER BY u.lastSeenAt DESC LIMIT 200`;
   const items = await prisma.$queryRawUnsafe<UnmatchedRow[]>(sql, ...params);
 
   return NextResponse.json(items);
