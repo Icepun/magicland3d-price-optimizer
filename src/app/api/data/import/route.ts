@@ -341,6 +341,35 @@ const OrderCargoDesiSchema = table({
   updatedAt: optionalDate,
 });
 
+/** Özel hazırlık (fuar/stant) listesi — eski yedeklerde YOK (opsiyonel). */
+const HazirlikListesiSchema = table({
+  id,
+  ad: z.string(),
+  posOrani: finite.optional(),
+  paketlemeJson: nullableString,
+  createdAt: optionalDate,
+  updatedAt: optionalDate,
+});
+
+/** Özel hazırlık satırı — eski yedeklerde YOK (opsiyonel). */
+const HazirlikKalemiSchema = table({
+  id,
+  listeId: id,
+  productId: nullableString,
+  ad: z.string().optional(),
+  imageUrl: nullableString,
+  filamentTypeId: nullableString,
+  filamentWeight: nullableFinite,
+  printTimeHours: nullableFinite,
+  wasteRate: nullableFinite,
+  satisFiyati: nullableFinite,
+  gerekenAdet: sqliteInt.optional(),
+  hazirAdet: sqliteInt.optional(),
+  sira: sqliteInt.optional(),
+  createdAt: optionalDate,
+  updatedAt: optionalDate,
+});
+
 /** Uygulamadan açılan kargo gönderisi — eski yedeklerde YOK (opsiyonel). */
 const CargoShipmentSchema = table({
   id,
@@ -541,6 +570,8 @@ const ImportSchema = z.object({
   orderLineLinks: z.array(OrderLineLinkSchema).optional().default([]),
   orderCargoDesis: z.array(OrderCargoDesiSchema).optional().default([]),
   cargoShipments: z.array(CargoShipmentSchema).optional().default([]),
+  hazirlikListeleri: z.array(HazirlikListesiSchema).optional().default([]),
+  hazirlikKalemleri: z.array(HazirlikKalemiSchema).optional().default([]),
   platformOrderFinancials: z.array(PlatformOrderFinancialSchema).optional().default([]),
   manualOrders: z.array(ManualOrderSchema).optional().default([]),
   // ESKİ YEDEKLER İÇİN TOLERANS: maliyet şablonu özelliği kaldırıldı (arayüzü hiç yoktu).
@@ -687,6 +718,8 @@ interface ImportStats {
   orderLineLinks: number;
   orderCargoDesis: number;
   cargoShipments: number;
+  hazirlikListeleri: number;
+  hazirlikKalemleri: number;
   platformOrderFinancials: number;
   manualOrders: number;
   costTemplates: number;
@@ -769,6 +802,8 @@ async function runImport(data: ImportPayload, emit: Emit, options: { oldBackup: 
     orderLineLinks: 0,
     orderCargoDesis: 0,
     cargoShipments: 0,
+    hazirlikListeleri: 0,
+    hazirlikKalemleri: 0,
     platformOrderFinancials: 0,
     manualOrders: 0,
     costTemplates: 0,
@@ -1618,6 +1653,26 @@ async function runImport(data: ImportPayload, emit: Emit, options: { oldBackup: 
     }),
   });
   stats.cargoShipments = jobs[jobs.length - 1].stmts.length;
+
+  // Özel hazırlık (fuar/stant) listeleri ve satırları.
+  jobs.push({
+    label: "Hazırlık listeleri",
+    statKey: "hazirlikListeleri",
+    stmts: data.hazirlikListeleri.map((row) => {
+      const update = touched(columnsFrom("HazirlikListesi", row, ["id"]), row);
+      return upsert("HazirlikListesi", ["id"], { id: row.id, createdAt: stamp, ...update }, update);
+    }),
+  });
+  stats.hazirlikListeleri = jobs[jobs.length - 1].stmts.length;
+  jobs.push({
+    label: "Hazırlık satırları",
+    statKey: "hazirlikKalemleri",
+    stmts: data.hazirlikKalemleri.map((row) => {
+      const update = touched(columnsFrom("HazirlikKalemi", row, ["id"]), row);
+      return upsert("HazirlikKalemi", ["id"], { id: row.id, createdAt: stamp, ...update }, update);
+    }),
+  });
+  stats.hazirlikKalemleri = jobs[jobs.length - 1].stmts.length;
 
   // ── Yazım: 500'lük gruplar, tek istek; başarısızsa satır satır güvenli yol ─
   const total = jobs.reduce((sum, job) => sum + job.stmts.length, 0);

@@ -25,6 +25,7 @@ import {
   Layers,
   Clock,
   FileBox,
+  Store,
 } from "lucide-react";
 import { AnimatedNumber } from "@/components/ui/animated-number";
 import { formatCurrency, formatNumber } from "@/lib/format";
@@ -36,6 +37,7 @@ import { Progress } from "@/components/ui/progress";
 import { Skeleton } from "@/components/ui/skeleton";
 import { EmptyState } from "@/components/ui/empty-state";
 import { ProductPrintModal } from "@/components/products/ProductPrintModal";
+import { OzelHazirlik } from "@/components/planner/OzelHazirlik";
 import { cn } from "@/lib/utils";
 import { thumbUrl } from "@/lib/image";
 import { useFreshStocks } from "@/lib/use-fresh-stocks";
@@ -168,8 +170,9 @@ function OzetKutusu({ sira, ikon, baslik, children }: { sira: number; ikon: Reac
 /** Öncelik: makine saati başına kazanç, satış hızı ya da en büyük stok açığı. */
 type PriorityMode = "profit" | "velocity" | "shortage";
 const ONCELIKLER: readonly PriorityMode[] = ["profit", "velocity", "shortage"];
-/** Görünüm: düz liste ya da yazıcıya göre kuyruk. */
-type ViewMode = "list" | "queue";
+/** Görünüm: düz liste, yazıcıya göre kuyruk ya da özel hazırlık (fuar/stant). */
+type ViewMode = "list" | "queue" | "hazirlik";
+const GORUNUMLER: readonly ViewMode[] = ["list", "queue", "hazirlik"];
 
 /** Sıralamanın baktığı alanlar — hem düz liste hem kuyruk satırları bu şekle uyar. */
 interface Sortable {
@@ -350,7 +353,8 @@ export default function PlannerPage() {
   const [priority, setPriority] = useKaliciSecim<PriorityMode>("mlhub-uretim-sira", "profit", ONCELIKLER);
   const [gizleSecimi, setGizleSecimi] = useKaliciSecim("mlhub-uretim-satmayan-gizle", "0", ["0", "1"] as const);
   const hideDeadStock = gizleSecimi === "1";
-  const [view, setView] = useState<ViewMode>("list");
+  // Bu cihazda hatırlanır: stant hazırlığına dönen kullanıcı her açılışta sekmeyi yeniden seçmesin.
+  const [view, setView] = useKaliciSecim<ViewMode>("mlhub-uretim-gorunum", "list", GORUNUMLER);
 
   // Yazıcı kuyruğu yalnız o görünüm açılınca çekilir — her sorgu süreç genelinde sıraya
   // girdiği için listeye bakan kullanıcıya ek yük bindirmeyelim.
@@ -598,10 +602,17 @@ export default function PlannerPage() {
           <div className="min-w-0">
             <h1 className="text-2xl font-semibold tracking-tight">Üretim Planı</h1>
             <p className="text-xs text-muted-foreground">
-              Stoğu hedefin altındaki ürünler — <span className="font-medium text-foreground">Bas</span> ile istediğini hemen yazıcıya gönder.
+              {view === "hazirlik" ? (
+                "Fuar ve stant gibi yüz yüze satışlar için ürün, maliyet ve stok hazırlığı."
+              ) : (
+                <>
+                  Stoğu hedefin altındaki ürünler — <span className="font-medium text-foreground">Bas</span> ile istediğini hemen yazıcıya gönder.
+                </>
+              )}
             </p>
           </div>
         </div>
+        {view !== "hazirlik" && (
         <div className="shrink-0 flex items-end gap-2">
           {/* Etiket "Hedef stok" ↔ "En fazla" arasında değişiyor; genişlik sabitlenmezse
               mod değiştirildiğinde yanındaki Yenile düğmesi de kayıyor. */}
@@ -638,6 +649,7 @@ export default function PlannerPage() {
             {refreshing ? "Yenileniyor…" : "Yenile"}
           </Button>
         </div>
+        )}
       </header>
 
       {/* Yenileme ilerlemesi — kaç adım bittiği gerçekten sayılır. */}
@@ -656,6 +668,7 @@ export default function PlannerPage() {
           {([
             { id: "list" as const, icon: List, label: "Liste" },
             { id: "queue" as const, icon: Layers, label: "Yazıcı kuyruğu" },
+            { id: "hazirlik" as const, icon: Store, label: "Özel Hazırlık" },
           ]).map((tab) => (
             <button
               key={tab.id}
@@ -668,6 +681,8 @@ export default function PlannerPage() {
           ))}
         </div>
 
+        {view !== "hazirlik" && (
+        <>
         {/* Hedef kuralı: herkese aynı sayı mı, satış hızına göre mi. */}
         <div className={SECICI}>
           {([
@@ -717,8 +732,14 @@ export default function PlannerPage() {
             </div>
           </div>
         )}
+        </>
+        )}
       </div>
 
+      {view === "hazirlik" ? (
+        <OzelHazirlik />
+      ) : (
+      <>
       {/* Sıra + satmayan ürün süzgeci — ikisi de kullanıcının seçimi, varsayılan hiçbir şeyi değiştirmez. */}
       <div className="flex flex-wrap items-center gap-2">
         <div className={SECICI}>
@@ -1089,6 +1110,8 @@ export default function PlannerPage() {
             </div>
           )}
         </>
+      )}
+      </>
       )}
 
       {printTarget && (

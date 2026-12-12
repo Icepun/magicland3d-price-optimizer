@@ -926,3 +926,49 @@ model PrepDone {
   key    String   @id
   doneAt DateTime @default(now())
 }
+
+/**
+ * Özel hazırlık listesi (v68) — fuar/stant gibi yüz yüze satış için seçilen ürünler.
+ * Üretim sayfasının "Özel Hazırlık" sekmesi. Kalemler `HazirlikKalemi`nde (listeId ile).
+ * `paketlemeJson`: stantta kullanılacak paketleme seçimi (kutu/poşet YOK), biçimi
+ * `src/core/ozel-hazirlik.ts` → `HazirlikPaketleme`.
+ */
+model HazirlikListesi {
+  id            String   @id @default(cuid())
+  ad            String
+  /** POS cihazının komisyonu, yüzde (3 = %3). Kart kârında brüt tutardan düşülür. */
+  posOrani      Float    @default(3)
+  paketlemeJson String?
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+
+  @@index([createdAt])
+}
+
+/**
+ * Hazırlık listesinin bir satırı. `productId` doluysa sistemdeki ürün (maliyet/foto/stok ürünün
+ * kendisinden), boşsa custom ürün (maliyet buradaki filament/gram/süreden hesaplanır).
+ */
+model HazirlikKalemi {
+  id             String   @id @default(cuid())
+  listeId        String
+  productId      String?
+  ad             String   @default("")
+  /** Custom ürünün fotoğrafı (küçültülmüş data URL). Sistemdeki üründe boş → ürünün fotoğrafı. */
+  imageUrl       String?
+  filamentTypeId String?
+  filamentWeight Float?
+  printTimeHours Float?
+  /** Fire oranı (0.1 = %10), ProductCost.wasteRate ile aynı biçim. */
+  wasteRate      Float?
+  /** Stant satış fiyatı (KDV dahil). Boş → sistemdeki ürünün güncel fiyatı. */
+  satisFiyati    Float?
+  gerekenAdet    Int      @default(0)
+  /** Stant için hazır/ayrılmış adet (ürünün online stoğundan ayrı sayılır). */
+  hazirAdet      Int      @default(0)
+  sira           Int      @default(0)
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+
+  @@index([listeId])
+}
