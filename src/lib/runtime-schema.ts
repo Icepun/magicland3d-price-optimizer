@@ -152,7 +152,9 @@ let schemaReady: Promise<void> | null = null;
 //      (lib/ortak-kimlik-deposu). Yeni tablo → eski sürümler etkilenmez (yerel dosyayla devam eder).
 // v66: `CargoShipment` — uygulamadan açılan HepsiJet gönderisi (barkod, durum, hareket geçmişi,
 //      Shopify'a yazılma durumu). Müşteri adresi tutulmaz. Yeni tablo → eski sürümler etkilenmez.
-const CURRENT_SCHEMA_VERSION = "67";
+// v68: Özel hazırlık (fuar/stant) — `HazirlikListesi` + `HazirlikKalemi` (Üretim → Özel Hazırlık
+//      sekmesi, hesap `src/core/ozel-hazirlik.ts`). Yeni tablolar → eski sürüm cihazlar etkilenmez.
+const CURRENT_SCHEMA_VERSION = "68";
 
 /** Kargo kuralı platform/TEX göçü bir kez koştu mu (iç durum; yedekten geri yüklenmez). */
 export const KARGO_PLATFORM_GOCU_ANAHTARI = "gocKargoPlatformTamam";
@@ -1263,6 +1265,38 @@ CREATE TABLE IF NOT EXISTS "AdBudget" (
       `CREATE UNIQUE INDEX IF NOT EXISTS "OrderLineCost_platform_externalOrderId_lineKey_key"
        ON "OrderLineCost"("platform", "externalOrderId", "lineKey")`
     );
+    // v68: Özel hazırlık listeleri (fuar/stant) ve satırları.
+    await bufDDL(`
+      CREATE TABLE IF NOT EXISTS "HazirlikListesi" (
+        "id" TEXT NOT NULL PRIMARY KEY,
+        "ad" TEXT NOT NULL,
+        "posOrani" REAL NOT NULL DEFAULT 3,
+        "paketlemeJson" TEXT,
+        "createdAt" DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        "updatedAt" DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+      )
+    `);
+    await bufDDL(`CREATE INDEX IF NOT EXISTS "HazirlikListesi_createdAt_idx" ON "HazirlikListesi"("createdAt")`);
+    await bufDDL(`
+      CREATE TABLE IF NOT EXISTS "HazirlikKalemi" (
+        "id" TEXT NOT NULL PRIMARY KEY,
+        "listeId" TEXT NOT NULL,
+        "productId" TEXT,
+        "ad" TEXT NOT NULL DEFAULT '',
+        "imageUrl" TEXT,
+        "filamentTypeId" TEXT,
+        "filamentWeight" REAL,
+        "printTimeHours" REAL,
+        "wasteRate" REAL,
+        "satisFiyati" REAL,
+        "gerekenAdet" INTEGER NOT NULL DEFAULT 0,
+        "hazirAdet" INTEGER NOT NULL DEFAULT 0,
+        "sira" INTEGER NOT NULL DEFAULT 0,
+        "createdAt" DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        "updatedAt" DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+      )
+    `);
+    await bufDDL(`CREATE INDEX IF NOT EXISTS "HazirlikKalemi_listeId_idx" ON "HazirlikKalemi"("listeId")`);
     // v65: Siparişin gerçekte ÇIKTIĞI kargo desisi (elle girilen, Shopify) — sipariş başına tek kayıt.
     await bufDDL(`
       CREATE TABLE IF NOT EXISTS "OrderCargoDesi" (
