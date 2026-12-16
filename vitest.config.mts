@@ -3,6 +3,10 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { defineConfig } from "vitest/config";
 
+// Windows Actions üzerinde eşzamanlı SQLite şema kurulumları 30 saniyeyi
+// aşabiliyor. Erken sonlandırma, açık dosyaların temizliğini de engelliyor.
+const testLimit = process.platform === "win32" && process.env.GITHUB_ACTIONS === "true" ? 120_000 : 30_000;
+
 export default defineConfig({
   // Kök testleri mobilin saf işlevlerini de yükler. Temiz masaüstü kurulumunda
   // Vite'ın her dosya için ayrı tsconfig araması Expo'yu gerektiriyordu.
@@ -16,7 +20,7 @@ export default defineConfig({
     },
   },
   test: {
-    hookTimeout: 30_000,
-    testTimeout: 30_000,
+    hookTimeout: testLimit,
+    testTimeout: testLimit,
   },
 });
