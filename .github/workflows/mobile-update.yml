@@ -7,6 +7,14 @@ on:
         description: Verified main commit (full SHA)
         required: true
         type: string
+      operation:
+        description: Publish once, or check the existing production manifests without uploading
+        required: true
+        type: choice
+        options: [verify, publish]
+      updates:
+        description: For verification only, JSON array of platform, runtimeVersion and id
+        type: string
 
 permissions:
   contents: read
@@ -16,8 +24,24 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  verify:
+    if: github.ref == 'refs/heads/main' && github.sha == inputs.commit && inputs.operation == 'verify'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+      - name: Check existing production manifests
+        env:
+          UPDATES: ${{ inputs.updates }}
+        run: node .github/scripts/check-mobile-update.mjs
+
   update:
-    if: github.ref == 'refs/heads/main' && github.sha == inputs.commit
+    if: github.ref == 'refs/heads/main' && github.sha == inputs.commit && inputs.operation == 'publish'
     runs-on: ubuntu-latest
     timeout-minutes: 35
     defaults:
@@ -69,7 +93,9 @@ jobs:
           for (const u of updates) console.log('Published', u.platform, 'runtime', u.runtimeVersion, 'group', u.group, 'ID', u.id);
           const ios = updates.find(u => u.platform === 'ios');
           const android = updates.find(u => u.platform === 'android');
-          if (!ios?.id || !android?.id || !ios.group || ios.group !== android.group ||
+          if (!ios?.id || !android?.id || !ios.group || !android.group ||
               ios.runtimeVersion !== require(dir + '/runtime.json').runtimeVersion || !android.runtimeVersion)
             throw Error('Verify published updates before retrying');
           NODE
+      - name: Check production manifests
+        run: node ../.github/scripts/check-mobile-update.mjs "$RUNNER_TEMP/published.json"
