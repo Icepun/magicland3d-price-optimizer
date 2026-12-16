@@ -46,13 +46,14 @@ jobs:
         run: |
           set -euo pipefail
           eas build:list --platform ios --status finished --distribution store --channel production --limit 1 --json --non-interactive > "$RUNNER_TEMP/build.json"
-          eas fingerprint:generate --platform ios --environment production --json --non-interactive > "$RUNNER_TEMP/fingerprint.json"
+          # Use the same runtime resolver as EAS Update, with this app's static app.json.
+          NODE_ENV=production EXPO_NO_DOTENV=1 npx --no-install expo-updates runtimeversion:resolve --platform ios --workflow managed > "$RUNNER_TEMP/runtime.json"
           node <<'NODE'
           const dir = process.env.RUNNER_TEMP;
           const [build] = require(dir + '/build.json');
-          const {hash} = require(dir + '/fingerprint.json');
-          console.log('iOS build', build?.appBuildVersion, 'runtime', build?.runtimeVersion, 'local', hash);
-          if (!hash || build?.runtimeVersion !== hash) throw Error('TestFlight runtime mismatch');
+          const {runtimeVersion} = require(dir + '/runtime.json');
+          console.log('iOS build', build?.appBuildVersion, 'runtime', build?.runtimeVersion, 'local', runtimeVersion);
+          if (!runtimeVersion || build?.runtimeVersion !== runtimeVersion) throw Error('TestFlight runtime mismatch');
           NODE
       - name: Publish production update
         run: |
@@ -67,6 +68,6 @@ jobs:
           const ios = updates.find(u => u.platform === 'ios');
           const android = updates.find(u => u.platform === 'android');
           if (!ios?.id || !android?.id || !ios.group || ios.group !== android.group ||
-              ios.runtimeVersion !== require(dir + '/fingerprint.json').hash || !android.runtimeVersion)
+              ios.runtimeVersion !== require(dir + '/runtime.json').runtimeVersion || !android.runtimeVersion)
             throw Error('Verify published updates before retrying');
           NODE
