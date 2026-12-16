@@ -25,37 +25,40 @@ export const dynamic = "force-dynamic";
  * `?bilgi=1` → yalnız "bu yazıcıda kamera var mı" sorusunu yanıtlar (akış açmaz).
  */
 
-type Cfg = { id: string; type: string; brand: string | null; host: string; port: number; accessCode: string | null; serial: string | null };
+type Cfg = { id: string; enabled: boolean; type: string; brand: string | null; host: string; port: number; accessCode: string | null; serial: string | null };
 
 /** Moonraker kamerası VAR MI — nginx `/webcam/` yolunu tanıyor ama servis kapalı olabilir. */
 const moonrakerKameraOnbellek = new Map<string, { at: number; var: boolean }>();
 const KAMERA_TTL_MS = 60_000;
 
-async function moonrakerKameraVar(host: string, port: number): Promise<boolean> {
+async function moonrakerKameraVar(host: string, port: number, signal: AbortSignal): Promise<boolean> {
   const k = `${host}:${port}`;
   const hit = moonrakerKameraOnbellek.get(k);
   if (hit && Date.now() - hit.at < KAMERA_TTL_MS) return hit.var;
 
   // ÖNCE Snapmaker yolu: U1'in kamerası `/webcam/`de değil, Moonraker'ın dosya yolunda.
-  if (await snapmakerKameraVar(host, port)) {
+  if (await snapmakerKameraVar(host, port, signal)) {
     moonrakerKameraOnbellek.set(k, { at: Date.now(), var: true });
     return true;
   }
 
+  if (signal.aborted || aktarimSuruyor(host)) return false;
   const ctrl = new AbortController();
   const zaman = setTimeout(() => ctrl.abort(), 2500);
   let sonuc = false;
   try {
-    const r = await fetch(`${moonrakerBase(host, port)}/webcam/?action=snapshot`, { signal: ctrl.signal });
+    const r = await fetch(`${moonrakerBase(host, port)}/webcam/?action=snapshot`, {
+      signal: AbortSignal.any([signal, ctrl.signal]),
+    });
     // 502 = nginx yolu tanıyor ama kamera servisi çalışmıyor (U1'de baskı yokken böyle).
     sonuc = r.ok && (r.headers.get("content-type") || "").startsWith("image/");
-    try { await r.arrayBuffer(); } catch { /* gövdeyi tüket */ }
+    await r.body?.cancel().catch(() => {});
   } catch {
     sonuc = false;
   } finally {
     clearTimeout(zaman);
   }
-  moonrakerKameraOnbellek.set(k, { at: Date.now(), var: sonuc });
+  if (!signal.aborted && !aktarimSuruyor(host)) moonrakerKameraOnbellek.set(k, { at: Date.now(), var: sonuc });
   return sonuc;
 }
 
@@ -85,7 +88,7 @@ function acilis(): Uint8Array {
  */
 function parca(jpeg: Buffer): Uint8Array {
   const bas = Buffer.from(`Content-Type: image/jpeg\r\nContent-Length: ${jpeg.length}\r\n\r\n`, "ascii");
-  return new Uint8Array(Buffer.concat([bas, jpeg, Buffer.from(`\r\n--${SINIR}\r\n`, "ascii")]));
+  return Buffer.concat([bas, jpeg, Buffer.from(`\r\n--${SINIR}\r\n`, "ascii")]);
 }
 
 /**
@@ -96,28 +99,53 @@ function parca(jpeg: Buffer): Uint8Array {
  * bu abonelik bırakılır — kaynak, son izleyici de ayrılınca kapanır.
  */
 function mjpegYayini(req: NextRequest, yaziciId: string, kaynak: KameraKaynagi): ReadableStream<Uint8Array> {
+  // Okuyucu beklemiyorsa yalnız en yeni JPEG'i tut. Her abone kendi hızında
+  // okur. Yavaş bir pencere için eski kareleri paketleyip biriktirme.
+  let son: Buffer | null = null;
+  let bekliyor = false;
+  let kapandi = false;
+  let birak: (() => void) | undefined;
+  let kontrol: ReadableStreamDefaultController<Uint8Array>;
+
+  const kapat = () => {
+    if (kapandi) return;
+    kapandi = true;
+    req.signal.removeEventListener("abort", kapat);
+    son = null;
+    birak?.();
+    birak = undefined;
+    try { kontrol.close(); } catch { /* okuyucu zaten iptal etti */ }
+  };
+  const aktar = () => {
+    if (!bekliyor || !son || kapandi) return;
+    const kare = son;
+    son = null;
+    bekliyor = false;
+    try { kontrol.enqueue(parca(kare)); } catch { kapat(); }
+  };
+
   return new ReadableStream<Uint8Array>({
-    start(kontrol) {
+    start(controller) {
+      kontrol = controller;
+      if (req.signal.aborted) return kapat();
       kontrol.enqueue(acilis());
-      let kapandi = false;
-      let birak: (() => void) | null = null;
-      const kapat = () => {
-        if (kapandi) return;
-        kapandi = true;
-        try { birak?.(); } catch { /* zaten kapalı */ }
-        try { kontrol.close(); } catch { /* zaten kapalı */ }
-      };
       birak = kameraAbone(yaziciId, kaynak, {
-        onKare: (jpeg) => {
+        onKare(jpeg) {
           if (kapandi) return;
-          try { kontrol.enqueue(parca(jpeg)); } catch { kapat(); }
+          son = jpeg;
+          aktar();
         },
-        onHata: () => kapat(),
+        onHata: kapat,
       });
-      // Pencere kapandığında tarayıcı isteği düşürür → aboneliği hemen bırak.
-      req.signal.addEventListener("abort", kapat, { once: true });
+      if (req.signal.aborted) kapat();
+      else req.signal.addEventListener("abort", kapat, { once: true });
     },
-  });
+    pull() {
+      bekliyor = true;
+      aktar();
+    },
+    cancel: kapat,
+  }, { highWaterMark: 0 });
 }
 
 export async function GET(req: NextRequest, { params }: { params: Promise<{ id: string }> }) {
@@ -125,7 +153,10 @@ export async function GET(req: NextRequest, { params }: { params: Promise<{ id: 
     await ensureRuntimeSchema();
     const { id } = await params;
     const cfg = await printerCfgCached<Cfg>(id);
-    if (!cfg) return NextResponse.json({ error: "Yazıcı bulunamadı" }, { status: 404 });
+    if (req.signal.aborted) return new Response(null, { status: 204 });
+    if (!cfg || cfg.enabled === false) {
+      return NextResponse.json({ error: "Yazıcı bulunamadı veya devre dışı." }, { status: 404 });
+    }
 
     const bambu = cfg.type === "bambu" || (cfg.brand || "").toLowerCase() === "bambu";
     const bilgi = req.nextUrl.searchParams.get("bilgi") === "1";
@@ -143,7 +174,12 @@ export async function GET(req: NextRequest, { params }: { params: Promise<{ id: 
           neden: varMi ? null : "Bu yazıcı için erişim kodu girilmemiş.",
         });
       }
-      const varMi = await moonrakerKameraVar(cfg.host, cfg.port);
+      const aktarimBilgisi = () => NextResponse.json({
+        var: false, aktarim: true, neden: "Dosya aktarımı bitince kamera kontrol edilecek.",
+      });
+      if (aktarimSuruyor(cfg.host)) return aktarimBilgisi();
+      const varMi = await moonrakerKameraVar(cfg.host, cfg.port, req.signal);
+      if (aktarimSuruyor(cfg.host)) return aktarimBilgisi();
       return NextResponse.json({
         var: varMi,
         neden: varMi ? null : "Bu yazıcıda kamera bulunamadı.",
@@ -151,12 +187,11 @@ export async function GET(req: NextRequest, { params }: { params: Promise<{ id: 
     }
 
     // Dosya aktarımı sürerken kamera açma — yazıcıyı o an meşgul etmemek öğrenilmiş bir ders.
-    if (aktarimSuruyor(cfg.host)) {
-      return NextResponse.json(
-        { error: "Dosya aktarılırken kamera açılamıyor. Aktarım bitince tekrar dene." },
-        { status: 409 },
-      );
-    }
+    const aktarimHatasi = () => NextResponse.json(
+      { error: "Dosya aktarılırken kamera açılamıyor. Aktarım bitince tekrar dene." },
+      { status: 409 },
+    );
+    if (aktarimSuruyor(cfg.host)) return aktarimHatasi();
 
     if (bambu) {
       if (!cfg.accessCode) {
@@ -174,7 +209,11 @@ export async function GET(req: NextRequest, { params }: { params: Promise<{ id: 
     }
 
     // ── Snapmaker U1: kamerayı uyanık tutup kareleri biz birleştiriyoruz ──
-    if (await snapmakerKameraVar(cfg.host, cfg.port)) {
+    const snapmaker = await snapmakerKameraVar(cfg.host, cfg.port, req.signal);
+    if (req.signal.aborted) return new Response(null, { status: 204 });
+    // Kamera tespiti birkaç saniye sürebilir. Bu arada yükleme başlamış olabilir.
+    if (aktarimSuruyor(cfg.host)) return aktarimHatasi();
+    if (snapmaker) {
       const host = cfg.host;
       const port = cfg.port;
       // Pencere kapanınca (ve telefon da izlemiyorsa) uyandırma durur → kamera uykuya döner.
@@ -192,6 +231,7 @@ export async function GET(req: NextRequest, { params }: { params: Promise<{ id: 
     }).catch(() => null);
 
     if (!yukari || !yukari.ok || !yukari.body) {
+      await yukari?.body?.cancel().catch(() => {});
       return NextResponse.json(
         { error: "Kamera görüntüsü alınamadı. Yazıcının kamerası kapalı olabilir." },
         { status: 502 },

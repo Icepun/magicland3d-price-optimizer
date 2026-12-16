@@ -1,11 +1,11 @@
-/* eslint-disable @typescript-eslint/no-explicit-any */
 import { NextRequest, NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
 import { ensureRuntimeSchema } from "@/lib/runtime-schema";
 import { jsonError } from "@/lib/api-error";
 import { bustProfitInputCaches } from "@/lib/cache-busting";
-import { detayliMaliyetOnbellegi, maliyetGovdesiniKolonlaraCevir } from "@/lib/product-cost-cache";
-import { filamentFiyatlariOku } from "@/lib/filament-fiyatlari";
+import { detayliMaliyetOnbellegi, maliyetGirdileriniOku, maliyetGovdesiniKolonlaraCevir } from "@/lib/product-cost-cache";
+import { maliyetCakisti, variantCostInput } from "@/lib/product-cost-input";
+import { maliyetAlanlari } from "@/core/cost-snapshot";
 
 export const dynamic = "force-dynamic";
 
@@ -18,57 +18,56 @@ export async function POST(req: NextRequest, { params }: { params: Promise<{ id:
   try {
     await ensureRuntimeSchema();
     const { id } = await params;
-    const body = await req.json().catch(() => ({}));
-    const cost: any = body?.cost ?? {};
-    const desi: number | null | undefined =
-      body?.desi === undefined ? undefined : body.desi === null ? null : Number(body.desi);
+    const { cost, desi, memberIds, expectedCosts } = variantCostInput.parse(await req.json().catch(() => null));
+    const kolonlar = maliyetGovdesiniKolonlaraCevir(cost);
+    const girdiler = cost.costMode === "detailed" ? await maliyetGirdileriniOku() : null;
+    const finalCost = girdiler
+      ? { ...kolonlar, ...detayliMaliyetOnbellegi(kolonlar, girdiler.settings, girdiler.fiyatlar) }
+      : kolonlar;
 
-    const product = await prisma.product.findUnique({ where: { id }, select: { variantGroupId: true } });
-    if (!product) return NextResponse.json({ error: "Ürün bulunamadı" }, { status: 404 });
-    if (!product.variantGroupId) {
-      return NextResponse.json({ error: "Bu ürün bir varyant grubunda değil" }, { status: 400 });
-    }
+    // Üyelik denetimi ile yazmalar aynı işlemde. Onaydan sonra eklenen bir ürüne yazma.
+    const result = await prisma.$transaction(async tx => {
+      const product = await tx.product.findUnique({ where: { id }, select: { variantGroupId: true } });
+      if (!product) return { status: 404, error: "Ürün bulunamadı" } as const;
+      if (!product.variantGroupId) return { status: 400, error: "Bu ürün bir varyant grubunda değil" } as const;
+      const members = await tx.product.findMany({
+        where: { variantGroupId: product.variantGroupId },
+        select: { id: true, desi: true, cost: { select: maliyetAlanlari } },
+      });
+      const ids = members.map(m => m.id);
+      const expected = new Set(memberIds);
+      if (memberIds && (expected.size !== ids.length || ids.some(pid => !expected.has(pid)))) {
+        return { status: 409, error: "Varyant grubu değişti. Ürünü yenileyip tekrar kontrol et." } as const;
+      }
 
-    const members = await prisma.product.findMany({
-      where: { variantGroupId: product.variantGroupId },
-      select: { id: true },
+      if (expectedCosts) {
+        const once = new Map(expectedCosts.map(m => [m.id, m]));
+        if (once.size !== expectedCosts.length || once.size !== members.length || members.some(m => {
+          const ilk = once.get(m.id);
+          return !ilk || maliyetCakisti(ilk, m, kolonlar, desi);
+        })) {
+          return { status: 409, error: "Bir varyantın maliyeti veya desisi değişti. Gruba yeni değer uygulanmadı." } as const;
+        }
+      }
+      const existing = members.filter(m => m.cost).map(m => m.id);
+      const fresh = members.filter(m => !m.cost);
+      if (existing.length) {
+        await tx.productCost.updateMany({ where: { productId: { in: existing } }, data: finalCost });
+      }
+      if (fresh.length) {
+        await tx.productCost.createMany({ data: fresh.map(m => ({ productId: m.id, ...finalCost })) });
+      }
+      if (desi !== undefined) {
+        await tx.product.updateMany({ where: { id: { in: ids } }, data: { desi } });
+      }
+      const saved = expectedCosts ? await tx.product.findMany({
+        where: { variantGroupId: product.variantGroupId }, select: { id: true, desi: true, cost: { select: maliyetAlanlari } },
+      }) : undefined;
+      return { ids, saved };
     });
-    if (members.length === 0) return NextResponse.json({ error: "Grup üyesi bulunamadı" }, { status: 400 });
-
-    // finalCost'u BİR KEZ hesapla (ayarlar + filament fiyatı tüm üyelerde ortak).
-    // Ek filamentler (çoklu filament) de kopyalanır: `ekFilamentler` → `ekFilamentlerJson`.
-    let finalCost: any = maliyetGovdesiniKolonlaraCevir(cost);
-    if (cost.costMode === "detailed") {
-      const appSettings = await prisma.appSetting.findMany();
-      const settings = Object.fromEntries(appSettings.map((s) => [s.key, s.value]));
-      finalCost = {
-        ...finalCost,
-        ...detayliMaliyetOnbellegi(finalCost, settings, await filamentFiyatlariOku()),
-      };
-    }
-
-    // TEK İŞLEM, en çok 3 yazma (ya hepsi ya hiçbiri). Eskiden üye başına sıralı 2 yazma vardı:
-    // 28 varyantta 56 uzak istek, tüm uygulama o süre kuyrukta; desi hatası yutulup yine
-    // "hepsine uygulandı" deniyordu (denetim, 23 Kas 2026). Telefon da tek işlemde yapıyor.
-    const ids = members.map((m) => m.id);
-    const varolan = new Set(
-      (await prisma.productCost.findMany({ where: { productId: { in: ids } }, select: { productId: true } })).map(
-        (r) => r.productId
-      )
-    );
-    const yeni = ids.filter((pid) => !varolan.has(pid));
-    await prisma.$transaction([
-      ...(varolan.size > 0
-        ? [prisma.productCost.updateMany({ where: { productId: { in: [...varolan] } }, data: finalCost })]
-        : []),
-      ...(yeni.length > 0
-        ? [prisma.productCost.createMany({ data: yeni.map((productId) => ({ productId, ...finalCost })) })]
-        : []),
-      ...(desi !== undefined ? [prisma.product.updateMany({ where: { id: { in: ids } }, data: { desi } })] : []),
-    ]);
-
+    if ("error" in result) return NextResponse.json({ error: result.error }, { status: result.status });
     bustProfitInputCaches();
-    return NextResponse.json({ ok: true, count: ids.length });
+    return NextResponse.json({ ok: true, count: result.ids.length, ids: result.ids, saved: result.saved });
   } catch (error) {
     return jsonError(error);
   }

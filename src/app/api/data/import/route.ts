@@ -5,7 +5,7 @@ import { z } from "zod";
 import { prisma } from "@/lib/prisma";
 import { batchWrite } from "@/lib/libsql-batch";
 import { ensureRuntimeSchema, KARGO_PLATFORM_GOCU_ANAHTARI } from "@/lib/runtime-schema";
-import { invalidateOrdersCache } from "@/lib/orders-cache";
+import { resetOrdersAfterRestore } from "@/lib/orders-cache";
 import { bustCache } from "@/lib/route-cache";
 import { validateManualOrderCapturedFinance } from "@/lib/manual-orders";
 import { toDbDate } from "@/lib/sqlite-date";
@@ -13,6 +13,7 @@ import {
   backupColumns,
   backupVersionInfo,
   backupVersionVerdict,
+  isSecretSettingKey,
   type BackupModel,
   YEDEK_DAHA_YENI_HATASI,
   YEDEK_ESKI_UYARISI,
@@ -453,7 +454,8 @@ const PriceHistorySchema = table({
   note: nullableString,
 });
 
-const PrinterConfigSchema = table({
+// Eski yedeklerdeki accessCode ve tanınmayan alanlar burada atılır.
+const PrinterConfigSchema = z.object({
   id,
   name: z.string(),
   brand: z.string(),
@@ -462,7 +464,6 @@ const PrinterConfigSchema = table({
   host: z.string(),
   port: integer.optional(),
   accent: nullableString,
-  accessCode: nullableString,
   serial: nullableString,
   enabled: z.boolean().optional(),
   sortOrder: integer.optional(),
@@ -606,12 +607,20 @@ function toArg(value: unknown): unknown {
 function upsert(table: string, conflict: string[], insert: Row, update: Row): Stmt {
   const insertCols = Object.keys(insert);
   const updateCols = Object.keys(update);
+  // Kodu saklı bir yazıcının bağlantısını yedekteki başka bir adrese yönlendirme.
+  // Denetim UPDATE ile aynı anda yapılır. Kod uygulamaya veya SQL parametrelerine taşınmaz.
+  const assignment = (column: string) => {
+    if (table === "PrinterConfig" && ["host", "port", "serial", "type", "brand"].includes(column)) {
+      return `"${column}" = CASE WHEN "PrinterConfig"."type" = 'bambu' AND length("PrinterConfig"."accessCode") > 0 THEN "PrinterConfig"."${column}" ELSE ? END`;
+    }
+    return `"${column}" = ?`;
+  };
   const sql =
     `INSERT INTO "${table}" (${insertCols.map((c) => `"${c}"`).join(", ")}) ` +
     `VALUES (${insertCols.map(() => "?").join(", ")}) ` +
     `ON CONFLICT(${conflict.map((c) => `"${c}"`).join(", ")}) DO ` +
     (updateCols.length
-      ? `UPDATE SET ${updateCols.map((c) => `"${c}" = ?`).join(", ")}`
+      ? `UPDATE SET ${updateCols.map(assignment).join(", ")}`
       : "NOTHING") +
     " ON CONFLICT DO NOTHING";
   return {
@@ -701,6 +710,34 @@ interface ImportStats {
 
 type StatKey = keyof ImportStats;
 type Job = { label: string; statKey: StatKey | null; stmts: Stmt[] };
+
+/** Yerel SQLite her satırdan sonra ayrı disk eşitlemesi yapmasın. Bir hata
+ * tüm grubu geri alır. Çağıran yalnız o grubu satır satır yeniden dener. */
+async function writeImportChunk(chunk: Stmt[]): Promise<boolean> {
+  if (process.env.TURSO_DATABASE_URL?.trim()) return batchWrite(chunk);
+  if (chunk.length < 2 || process.env.MLHUB_NO_BATCH_WRITE === "1") return false;
+  try {
+    await prisma.$transaction(chunk.map(({ sql, args }) => prisma.$executeRawUnsafe(sql, ...args)));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function importWriteFailure(error: unknown) {
+  // SQL ve parametreler kişisel veri içerebilir. Yalnızca hata türünü bildir.
+  const code = (error as { code?: string } | null)?.code;
+  const message = error instanceof Error ? error.message : "";
+  if (/timeout|timed out|ECONN|ENOTFOUND|fetch failed|network/i.test(message) ||
+      ["P1001", "P1002", "P1017", "P2024"].includes(code ?? "")) {
+    return "Veritabanı bağlantısı kurulamadı veya süre doldu.";
+  }
+  if (/constraint failed|constraint violation/i.test(message) ||
+      ["P2002", "P2003", "P2011"].includes(code ?? "")) {
+    return "Kayıt veritabanı kurallarına uymuyor.";
+  }
+  return "Veritabanı yazma işlemi başarısız oldu.";
+}
 type Emit = (event: Record<string, unknown>) => void;
 
 /** Tek sütunluk kimlik listesini oku (tabloyu bellekte haritalamak için — satır başına sorgu YOK). */
@@ -857,7 +894,7 @@ async function runImport(data: ImportPayload, emit: Emit, options: { oldBackup: 
     label: "Ayarlar",
     statKey: "appSettings",
     stmts: (data.appSettings ?? [])
-      .filter((setting) => !SKIPPED_SETTING_KEYS.has(setting.key))
+      .filter((setting) => !SKIPPED_SETTING_KEYS.has(setting.key) && !isSecretSettingKey(setting.key))
       .map((setting) =>
         upsert(
           "AppSetting",
@@ -1631,19 +1668,22 @@ async function runImport(data: ImportPayload, emit: Emit, options: { oldBackup: 
       pct: total === 0 ? 100 : Math.min(100, Math.round((done / total) * 100)),
     });
 
+  const skippedBeforeWrite = stats.skipped;
+  const writeFailures = new Map<string, number>();
   report("Hazırlanıyor");
   for (const job of jobs) {
     if (job.stmts.length === 0) continue;
     report(job.label);
     for (let offset = 0; offset < job.stmts.length; offset += CHUNK) {
       const chunk = job.stmts.slice(offset, offset + CHUNK);
-      if (!(await batchWrite(chunk))) {
-        // Toplu yazım bu modda kapalı (yerel/replica) veya grup geri alındı → satır satır.
+      if (!(await writeImportChunk(chunk))) {
+        // Tek satır, kapalı toplu yazım veya geri alınan grup.
         for (const statement of chunk) {
           try {
             await prisma.$executeRawUnsafe(statement.sql, ...(statement.args as never[]));
-          } catch {
-            // Tek bir bozuk satır tüm geri yüklemeyi çökertmesin.
+          } catch (error) {
+            const reason = job.label + " · " + importWriteFailure(error);
+            writeFailures.set(reason, (writeFailures.get(reason) ?? 0) + 1);
             stats.skipped++;
             if (job.statKey) stats[job.statKey]--;
           }
@@ -1654,10 +1694,11 @@ async function runImport(data: ImportPayload, emit: Emit, options: { oldBackup: 
     }
   }
 
-  if (stats.skipped > 0) {
-    warnings.push(
-      `${stats.skipped} kayıt atlandı: bağlı olduğu ürün, yazıcı veya makara artık yok.`
-    );
+  if (skippedBeforeWrite > 0) {
+    warnings.push(`${skippedBeforeWrite} kayıt atlandı. İlgili ürün, yazıcı veya makara bulunamadı.`);
+  }
+  for (const [reason, count] of writeFailures) {
+    warnings.push(`${reason} ${count} kayıt yazılamadı.`);
   }
   if (droppedLinks > 0) {
     warnings.push(`${droppedLinks} kayıt eski bağlantısı olmadan geri yüklendi.`);
@@ -1667,7 +1708,7 @@ async function runImport(data: ImportPayload, emit: Emit, options: { oldBackup: 
   bustCache();
   // Yazıcı paneli/relay'in süreç içi önbellekleri de eski veriyi tutmasın (geri yükleme her şeyi değiştirir).
   for (const ad of Object.values(BAYAT_ONBELLEK)) bayatOnbellegiDusur(ad);
-  invalidateOrdersCache();
+  resetOrdersAfterRestore();
 
   return {
     ok: warnings.length === 0,

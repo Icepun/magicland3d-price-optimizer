@@ -4,10 +4,13 @@ import {
   filamentAyarlariniCoz,
   type SpoolLike,
 } from "@/core/filament-groups";
-import { toDbDate } from "@core/sqlite-date";
-import { kisaNeden, uyariKisalt } from "@core/yazici-uyari";
+import { parseDbDate, toDbDate } from "@core/sqlite-date";
+import { bildirimleriBirlestir, bildirimSirasi, yaziciUyariMetni } from "@core/bildirim-listesi";
+import { YAZICI_BAYAT_MS } from "@/lib/yazici-tazelik";
+import { kisaNeden } from "@core/yazici-uyari";
 import {
   GIZLI_AYAR_ANAHTARI,
+  GIZLI_AZAMI,
   gizliHaritaGuncelle,
   gizliHaritaOku,
   gizliMi,
@@ -15,7 +18,7 @@ import {
 import { kapaliTurler, kendiKaydim, telefondaKapali, type PushSatiri } from "@/lib/bildirim-tercih";
 import { cihazKimligi } from "@/lib/cihaz-kimligi";
 import { bilinenPushToken } from "@/lib/push";
-import { batch, query, writeBatch } from "@/lib/turso";
+import { batch, writeBatch } from "@/lib/turso";
 
 export type AlertType = "stock" | "filament" | "print" | "order";
 export type Severity = "critical" | "warning" | "success";
@@ -35,6 +38,8 @@ export interface AppAlert {
   route: string | null;
   /** Kalıcı Notification tablosundan mı (ack'lenebilir) yoksa anlık hesaplanan mı? */
   persistent: boolean;
+  /** Anlık durum ile eşleşen kalıcı olay. */
+  olayId?: string;
   /** Veritabanındaki ham tür (`printer-done`, `order-new`…) — bildirim tercihi eşlemesi için. */
   hamTip?: string;
   /** Kalıcı bildirimin oluşturulma zamanı (epoch ms) — anlık uyarılarda null. */
@@ -48,15 +53,6 @@ export interface NotificationsResult {
   anlikKimlikler?: string[];
 }
 
-/** SQLite'ın iki tarih biçimini de güvenle çöz: Prisma ISO ("...T...+00:00"/Z) ve raw
- *  CURRENT_TIMESTAMP ("YYYY-MM-DD HH:MM:SS", UTC ama T'siz — yerel sanılırsa 3 saat kayar). */
-function parseDbDate(s: string | null | undefined): number | null {
-  if (!s) return null;
-  const iso = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}/.test(s) ? s.replace(" ", "T") + "Z" : s;
-  const t = Date.parse(iso);
-  return Number.isNaN(t) ? null : t;
-}
-
 /**
  * Bildirimler = KALICI tablo + anlık hesaplananlar (masaüstü /api/notifications ile aynı model):
  * - Kalıcı `Notification` (relay + orders route yazar: baskı bitti/hata, stoğu bitene sipariş,
@@ -65,20 +61,20 @@ function parseDbDate(s: string | null | undefined): number | null {
  *   yazıcı ERROR/PAUSED canlı durumu (kayan snapshot).
  *   NOT: "finished" artık canlı üretilmez — kalıcı printer-done kaydı taşır (eski davranış uyarıyı
  *   bir sonraki baskıya kadar kapatılamaz şekilde tekrarlıyordu).
- * Tamamı TEK round-trip (batch 4 sorgu).
+ * Tamamı tek ağ isteğinde okunur.
  */
 export async function getNotifications(): Promise<NotificationsResult> {
-  const [persistentRes, stockRes, spoolRes, filamentSettingsRes, printRes, gizliRes, pushRes] = await batch([
+  const [persistentRes, stockRes, spoolRes, filamentSettingsRes, printRes, gizliRes, pushRes, readRes] = await batch([
     {
       sql: `SELECT id, type, severity, title, body, href, createdAt
               FROM Notification
              WHERE acknowledgedAt IS NULL
-             ORDER BY createdAt DESC LIMIT 50`,
+             ORDER BY createdAt DESC, id ASC LIMIT 100`,
     },
     {
       sql: `SELECT id, name, stock FROM Product
              WHERE isActive = 1 AND hidden = 0 AND madeToOrder = 0 AND stock <= 1
-             ORDER BY stock ASC LIMIT 50`,
+             ORDER BY stock ASC, id ASC`,
     },
     {
       // v37: gram eşiği filtresi KALDIRILDI — uyarı artık grup (tür ailesi + renk tonu) başına
@@ -94,10 +90,10 @@ export async function getNotifications(): Promise<NotificationsResult> {
     {
       // Yalnız KAYITLI ve açık yazıcılar: silinmiş bir yazıcının son durum satırı "hata"da
       // kalmışsa bildirimlerde sonsuza dek hayalet uyarı olarak duruyordu (masaüstüyle aynı kural).
-      sql: `SELECT s.printerConfigId, s.name, s.status, s.statusMessage, s.productName
+      sql: `SELECT s.printerConfigId, s.name, s.status, s.statusMessage, s.productName, s.updatedAt
               FROM PrinterSnapshot s
               JOIN PrinterConfig c ON c.id = s.printerConfigId AND c.enabled = 1
-             WHERE s.status IN ('error', 'paused')`,
+             WHERE s.online = 1 AND s.status IN ('error', 'paused')`,
     },
     {
       // Kapatılan anlık uyarılar (iki telefon ortak) — bkz. lib/bildirim-gizle.
@@ -108,6 +104,10 @@ export async function getNotifications(): Promise<NotificationsResult> {
       // Bu telefonun bildirim tercihi (kapattığı türler) — bkz. lib/bildirim-tercih.
       // `SELECT *`: masaüstü eski sürümse tercih kolonu yok; sorgu düşmesin, hepsi açık sayılsın.
       sql: `SELECT * FROM PushToken`,
+    },
+    {
+      sql: `SELECT id, severity FROM Notification
+            WHERE acknowledgedAt IS NOT NULL AND type IN ('stock','site-stock','filament')`,
     },
   ]);
   /**
@@ -138,7 +138,9 @@ export async function getNotifications(): Promise<NotificationsResult> {
         : "warning";
     alerts.push({
       id: raw.id,
-      type: raw.type.startsWith("printer") ? "print" : "order",
+      type: raw.type.startsWith("printer") ? "print"
+        : raw.type === "stock" || raw.type === "site-stock" ? "stock"
+        : raw.type === "filament" || raw.type === "spool" ? "filament" : "order",
       severity: sev,
       title: raw.title,
       body: raw.body,
@@ -146,7 +148,7 @@ export async function getNotifications(): Promise<NotificationsResult> {
       route: mobileRoute(raw.href),
       persistent: true,
       hamTip: raw.type,
-      createdAt: parseDbDate(raw.createdAt),
+      createdAt: parseDbDate(raw.createdAt)?.getTime() ?? null,
     });
   }
 
@@ -201,18 +203,21 @@ export async function getNotifications(): Promise<NotificationsResult> {
     status: string;
     statusMessage: string | null;
     productName: string | null;
+    updatedAt: string | number | null;
   }[]) {
+    const at = parseDbDate(pr.updatedAt)?.getTime();
+    if (at == null || Math.abs(Date.now() - at) > YAZICI_BAYAT_MS) continue;
     const err = pr.status === "error";
     // Başlık nedeni söyler ("Filament bitti"); gövde yazıcı + ürün + yazıcının kendi cümlesi.
     const neden = kisaNeden(pr.statusMessage);
     const iptal = neden === "Baskı iptal edildi";
-    const parcalar = [pr.name, pr.productName, pr.statusMessage ? uyariKisalt(pr.statusMessage, 140) : null];
+    const body = yaziciUyariMetni(pr);
     alerts.push({
-      id: `print-${pr.printerConfigId}`,
+      id: `printer-${pr.printerConfigId}-${pr.status}`,
       type: "print",
       severity: err && !iptal ? "critical" : "warning",
       title: iptal ? neden : (neden ?? (err ? "Baskı hatayla durdu" : "Baskı duraklatıldı")),
-      body: parcalar.filter(Boolean).join(" · "),
+      body,
       productId: null,
       route: "/printers",
       persistent: false,
@@ -228,12 +233,15 @@ export async function getNotifications(): Promise<NotificationsResult> {
   const kapali = kapaliTurler(
     kendiKaydim((pushRes?.rows ?? []) as unknown as PushSatiri[], bilinenPushToken(), cihazKimligi())
   );
-  const gorunen = alerts.filter(
+  const read = new Map((readRes?.rows ?? []).map((row) => [String(row.id), row.severity]));
+  const merged = bildirimleriBirlestir(alerts.filter((a) => !a.persistent), alerts.filter((a) => a.persistent), (a) => a.hamTip);
+  const gorunen = merged.filter(
     (a) =>
+      read.get(a.id) !== a.severity &&
       (a.persistent || !gizliMi(gizli, a)) &&
       !telefondaKapali({ id: a.id, type: a.hamTip ?? a.type }, kapali)
   );
-  gorunen.sort((a, b) => (a.severity === b.severity ? 0 : a.severity === "critical" ? -1 : 1));
+  gorunen.sort(bildirimSirasi);
   const critical = gorunen.filter((a) => a.severity === "critical").length;
   const success = gorunen.filter((a) => a.severity === "success").length;
   return {
@@ -273,28 +281,33 @@ export async function bildirimleriKapat(
   kapatilacak: readonly AppAlert[],
   anlikKimlikler: readonly string[]
 ): Promise<void> {
-  const kalicilar = kapatilacak.filter((a) => a.persistent).map((a) => a.id);
+  const kalicilar = [...new Set(kapatilacak.flatMap((a) => a.persistent ? [a.id] : a.olayId ? [a.olayId] : []))];
   const anliklar = kapatilacak.filter((a) => !a.persistent);
   const stmts: { sql: string; args: (string | number | null)[] }[] = [];
-  if (kalicilar.length > 0) {
+  for (let i = 0; i < kalicilar.length; i += 400) {
+    const ids = kalicilar.slice(i, i + 400);
     stmts.push({
-      sql: `UPDATE Notification SET acknowledgedAt = ? WHERE id IN (${kalicilar.map(() => "?").join(",")})`,
-      args: [toDbDate(new Date()), ...kalicilar],
+      sql: `UPDATE Notification SET acknowledgedAt = ? WHERE acknowledgedAt IS NULL AND id IN (${ids.map(() => "?").join(",")})`,
+      args: [toDbDate(new Date()), ...ids],
     });
   }
   if (anliklar.length > 0) {
-    const [satir] = await query<{ value: string | null }>(`SELECT value FROM AppSetting WHERE key = ?`, [
-      GIZLI_AYAR_ANAHTARI,
-    ]);
-    const yeni = gizliHaritaGuncelle(
-      gizliHaritaOku(satir?.value ?? null),
-      anliklar,
-      new Set([...anlikKimlikler, ...anliklar.map((a) => a.id)])
-    );
+    const mevcut = new Set([...anlikKimlikler, ...anliklar.map((a) => a.id)]);
+    const ek = gizliHaritaGuncelle({}, anliklar, mevcut);
+    // Haritayı işlem içinde birleştir. Başka telefondan gelen bir kapatma,
+    // önce oku / sonra tümünü yaz yarışıyla kaybolmasın.
     stmts.push({
       sql: `INSERT INTO AppSetting (key, value) VALUES (?, ?)
-            ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
-      args: [GIZLI_AYAR_ANAHTARI, JSON.stringify(yeni)],
+            ON CONFLICT(key) DO UPDATE SET value = (
+              WITH yeni AS (SELECT key, value, id FROM json_each(excluded.value)),
+              onceki AS (SELECT key, value, id FROM json_each(CASE WHEN json_valid(AppSetting.value) THEN AppSetting.value ELSE '{}' END)
+                         WHERE type = 'text' AND key IN (SELECT value FROM json_each(?))
+                           AND key NOT IN (SELECT key FROM yeni)),
+              secilen AS (SELECT key, value, id, 0 AS son FROM onceki UNION ALL
+                          SELECT key, value, id, 1 AS son FROM yeni ORDER BY son DESC, id DESC LIMIT ?)
+              SELECT json_group_object(key, value) FROM (SELECT key, value FROM secilen ORDER BY son, id)
+            )`,
+      args: [GIZLI_AYAR_ANAHTARI, JSON.stringify(ek), JSON.stringify([...mevcut]), GIZLI_AZAMI],
     });
   }
   if (stmts.length > 0) await writeBatch(stmts);

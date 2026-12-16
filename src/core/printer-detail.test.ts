@@ -6,11 +6,24 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
-import { BOS_DETAY, dakikayaYuvarla, katmanTahmini, yaziciDetayOku, type YaziciDetay } from "./printer-detail";
+import { BOS_DETAY, dakikayaYuvarla, katmanTahmini, parcaKomutu, parcaKomutuOku, yaziciDetayOku, type YaziciDetay } from "./printer-detail";
 
 const ROOT = path.resolve(fileURLToPath(new URL("../..", import.meta.url)));
 
 describe("ayrıntı JSON'u", () => {
+  it("telefondaki seçim iş anahtarını ve özel karakterli adı korur", () => {
+    const ad = 'Sol "far" #3';
+    const jobKey = JSON.stringify(["Parçalar.gcode", 1000]);
+    const d = yaziciDetayOku(JSON.stringify({ ...BOS_DETAY, partJobKey: jobKey }))!;
+    expect(parcaKomutuOku(parcaKomutu(ad, d.partJobKey))).toEqual({ ad, jobKey });
+    expect(d.controlJobKey).toBe(jobKey);
+    const bambu = yaziciDetayOku(JSON.stringify({ ...BOS_DETAY, controlJobKey: "bambu-is" }))!;
+    expect(bambu.controlJobKey).toBe("bambu-is");
+    expect(parcaKomutu("bambu-is:5", bambu.partJobKey)).toBe("bambu-is:5");
+    expect(parcaKomutu(ad, null)).toBe(ad);
+    expect(parcaKomutuOku(ad)).toEqual({ ad });
+    expect(() => parcaKomutuOku('part-v1:["","SOL"]')).toThrow();
+  });
   it("yazılan okunur (gidiş-dönüş)", () => {
     const d: YaziciDetay = {
       ...BOS_DETAY,

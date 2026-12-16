@@ -272,7 +272,22 @@ export const KARGO_TARIFELERI: Record<KargoPlatformu, readonly TarifeDonemi[]> =
 };
 
 /** Siparişin kargo bilgileri — pazaryeri siparişinden okunur. Hepsi isteğe bağlı. */
+/** Kısmi iadeyle satış satırlarından çıkarılan adetlerin ilk paketteki payı. */
+export interface IadeKutusu {
+  adet: number;
+  desi: number;
+  bilinmeyenAdet: number;
+}
+
+export function gecerliIadeKutusu(kutu: IadeKutusu | null | undefined): kutu is IadeKutusu {
+  return !!kutu && Number.isSafeInteger(kutu.adet) && kutu.adet > 0 &&
+    Number.isFinite(kutu.desi) && kutu.desi >= 0 &&
+    Number.isSafeInteger(kutu.bilinmeyenAdet) && kutu.bilinmeyenAdet >= 0 && kutu.bilinmeyenAdet <= kutu.adet;
+}
+
 export interface KargoBaglami {
+  /** Yalnız satışta kalan satırlardan yeniden hesaplanırken kullanılır. */
+  iadeKutusu?: IadeKutusu;
   /** Kargo firmasının adı (pazaryerinin verdiği gibi); boşsa platformun varsayılanı. */
   firma?: string | null;
   /** Trendyol: siparişte hızlı teslimat işareti var mı. */
@@ -339,7 +354,8 @@ export function tarifeDonemiBul(platform: string, tarih: Date): TarifeDonemi | n
 
 /** Fiyatlandırılan desi: en yakın tam sayı, en az 1 (sipariş kârının barem desisiyle aynı kural). */
 export function fiyatDesisi(desi: number): number {
-  return Math.max(1, Math.round(Number.isFinite(desi) && desi > 0 ? desi : 1));
+  // Ondalıklı ürünler toplanınca 4,5 yerine 4,499999999999999 çıkabilir.
+  return Number.isFinite(desi) && desi > 0 ? Math.max(1, Math.round(desi + 1e-9)) : 1;
 }
 
 /** Desi listesinden fiyat; liste sonundan büyük desi son adımın artışıyla uzatılır. */
@@ -384,7 +400,8 @@ export function kargoTahmini(
   if (!donem) return null;
   const firma = firmaSec(donem, baglam?.firma);
   const tutarHam = baglam?.baremTutari ?? siparisTutari;
-  const tutar = Number.isFinite(tutarHam) ? Math.max(0, tutarHam as number) : 0;
+  // Satır toplamının kayan nokta artığı, dahil üst sınırı bir sonraki banda taşımamalı.
+  const tutar = Number.isFinite(tutarHam) ? Math.max(0, Math.round(tutarHam * 1e8) / 1e8) : 0;
   const d = fiyatDesisi(desi);
   // Kargoyu alıcı ya da pazaryeri ödüyorsa (n11 şablonu) satıcıya kesilen kargo yok.
   if (baglam?.odeyen === "alici" || baglam?.odeyen === "pazaryeri") {

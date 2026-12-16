@@ -4,24 +4,23 @@ import { NextResponse, type NextRequest } from "next/server";
 import { asamaOlcer } from "@/lib/server-perf-log";
 import { prisma } from "@/lib/prisma";
 import { ensureRuntimeSchema } from "@/lib/runtime-schema";
-import { moonrakerThumbUrl, type MoonrakerState } from "@/core/printers/moonraker";
+import { aktarimSuruyor } from "@/core/printers/transfer-state";
+import { emptyMoonrakerExtras, moonrakerAtlamaGorunumu, moonrakerThumbUrl, type MoonrakerState } from "@/core/printers/moonraker";
 import { mapBambuState, bambuAtlamaGorunumu, bambuDurumMesaji, BAMBU_SPEED_LEVELS, type BambuWarning } from "@/core/printers/bambu";
-import { bitisCapasi } from "@/core/printers/bitis-capasi";
 import { bambuAtlamaDenetiminiHazirla } from "@/lib/bambu-parts";
 import { fileMatchKey, deepFileMatchKey } from "@/core/printers/file-match";
-import { pickProgress, resolveEta, type EtaSource, type ProgressSource } from "@/core/printers/eta";
-import { etaHafizasiOku, etaHafizasiYaz } from "@/core/printers/eta-memory";
+import type { EtaSource, ProgressSource } from "@/core/printers/eta";
+import { bambuKalanSure, moonrakerKalanSure } from "@/core/printers/eta-memory";
 import { SPEED_PRESETS_PCT, type PrinterControlCaps } from "@/core/printers/controls";
 import { katmanTahmini } from "@/core/printer-detail";
 import { printJobDisplayName } from "@/lib/print-job-name";
 // Canlı yoklama yerine PAYLAŞILAN önbellek: relay ile tek yoklayıcı, çevrimdışı yazıcıya üstel
 // backoff + arka planda tazeleme → çevrimdışı yazıcı 5sn'lik paneli HİÇ geciktirmez.
 import {
-  getMoonrakerStatusCached, getBambuStatusCached, getMoonrakerMetaCached, getPrintFileMatches,
-  getModelFilesForPreview,
+  getMoonrakerStatusCached, getBambuStatusCached, getMoonrakerMetaCached, getPrintFileMatches, dosyaEslesmeDizini,
+  getModelFilesForPreview, panelDurumuGuncel, panelRaporYasiSn,
   getMoonrakerExtrasCached, getBambuSlotsCached, getMatchedProducts, getEnabledPrinterConfigs,
-  bumpBambuStatusOnly,
-  bumpMoonrakerStatusOnly,
+  panelDurumunuTazele,
 } from "@/core/printers/status-cache";
 
 export const dynamic = "force-dynamic";
@@ -94,14 +93,14 @@ export interface PanelPrinter {
   status: PrinterStatus;
   online: boolean;
   note: string | null;
-  /** "ok" · "offline" (ağda yok) · "unconfigured" (kurulumu tamamlanmamış) — AYRI durumlar. */
-  connection: "ok" | "offline" | "unconfigured" | "unsupported";
+  /** pending, cihazdan henüz geçerli durum alınamadığını gösterir. */
+  connection: "ok" | "pending" | "offline" | "unconfigured" | "unsupported";
   /** Hata/duraklatma NEDENİ (Moonraker print_stats.message / Bambu hata kodu) — kartta gösterilir.
       Mobil snapshot'ta zaten vardı; masaüstü paneli bunu düşürüyordu. */
   statusMessage: string | null;
   /** Baskı sırasındaki uyarılar (Bambu HMS) — eskiden panele hiç düşmüyordu. */
   warnings: PanelWarning[];
-  /** Bambu: yazıcının son raporundan bu yana geçen süre (sn). Uzunsa kart "bilgi X sn önce" der. */
+  /** Cihazın son durum raporundan bu yana geçen süre (sn). */
   raporYasiSn?: number | null;
   /** Çalışan baskının ham gcode dosya adı (eşleştirme + kontrol için — KİMLİK, temizlenmez). */
   currentFilename: string | null;
@@ -125,8 +124,7 @@ export interface PanelPrinter {
    * Parça iptali (exclude_object) durumu — YALNIZ dilimleyici nesneleri işaretlemişse gelir.
    * Alan yoksa arayüz "Parça seç" düğmesini hiç çizmez.
    */
-  /** pending: baskı devam edince atlanacak · failed: yazıcı atlamadı (yalnız Bambu). */
-  parts?: { current: string | null; excluded: string[]; count: number; pending?: string[]; failed?: string[] };
+  parts?: { current: string | null; excluded: string[]; count: number; pending?: string[]; failed?: string[]; unconfirmed?: string[]; jobKey?: string };
   /** Ayarlı "şu katmanda duraklat" değeri (yoksa null). */
   pauseAtLayer: number | null;
   /** Spagetti / kirli tabla gözetimi (yalnız destekleyen yazıcıda). */
@@ -136,9 +134,10 @@ export interface PanelPrinter {
   job: PrinterJob | null;
 }
 
+// Tüm kartlar aynı anda başlar. Her aşamaya ayrı ayrı süre eklenmez.
+const PANEL_BUTCE_MS = 800;
+
 // Kimlik renkleri Magicland paletinden — turuncu YOK (Trendyol'a ayrıldı, 23 Kas 2026).
-/** Panel ek bilgileri (eşleşme, model dosyası, ürün) bu süreyi aşarsa beklenmez. */
-const ZENGINLESTIRME_BUTCE_MS = 1500;
 
 const ACCENTS = [
   "#34D399",
@@ -314,31 +313,15 @@ export async function GET(req: NextRequest) {
   await ensureRuntimeSchema();
   olcer.damga("sema");
 
-  /**
-   * `?fresh=1` — SAYFA AÇILIŞI: önbelleği ve çevrimdışı geri çekilmesini ATLA.
-   *
-   * Yazıcı durumu saniyesi saniyesine doğru olmalı ("buranın hep çok güncel olması
-   * gerekiyor"). İki şey buna engeldi: 4 saniyelik durum önbelleği ve çevrimdışı damgalanmış
-   * yazıcıda 120 saniyeye kadar çıkan yeniden-deneme beklemesi. İkincisi daha kötüydü: kısa
-   * bir kesintiden sonra sayfayı açtığında yazıcı dakikalarca "ulaşılamadı" kalabiliyordu.
-   * Bu bayrak yalnız MOUNT'ta gönderilir; 5 saniyelik düzenli yoklama önbelleği kullanmaya
-   * devam eder (yazıcılar boşuna yorulmasın).
-   */
+  const configs = await getEnabledPrinterConfigs();
+  olcer.damga("configs");
   const fresh = req.nextUrl.searchParams.get("fresh") === "1";
   if (fresh) {
-    for (const c of await getEnabledPrinterConfigs()) {
-      // Hafif sürüm: yan önbellekleri (extras / Bambu slotları) SÜPÜRME — onlar isabet
-      // yoksa yanıtı bekletiyor ve mount maliyetinin tamamı oradan geliyordu.
-      if (c.brand === "bambu") bumpBambuStatusOnly(c.host, c.serial ?? "");
-      else bumpMoonrakerStatusOnly(c.host, c.port);
+    for (const c of configs) {
+      if (c.type === "bambu" || c.type === "moonraker") panelDurumunuTazele(c);
     }
     olcer.damga("fresh-bump");
   }
-
-  // MADDE 20: yapılandırma satırları neredeyse hiç değişmez ama panel 5sn'de bir buluta
-  // sorguluyordu (uzak-HTTP libSQL'de her sorgu ~96ms ve SIRALI). 15sn önbellek.
-  const configs = await getEnabledPrinterConfigs();
-  olcer.damga("configs");
 
   // Hiç yazıcı yapılandırılmamış → DEMO
   if (configs.length === 0) {
@@ -346,28 +329,39 @@ export async function GET(req: NextRequest) {
     return NextResponse.json({ printers: buildSim(pool), simulated: true, configured: false });
   }
 
-  // Ürün eşleştirmeleri (printerConfigId::filename → productId) — 30sn TTL önbellek
-  // (eskiden her 5sn'de sınırsız findMany; tablo baskı geçmişiyle büyüyor).
-  // ZENGİNLEŞTİRME (eşleşme, model dosyası, ürün) PARALEL ve BÜTÇELİ: eskiden sırayla bekleniyordu ve
-  // biri düşünce (Turso 502) yazıcılar ağda erişilebilirken bütün panel "Yazıcılara ulaşılamadı"
-  // diyordu. Artık gecikirse/düşerse boş haritayla devam edilir — kart dosya adını gösterir, süren
-  // yükleme bitince sonraki yoklama tamamlar (denetim, 23 Kas 2026).
-  const butceli = <T,>(soz: Promise<T>, yedek: T): Promise<T> =>
-    Promise.race([
-      soz.catch(() => yedek),
-      new Promise<T>((r) => setTimeout(() => r(yedek), ZENGINLESTIRME_BUTCE_MS)),
-    ]);
-  const [matches, modelFileMap, productMap] = await Promise.all([
-    butceli(getPrintFileMatches(), [] as Awaited<ReturnType<typeof getPrintFileMatches>>),
-    // Plan D: kart görseli slicer'ın gömülü render'ı. Yazıcıdan gelmiyorsa KENDİ
-    // kütüphanemizdeki dosyadan çıkarılır (Bambu'da tek yol bu).
-    butceli(getModelFilesForPreview(), { dosyaya: new Map(), urune: new Map() } as Awaited<ReturnType<typeof getModelFilesForPreview>>),
-    butceli(getMatchedProducts(), new Map() as Awaited<ReturnType<typeof getMatchedProducts>>),
-  ]);
-  olcer.damga("zenginlestirme");
-  const matchMap = new Map(matches.map((m) => [`${m.printerConfigId}::${fileMatchKey(m.filename)}`, m.productId]));
+  const son = Date.now() + PANEL_BUTCE_MS;
+  let refreshing = false;
+  // Geciken sorgu paylaşılan önbelleği doldurmaya devam eder. Süre dolduğunda
+  // okuma için yeni bir cihaz isteği veya arka planda kart üretimi başlatılmaz.
+  function bekle<T>(soz: Promise<T>, yedek: T, zorunlu = false): Promise<T> {
+    const kalan = son - Date.now();
+    if (kalan <= 0) {
+      refreshing = true;
+      void soz.catch(() => {});
+      return Promise.resolve(yedek);
+    }
+    return new Promise<T>((resolve, reject) => {
+      const timer = setTimeout(() => { refreshing = true; resolve(yedek); }, kalan);
+      soz.then(
+        v => { clearTimeout(timer); resolve(v); },
+        e => { clearTimeout(timer); if (zorunlu) reject(e); else resolve(yedek); },
+      );
+    });
+  }
 
-  const nowMs = Date.now();
+  // İlk iş görüldüğünde tek kez başlat. Boş kartlar için üç veritabanı
+  // sorgusu gerekmiyor. Yazıcıların yan bilgileriyle aynı anda ilerler.
+  async function urunleriOku() {
+    const [matches, modelFileMap, productMap] = await Promise.all([
+      bekle(getPrintFileMatches(), []),
+      bekle(getModelFilesForPreview(), { dosyaya: new Map(), urune: new Map() }),
+      bekle<Awaited<ReturnType<typeof getMatchedProducts>>>(getMatchedProducts(), new Map()),
+    ]);
+    const matchMap = dosyaEslesmeDizini(matches);
+    return { matchMap, modelFileMap, productMap };
+  }
+  let ortakUrunler: ReturnType<typeof urunleriOku> | undefined;
+  const urunler = () => ortakUrunler ??= urunleriOku();
 
   /** Beklenmedik hata alan yazıcı için güvenli kart — diğer kartlar etkilenmesin. */
   function cevrimdisiKart(c: (typeof configs)[number], accent: string): PanelPrinter {
@@ -404,53 +398,40 @@ export async function GET(req: NextRequest) {
   async function tekYazici(c: (typeof configs)[number], i: number): Promise<PanelPrinter> {
     {
       const accent = c.accent || ACCENTS[i % ACCENTS.length];
-      const base: PanelPrinter = {
-        id: c.id, name: c.name, brand: c.brand, model: c.model || "",
-        accent, type: (c.type === "bambu" ? "bambu" : "moonraker"),
-        status: "idle", online: false, note: null, connection: "offline",
-        statusMessage: null, warnings: [],
-        currentFilename: null, matchedProductId: null,
-        temps: { nozzle: 0, nozzleTarget: 0, bed: 0, bedTarget: 0 },
-        caps: NO_CAPS_PANEL,
-        speed: { percent: null, presets: SPEED_PRESETS_PCT, levels: null, level: null },
-        light: { supported: false, readable: false, on: null },
-        pauseAtLayer: null, defectWatch: null, slots: [], job: null,
-      };
+      const base = cevrimdisiKart(c, accent);
+      const bekliyor: PanelPrinter = { ...base, connection: "pending", raporYasiSn: panelRaporYasiSn(c) };
 
       if (c.type === "bambu") {
         // MADDE 14: "kurulumu tamamlanmamış" ≠ "bağlantı yok". Kullanıcı ilkinde ayar yapmalı,
         // ikincisinde yazıcıyı açmalı — kart bunları ayrı göstermeli.
         if (!c.accessCode || !c.serial) {
-          return { ...base, connection: "unconfigured", note: "Kurulum tamamlanmadı — access code ve seri no gerekiyor." };
+          return { ...base, connection: "unconfigured", note: "Yazıcı ayarlarında erişim kodunu ve seri numarasını gir." };
         }
-        const bs = await getBambuStatusCached(c.host, c.accessCode, c.serial);
+        const bs = await bekle(getBambuStatusCached(c.host, c.accessCode, c.serial), null, true);
+        if (!bs || !panelDurumuGuncel(c, bs)) return bekliyor;
         if (!bs.online) {
           return { ...base, connection: "offline", note: `Yazıcıya ulaşılamadı — ${c.host}` };
         }
+        if (!bs.gcodeState) return bekliyor;
         const bStatus = mapBambuState(bs.gcodeState);
         const bHasJob = !!bs.filename && (bStatus === "printing" || bStatus === "paused" || bStatus === "finished");
-        const slots = await getBambuSlotsCached(c.host, c.accessCode, c.serial);
+        const [slots, bilgiler] = await Promise.all([
+          bekle(getBambuSlotsCached(c.host, c.accessCode, c.serial), []),
+          bHasJob ? urunler() : null,
+        ]);
+        if (!panelDurumuGuncel(c, bs)) return bekliyor;
+        const nowMs = Date.now();
         let bJob: PrinterJob | null = null;
         let bMatchedId: string | null = null;
-        if (bHasJob && bs.filename) {
-          // MADDE 1: yüzde + yazıcının KENDİ kalan süresi (mc_remaining_time) tek hesaba girer.
-          const picked = pickProgress({ printerPercent: bs.percent });
-          const elapsedSec = bs.startedAtMs != null ? Math.max(0, (nowMs - bs.startedAtMs) / 1000) : null;
-          const eta = resolveEta({
-            progress: picked.progress,
-            elapsedSec,
-            slicerEstimateSec: null,
-            printerRemainingSec: bs.remainingSec,
-          });
-          // Bitiş anı yazıcının DAKİKALIK kalan süresi değişince kurulur — eskiden her yoklamada
-          // "şimdi + kalan" kuruluyordu ve sayaç bir dakika boyunca 2 sn'de bir geri zıplıyordu.
-          const capa = bitisCapasi(`${c.id}|${bs.filename}`, bs.remainingSec, eta.remainingSec, nowMs);
-          const endMs = capa ?? nowMs + (eta.remainingSec ?? 0) * 1000;
-          const remaining = Math.max(0, (endMs - nowMs) / 1000);
+        if (bilgiler && bs.filename) {
+          const { matchMap, productMap, modelFileMap } = bilgiler;
+          const { picked, eta } = bambuKalanSure(c.id, bs, bStatus, nowMs);
+          const remaining = eta.remainingSec ?? 0;
+          const endMs = nowMs + remaining * 1000;
           // Geçen süre bilinmiyorsa BAŞLANGIÇ "şimdi"dir. `endMs` yazmak başlangıcı GELECEĞE
           // taşıyordu (hazırlık aşamasındaki A1'de: başlangıç = şimdi + 90dk) ve panel baskı
           // boyunca 0 geçen süre gösteriyordu.
-          const startMs = eta.elapsedSec != null ? nowMs - eta.elapsedSec * 1000 : nowMs;
+          const startMs = bs.startedAtMs ?? (eta.elapsedSec != null ? nowMs - eta.elapsedSec * 1000 : nowMs);
           bMatchedId = matchMap.get(`${c.id}::${fileMatchKey(bs.filename)}`) ?? null;
           const matched = bMatchedId ? productMap.get(bMatchedId) : undefined;
           const activeSlots = bs.activeTray != null ? [bs.activeTray] : [];
@@ -500,7 +481,7 @@ export async function GET(req: NextRequest) {
           // Hata/duraklatma nedeni ve uyarılar kartta görünsün (mobilde vardı, masaüstünde yoktu).
           statusMessage: bambuDurumMesaji(bStatus, bs),
           // Bağlantı açık ama yazıcı susmuşsa kart "bilgi X sn önce" der (yüzde donmuş olabilir).
-          raporYasiSn: bs.raporYasiMs != null ? Math.round(bs.raporYasiMs / 1000) : null,
+          raporYasiSn: panelRaporYasiSn(c),
           warnings: bs.warnings.map((w: BambuWarning) => ({ code: w.code, level: w.level, text: w.text })),
           currentFilename: bs.filename,
           matchedProductId: bMatchedId,
@@ -519,7 +500,8 @@ export async function GET(req: NextRequest) {
           // Parça atlama: baskı sürerken düğme açık; parçalar dosyadan diyalog açılınca okunur
           // (5 sn'lik yoklamaya dosya okuma bindirilmez). Atlananlar rapordaki `s_obj`'dan;
           // devam edince atlanacaklar ve yazıcının atlamadıkları ayrı (bkz. bambu-atlama.ts).
-          parts: bStatus === "printing" || bStatus === "paused" ? bambuParcaDurumu(c.id, c.host, c.accessCode, c.serial) : undefined,
+          parts: bStatus === "printing" || bStatus === "paused"
+            ? { ...bambuParcaDurumu(c.id, c.host, c.accessCode, c.serial), jobKey: bs.jobKey } : undefined,
           job: bJob,
         };
       }
@@ -531,37 +513,41 @@ export async function GET(req: NextRequest) {
         return { ...base, connection: "unconfigured", note: "Kurulum tamamlanmadı — yazıcının IP adresi gerekiyor." };
       }
 
-      const st = await getMoonrakerStatusCached(c.host, c.port);
+      if (aktarimSuruyor(c.host)) return { ...bekliyor, note: "Dosya aktarımı bitince durum otomatik güncellenecek." };
+      const st = await bekle(getMoonrakerStatusCached(c.host, c.port), null, true);
+      if (!st || st.stateMissing || !panelDurumuGuncel(c, st)) return bekliyor;
       if (!st.online) {
         return { ...base, connection: "offline", note: `Yazıcıya ulaşılamadı — ${c.host}` };
       }
 
       const status = mapState(st.state);
-      const extras = await getMoonrakerExtrasCached(c.host, c.port);
-      // Makara etiketi (U1): kafadaki etiket tanımlı mı, yoksa ilk kez mi takıldı.
-      const etiketKayitlari = st.etiketler?.length ? await makaraEtiketKayitlari() : {};
+      const hasJob = !!st.filename && (st.state === "printing" || st.state === "paused" || st.state === "complete");
+      // Zayıf kartlara iki ağır LAN isteği bindirme. Meta taraması ancak
+      // yan bilgiler bütçeyi tüketmediyse başlar. Bulut okumaları eşzamanlıdır.
+      const yaziciBilgileri = async () => {
+        const extras = await bekle(getMoonrakerExtrasCached(c.host, c.port), emptyMoonrakerExtras());
+        const meta = hasJob && st.filename && Date.now() < son && panelDurumuGuncel(c, st)
+          ? await bekle(getMoonrakerMetaCached(c.host, c.port, st.filename), null) : null;
+        return { extras, meta };
+      };
+      const [{ extras, meta }, bilgiler, etiketKayitlari] = await Promise.all([
+        yaziciBilgileri(),
+        hasJob ? urunler() : null,
+        st.etiketler?.length ? bekle(makaraEtiketKayitlari(), {}) : null,
+      ]);
+      if (!panelDurumuGuncel(c, st)) return bekliyor;
       const kanalEtiketi = (slot: number) => {
         const e = st.etiketler?.find((x) => x.kanal === slot);
-        const durum = e ? etiketDurumu(etiketKarari(e, etiketKayitlari[e.uid])) : null;
+        const durum = e ? etiketDurumu(etiketKarari(e, etiketKayitlari?.[e.uid])) : null;
         return e && durum ? { uid: e.uid, durum } : undefined;
       };
-      const hasJob = !!st.filename && (st.state === "printing" || st.state === "paused" || st.state === "complete");
       let job: PrinterJob | null = null;
       let matchedId: string | null = null;
 
-      if (hasJob && st.filename) {
-        const meta = await getMoonrakerMetaCached(c.host, c.port, st.filename);
-        // MADDE 1: ilerleme adaptörde DOĞRU kaynaktan seçildi (M73 → bayt); süre hesabı
-        // src/core/printers/eta.ts'te, üç marka için AYNI.
-        const eta = resolveEta({
-          progress: st.progress,
-          elapsedSec: st.printDurationSec,
-          slicerEstimateSec: meta?.estimatedTimeSec ?? null,
-          printerRemainingSec: null,
-          // Hız yalnız ilerleme İLERLEYİNCE tazelenir; arada geri sayım düzgün akar.
-          prev: etaHafizasiOku(c.id, st.filename),
-        });
-        etaHafizasiYaz(c.id, st.filename, st.progress, eta.totalSec);
+      if (bilgiler && st.filename) {
+        const { matchMap, productMap, modelFileMap } = bilgiler;
+        const nowMs = Date.now();
+        const eta = moonrakerKalanSure(c.id, st, meta?.estimatedTimeSec ?? null);
         const remainingSec = eta.remainingSec ?? 0;
         const startMs = nowMs - st.printDurationSec * 1000;
         const endMs = nowMs + remainingSec * 1000;
@@ -640,16 +626,20 @@ export async function GET(req: NextRequest) {
         };
       }
 
+      const atlama = moonrakerAtlamaGorunumu(c.host, c.port, st);
       return {
         ...base,
         online: true,
         connection: "ok",
+        raporYasiSn: panelRaporYasiSn(c),
         status,
         // Duraklatma/hata NEDENİ (örn. "Filament runout") kartta görünsün.
         statusMessage: status === "error" || status === "paused" ? st.message : null,
         // MADDE 14 + 22: duraklatma nedeni ve firmware uyarıları (spagetti / kirli tabla dahil)
         // panele düşer — eskiden yalnız telefona gidiyordu.
         warnings: [
+          ...(atlama.failed.length ? [{ code: null, level: "serious" as const, text: "Parça iptali uygulanmadı. Yazıcı parçayı basmaya devam edebilir." }] : []),
+          ...(atlama.unconfirmed.length ? [{ code: null, level: "common" as const, text: "Parça iptali doğrulanamadı. Yazıcıyı kontrol et." }] : []),
           ...((status === "error" || status === "paused") && st.message
             ? [{ code: null, level: status === "error" ? ("serious" as const) : ("common" as const), text: st.message }]
             : []),
@@ -684,8 +674,8 @@ export async function GET(req: NextRequest) {
         // Boşsa GÖNDERME — arayüz eşleme yokken kimliğe düşer (tek kafalı yazıcılar).
         toolMap: extras.toolMap.length ? extras.toolMap : undefined,
         // Nesne tanımlı değilse alan HİÇ gönderilmez → arayüz düğmeyi çizmez.
-        parts: st.currentObject || st.excludedObjects.length
-          ? { current: st.currentObject, excluded: st.excludedObjects, count: 0 }
+        parts: st.currentObject || st.excludedObjects.length || atlama.pending.length || atlama.failed.length || atlama.unconfirmed.length
+          ? { current: st.currentObject, excluded: st.excludedObjects, count: 0, jobKey: st.jobKey, ...atlama }
           : undefined,
         job,
       };
@@ -694,5 +684,5 @@ export async function GET(req: NextRequest) {
 
   olcer.damga("yazicilar");
   olcer.bitir(`yazici=${configs.length} fresh=${fresh ? 1 : 0}`);
-  return NextResponse.json({ printers, simulated: false, configured: true });
+  return NextResponse.json({ printers, simulated: false, configured: true, refreshing });
 }

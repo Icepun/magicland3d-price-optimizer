@@ -13,14 +13,17 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { cn } from "@/lib/utils";
-import { baglantiDurumu, type BaglantiTonu } from "@/lib/baglanti-ozeti";
+import { baglantiDurumu, type BaglantiTonu, type PlatformOzeti } from "@/lib/baglanti-ozeti";
 import { HepsijetHesapKarti } from "@/components/kargo/HepsijetHesapKarti";
 import { OtomatikKargoKarti } from "@/components/kargo/OtomatikKargoKarti";
+import { fetchJson } from "@/lib/fetch-json";
+import { useBaglantiAyari } from "@/components/entegrasyon/BaglantiFormu";
 import { N11Karti } from "@/components/entegrasyon/N11Karti";
 import { PlugZap, RefreshCw, ShieldCheck, ShoppingBag, Settings2, Plus, KeyRound, Store, Truck, CheckCircle2 } from "lucide-react";
 
 interface TrendyolPublicSettings {
   sellerId: string;
+  environment: "prod" | "stage";
   hasApiKey: boolean;
   apiKeyMasked: string;
   hasApiSecret: boolean;
@@ -56,23 +59,9 @@ interface ShopifyDebugResult {
   }>;
 }
 
-async function fetchJson<T>(url: string, init?: RequestInit): Promise<T> {
-  const res = await fetch(url, init);
-  const body = await res.json().catch(() => ({}));
-  if (!res.ok) {
-    // Adres/durum kodu kullanıcıya hitap etmiyor → sade bir mesaja düş.
-    const msg =
-      body && typeof body === "object" && "error" in body
-        ? String((body as { error: unknown }).error)
-        : "İşlem tamamlanamadı";
-    throw new Error(msg);
-  }
-  return body as T;
-}
-
 // ───────────── Trendyol Form ─────────────
 const TrendyolSchema = z.object({
-  sellerId: z.string().min(1, "Satıcı ID gerekli"),
+  sellerId: z.string().trim().min(1, "Satıcı ID gerekli"),
   apiKey: z.string().optional(),
   apiSecret: z.string().optional(),
   integratorName: z.string().default("SelfIntegration"),
@@ -81,40 +70,30 @@ type TrendyolForm = z.infer<typeof TrendyolSchema>;
 
 function TrendyolTab() {
   const qc = useQueryClient();
-  const { data: settings } = useQuery<TrendyolPublicSettings>({
-    queryKey: ["trendyol-settings"],
-    queryFn: () => fetchJson("/api/trendyol/settings"),
+  const ayar = useBaglantiAyari<TrendyolPublicSettings>("trendyol");
+  const settings = ayar.data;
+  const formDegerleri = (settings: TrendyolPublicSettings): TrendyolForm => ({
+    sellerId: settings.sellerId, integratorName: settings.integratorName, apiKey: "", apiSecret: "",
   });
-
   const form = useForm<TrendyolForm>({
     resolver: zodResolver(TrendyolSchema),
-    defaultValues: {
-      sellerId: settings?.sellerId ?? "",
-      integratorName: settings?.integratorName ?? "SelfIntegration",
-    },
-    values: settings
-      ? {
-          sellerId: settings.sellerId,
-          apiKey: "",
-          apiSecret: "",
-          integratorName: settings.integratorName,
-        }
-      : undefined,
+    values: settings ? formDegerleri(settings) : undefined,
+    // Taslak yalnız yeniden okumalarda korunur. Başarılı kayıt boş gizli alanlarla başlar.
+    resetOptions: { keepDirtyValues: true },
   });
+  const { isDirty, errors } = form.formState;
 
   const save = useMutation({
     mutationFn: (data: TrendyolForm) =>
-      fetchJson("/api/trendyol/settings", {
+      fetchJson<TrendyolPublicSettings>("/api/trendyol/settings", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ ...data, environment: "prod" }),
+        body: JSON.stringify({ ...data, environment: settings?.environment ?? "prod" }),
       }),
-    onSuccess: () => {
-      qc.invalidateQueries({ queryKey: ["trendyol-settings"] });
-      qc.invalidateQueries({ queryKey: ["integrations-status"] });
-      qc.invalidateQueries({ queryKey: ["orders"] });
+    onSuccess: (d) => {
+      ayar.kaydedildi(d);
+      form.reset(formDegerleri(d), { keepDirtyValues: false });
       toast.success("Trendyol ayarları kaydedildi");
-      form.reset(form.getValues());
     },
     onError: (e: Error) => toast.error(e.message),
   });
@@ -148,10 +127,15 @@ function TrendyolTab() {
       qc.invalidateQueries({ queryKey: ["products"] });
       qc.invalidateQueries({ queryKey: ["dashboard"] });
       qc.invalidateQueries({ queryKey: ["app-settings"] });
+      qc.invalidateQueries({ queryKey: ["integrations-status", "ozet"] });
       qc.invalidateQueries({ queryKey: ["unmatched-listings"] });
     },
     onError: (e: Error) => toast.error(e.message),
   });
+
+  if (ayar.bekleme) return ayar.bekleme;
+  const mesgul = ayar.yenileniyor || save.isPending || sync.isPending || test.isPending;
+  const hazir = !mesgul && !isDirty && Boolean(settings?.sellerId && settings.hasApiKey && settings.hasApiSecret);
 
   return (
     <div className="space-y-4">
@@ -159,37 +143,45 @@ function TrendyolTab() {
         <CardHeader>
           <CardTitle className="text-sm flex items-center gap-2">
             <ShieldCheck className="h-4 w-4" /> Trendyol Bağlantısı
+            {settings?.environment === "stage" && <span className="text-xs text-amber-400">Test ortamı</span>}
           </CardTitle>
         </CardHeader>
         <CardContent>
-          <form onSubmit={form.handleSubmit((d) => save.mutate(d))} className="space-y-3">
-            <div>
-              <Label className="text-xs">Satıcı ID</Label>
-              <Input {...form.register("sellerId")} placeholder="123456" />
-            </div>
-            <div>
-              <Label className="text-xs">API Anahtarı</Label>
-              <Input
-                {...form.register("apiKey")}
-                type="password"
-                placeholder={settings?.hasApiKey ? settings.apiKeyMasked : "Yeni anahtarı gir"}
-              />
-            </div>
-            <div>
-              <Label className="text-xs">API Gizli Anahtarı</Label>
-              <Input
-                {...form.register("apiSecret")}
-                type="password"
-                placeholder={settings?.hasApiSecret ? settings.apiSecretMasked : "Yeni gizli anahtarı gir"}
-              />
-            </div>
-            <div>
-              <Label className="text-xs">Entegratör Adı</Label>
-              <Input {...form.register("integratorName")} />
-            </div>
-            <Button type="submit" size="sm" disabled={save.isPending}>
-              {save.isPending ? "Kaydediliyor…" : "Kaydet"}
-            </Button>
+          <form onSubmit={form.handleSubmit((d) => {
+            if (isDirty && !mesgul) save.mutate(d);
+          })}>
+            <fieldset className="min-w-0 space-y-3" disabled={mesgul}>
+              <div>
+                <Label className="text-xs">Satıcı ID</Label>
+                <Input {...form.register("sellerId")} placeholder="123456" />
+              </div>
+              <div>
+                <Label className="text-xs">API Anahtarı</Label>
+                <Input
+                  {...form.register("apiKey")}
+                  type="password"
+                  placeholder={settings?.hasApiKey ? settings.apiKeyMasked : "Yeni anahtarı gir"}
+                />
+              </div>
+              <div>
+                <Label className="text-xs">API Gizli Anahtarı</Label>
+                <Input
+                  {...form.register("apiSecret")}
+                  type="password"
+                  placeholder={settings?.hasApiSecret ? settings.apiSecretMasked : "Yeni gizli anahtarı gir"}
+                />
+              </div>
+              <div>
+                <Label className="text-xs">Entegratör Adı</Label>
+                <Input {...form.register("integratorName")} />
+              </div>
+              {Object.values(errors).map((err, i) => (
+                <p key={i} role="alert" className="text-xs text-rose-300">{err?.message}</p>
+              ))}
+              <Button type="submit" size="sm" disabled={mesgul || !isDirty}>
+                {save.isPending ? "Kaydediliyor…" : "Kaydet"}
+              </Button>
+            </fieldset>
           </form>
         </CardContent>
       </Card>
@@ -198,14 +190,14 @@ function TrendyolTab() {
         {/* Test KAYITLI bilgiyi dener: kaydedilmemiş değişiklik varken "başarılı" yanıltıcı olurdu. */}
         <Button
           variant="outline"
-          disabled={test.isPending || form.formState.isDirty}
-          title={form.formState.isDirty ? "Önce kaydet" : undefined}
+          disabled={!hazir}
+          title={isDirty ? "Önce kaydet" : undefined}
           onClick={() => test.mutate()}
         >
           <PlugZap className="h-4 w-4 mr-2" />
-          {test.isPending ? "Test ediliyor…" : form.formState.isDirty ? "Önce kaydet" : "Bağlantıyı Test Et"}
+          {test.isPending ? "Test ediliyor…" : isDirty ? "Önce kaydet" : "Bağlantıyı Test Et"}
         </Button>
-        <Button disabled={sync.isPending} onClick={() => sync.mutate("refresh-prices")}>
+        <Button disabled={!hazir} onClick={() => sync.mutate("refresh-prices")}>
           <RefreshCw className={`h-4 w-4 mr-2 ${sync.isPending ? "animate-spin" : ""}`} />
           {sync.isPending ? "Güncelleniyor…" : "Fiyatları Güncelle"}
         </Button>
@@ -262,7 +254,7 @@ function SyncProgressCard({ platform }: { platform: string }) {
 
 // ───────────── Shopify Form ─────────────
 const ShopifySchema = z.object({
-  shopDomain: z.string().min(1, "Shopify mağaza adı gerekli"),
+  shopDomain: z.string().trim().min(1, "Shopify mağaza adı gerekli"),
   apiVersion: z.string().optional(),
   storefrontAccessToken: z.string().optional(),
   clientId: z.string().optional(),
@@ -272,49 +264,42 @@ type ShopifyForm = z.infer<typeof ShopifySchema>;
 
 function ShopifyTab() {
   const qc = useQueryClient();
-  const { data: settings } = useQuery<ShopifyPublicSettings>({
-    queryKey: ["shopify-settings"],
-    queryFn: () => fetchJson("/api/shopify/settings"),
+  const ayar = useBaglantiAyari<ShopifyPublicSettings>("shopify");
+  const settings = ayar.data;
+  const formDegerleri = (settings: ShopifyPublicSettings): ShopifyForm => ({
+    shopDomain: settings.shopDomain, apiVersion: settings.apiVersion, storefrontAccessToken: "",
+    clientId: settings.clientId ?? "", clientSecret: "",
   });
-
   const form = useForm<ShopifyForm>({
     resolver: zodResolver(ShopifySchema),
-    values: settings
-      ? {
-          shopDomain: settings.shopDomain,
-          apiVersion: settings.apiVersion,
-          storefrontAccessToken: "",
-          clientId: settings.clientId ?? "",
-          clientSecret: "",
-        }
-      : {
-          shopDomain: "",
-          apiVersion: "2024-10",
-          storefrontAccessToken: "",
-          clientId: "",
-          clientSecret: "",
-        },
+    values: settings ? formDegerleri(settings) : undefined,
+    // Taslak yalnız yeniden okumalarda korunur. Başarılı kayıt boş gizli alanlarla başlar.
+    resetOptions: { keepDirtyValues: true },
   });
+  const { isDirty, errors } = form.formState;
 
   const save = useMutation({
     mutationFn: (data: ShopifyForm) =>
-      fetchJson("/api/shopify/settings", {
+      fetchJson<ShopifyPublicSettings>("/api/shopify/settings", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(data),
       }),
-    onSuccess: () => {
-      qc.invalidateQueries({ queryKey: ["shopify-settings"] });
+    onSuccess: (d) => {
+      ayar.kaydedildi(d);
+      form.reset(formDegerleri(d), { keepDirtyValues: false });
+      setDebugResult(null);
       toast.success("Shopify ayarları kaydedildi");
     },
     onError: (e: Error) => toast.error(e.message),
   });
 
   const disconnect = useMutation({
-    mutationFn: () => fetchJson("/api/shopify/settings", { method: "DELETE" }),
-    onSuccess: () => {
-      qc.invalidateQueries({ queryKey: ["shopify-settings"] });
-      qc.invalidateQueries({ queryKey: ["integrations-status"] });
+    mutationFn: () => fetchJson<ShopifyPublicSettings>("/api/shopify/settings", { method: "DELETE" }),
+    onSuccess: (d) => {
+      ayar.kaydedildi(d);
+      form.reset(formDegerleri(d), { keepDirtyValues: false });
+      setDebugResult(null);
       toast.success("Shopify bağlantısı kaldırıldı");
     },
     onError: (e: Error) => toast.error(e.message),
@@ -324,9 +309,10 @@ function ShopifyTab() {
   const testConnection = useMutation({
     mutationFn: () =>
       fetchJson<ShopifyDebugResult>("/api/shopify/generate-token", { method: "POST" }),
+    onMutate: () => setDebugResult(null),
     onSuccess: (data) => {
       setDebugResult(data);
-      const allOk = data.steps.every((s) => s.status === "ok");
+      const allOk = data.steps.length === 2 && data.steps.every((s) => s.status === "ok");
       if (allOk) {
         toast.success("Bağlantı başarılı — ürün çekmeye hazır");
       } else {
@@ -358,9 +344,14 @@ function ShopifyTab() {
       qc.invalidateQueries({ queryKey: ["products"] });
       qc.invalidateQueries({ queryKey: ["dashboard"] });
       qc.invalidateQueries({ queryKey: ["app-settings"] });
+      qc.invalidateQueries({ queryKey: ["integrations-status", "ozet"] });
     },
     onError: (e: Error) => toast.error(e.message),
   });
+
+  if (ayar.bekleme) return ayar.bekleme;
+  const mesgul = ayar.yenileniyor || save.isPending || sync.isPending || testConnection.isPending || disconnect.isPending;
+  const hazir = !mesgul && !isDirty && Boolean(settings?.shopDomain && settings.hasStorefrontAccessToken);
 
   return (
     <div className="space-y-4">
@@ -374,68 +365,75 @@ function ShopifyTab() {
           </p>
         </CardHeader>
         <CardContent>
-          <form onSubmit={form.handleSubmit((d) => save.mutate(d))} className="space-y-3">
-            <div>
-              <Label className="text-xs">Mağaza Alan Adı</Label>
-              <Input {...form.register("shopDomain")} placeholder="magicland-3d.myshopify.com" />
-            </div>
-
-            <ShopifyStorefrontGuide />
-
-            <div>
-              <Label className="text-xs">Ürün Erişim Anahtarı</Label>
-              <Input
-                {...form.register("storefrontAccessToken")}
-                type="password"
-                placeholder={
-                  settings?.hasStorefrontAccessToken
-                    ? settings.storefrontAccessTokenMasked
-                    : "Erişim anahtarı"
-                }
-              />
-              <p className="text-[10px] text-muted-foreground mt-1">
-                {settings?.hasStorefrontAccessToken
-                  ? "Anahtar kayıtlı. Değiştirmek istemiyorsan boş bırak."
-                  : `Shopify'da Headless → "Özel Erişim Belirteci" bölümünden kopyala.`}
-              </p>
-            </div>
-
-            <div className="rounded-md border border-border/60 bg-muted/20 p-3 space-y-2.5">
-              <Label className="text-xs flex items-center gap-1.5">
-                <KeyRound className="h-3.5 w-3.5" /> Siparişler için (opsiyonel)
-              </Label>
-              <p className="text-[10px] text-muted-foreground leading-relaxed">
-                Siparişleri görebilmek için gerekir. Shopify uygulamanın{" "}
-                <strong>Ayarlar → Kimlik bilgileri</strong> bölümündeki{" "}
-                <strong>İstemci Kimliği</strong> ve <strong>Gizli anahtar</strong>&apos;ı gir;
-                uygulamanın sipariş okuma izni açık olsun.
-              </p>
+          <form onSubmit={form.handleSubmit((d) => {
+            if (isDirty && !mesgul) save.mutate(d);
+          })}>
+            <fieldset className="min-w-0 space-y-3" disabled={mesgul}>
               <div>
-                <Label className="text-[11px] text-muted-foreground">İstemci Kimliği</Label>
-                <Input {...form.register("clientId")} placeholder="örn. a6aa7fdbb1421cd9..." />
+                <Label className="text-xs">Mağaza Alan Adı</Label>
+                <Input {...form.register("shopDomain")} placeholder="magicland-3d.myshopify.com" />
               </div>
+
+              <ShopifyStorefrontGuide />
+
               <div>
-                <Label className="text-[11px] text-muted-foreground">Gizli Anahtar</Label>
+                <Label className="text-xs">Ürün Erişim Anahtarı</Label>
                 <Input
-                  {...form.register("clientSecret")}
+                  {...form.register("storefrontAccessToken")}
                   type="password"
-                  placeholder={settings?.hasClientSecret ? settings.clientSecretMasked : "Gizli anahtar"}
+                  placeholder={
+                    settings?.hasStorefrontAccessToken
+                      ? settings.storefrontAccessTokenMasked
+                      : "Erişim anahtarı"
+                  }
                 />
-                {settings?.hasClientSecret && (
-                  <p className="text-[10px] text-muted-foreground mt-1">
-                    Gizli anahtar kayıtlı. Değiştirmeyeceksen boş bırak.
-                  </p>
-                )}
+                <p className="text-[10px] text-muted-foreground mt-1">
+                  {settings?.hasStorefrontAccessToken
+                    ? "Anahtar kayıtlı. Değiştirmek istemiyorsan boş bırak."
+                    : `Shopify'da Headless → "Özel Erişim Belirteci" bölümünden kopyala.`}
+                </p>
               </div>
-            </div>
 
-            <div>
-              <Label className="text-xs">Bağlantı Sürümü (opsiyonel)</Label>
-              <Input {...form.register("apiVersion")} placeholder="2024-10" />
-            </div>
-            <Button type="submit" size="sm" disabled={save.isPending}>
-              {save.isPending ? "Kaydediliyor…" : "Kaydet"}
-            </Button>
+              <div className="rounded-md border border-border/60 bg-muted/20 p-3 space-y-2.5">
+                <Label className="text-xs flex items-center gap-1.5">
+                  <KeyRound className="h-3.5 w-3.5" /> Siparişler için (opsiyonel)
+                </Label>
+                <p className="text-[10px] text-muted-foreground leading-relaxed">
+                  Siparişleri görebilmek için gerekir. Shopify uygulamanın{" "}
+                  <strong>Ayarlar → Kimlik bilgileri</strong> bölümündeki{" "}
+                  <strong>İstemci Kimliği</strong> ve <strong>Gizli anahtar</strong>&apos;ı gir;
+                  uygulamanın sipariş okuma izni açık olsun.
+                </p>
+                <div>
+                  <Label className="text-[11px] text-muted-foreground">İstemci Kimliği</Label>
+                  <Input {...form.register("clientId")} placeholder="örn. a6aa7fdbb1421cd9..." />
+                </div>
+                <div>
+                  <Label className="text-[11px] text-muted-foreground">Gizli Anahtar</Label>
+                  <Input
+                    {...form.register("clientSecret")}
+                    type="password"
+                    placeholder={settings?.hasClientSecret ? settings.clientSecretMasked : "Gizli anahtar"}
+                  />
+                  {settings?.hasClientSecret && (
+                    <p className="text-[10px] text-muted-foreground mt-1">
+                      Gizli anahtar kayıtlı. Değiştirmeyeceksen boş bırak.
+                    </p>
+                  )}
+                </div>
+              </div>
+
+              <div>
+                <Label className="text-xs">Bağlantı Sürümü (opsiyonel)</Label>
+                <Input {...form.register("apiVersion")} placeholder="2024-10" />
+              </div>
+              {Object.values(errors).map((err, i) => (
+                <p key={i} role="alert" className="text-xs text-rose-300">{err?.message}</p>
+              ))}
+              <Button type="submit" size="sm" disabled={mesgul || !isDirty}>
+                {save.isPending ? "Kaydediliyor…" : "Kaydet"}
+              </Button>
+            </fieldset>
           </form>
         </CardContent>
       </Card>
@@ -445,7 +443,7 @@ function ShopifyTab() {
           <CardContent className="pt-4 pb-4 flex items-center justify-between gap-3">
             <div className="text-sm">
               <div className="flex items-center gap-2 font-medium text-green-500">
-                ✓ Mağaza bağlı
+                ✓ Kayıtlı mağaza
               </div>
               <p className="text-xs text-muted-foreground mt-0.5">
                 {settings.shopDomain}
@@ -454,7 +452,7 @@ function ShopifyTab() {
             <Button
               size="sm"
               variant="outline"
-              disabled={disconnect.isPending}
+              disabled={mesgul || isDirty}
               onClick={() => {
                 if (confirm("Kayıtlı erişim anahtarı silinsin mi? Yeniden girmen gerekir.")) {
                   disconnect.mutate();
@@ -470,13 +468,13 @@ function ShopifyTab() {
       <div className="grid grid-cols-2 gap-3">
         <Button
           variant="outline"
-          disabled={testConnection.isPending || !settings?.hasStorefrontAccessToken}
+          disabled={!hazir}
           onClick={() => testConnection.mutate()}
         >
           <PlugZap className={`h-4 w-4 mr-2 ${testConnection.isPending ? "animate-spin" : ""}`} />
-          {testConnection.isPending ? "Test ediliyor…" : "Bağlantıyı Test Et"}
+          {testConnection.isPending ? "Test ediliyor…" : isDirty ? "Önce kaydet" : "Bağlantıyı Test Et"}
         </Button>
-        {settings?.hasStorefrontAccessToken ? (
+        {hazir ? (
           <Link href="/products?ekle=shopify" className={buttonVariants({ variant: "outline" })}>
             <Plus className="h-4 w-4 mr-2" />
             Shopify&apos;dan Ürün Ekle
@@ -490,14 +488,14 @@ function ShopifyTab() {
       </div>
       <Button
         className="w-full"
-        disabled={sync.isPending || !settings?.hasStorefrontAccessToken}
+        disabled={!hazir}
         onClick={() => sync.mutate("refresh-prices")}
       >
         <RefreshCw className={`h-4 w-4 mr-2 ${sync.isPending ? "animate-spin" : ""}`} />
         {sync.isPending ? "Fiyatlar güncelleniyor…" : "Fiyatları Güncelle"}
       </Button>
 
-      {debugResult && !testConnection.isPending && (
+      {debugResult && !isDirty && !testConnection.isPending && (
         <ShopifyDebugCard result={debugResult} />
       )}
 
@@ -618,7 +616,7 @@ function ShopifyDebugCard({ result }: { result: ShopifyDebugResult }) {
 
 // ───────────── Hepsiburada Form ─────────────
 const HepsiburadaSchema = z.object({
-  merchantId: z.string().min(1, "Mağaza kimliği gerekli"),
+  merchantId: z.string().trim().min(1, "Mağaza kimliği gerekli"),
   secretKey: z.string().optional(),
   developerUsername: z.string().optional(),
   environment: z.enum(["test", "prod"]),
@@ -627,30 +625,32 @@ type HepsiburadaForm = z.infer<typeof HepsiburadaSchema>;
 
 function HepsiburadaTab() {
   const qc = useQueryClient();
-  const { data: settings } = useQuery<HepsiburadaPublicSettings>({
-    queryKey: ["hepsiburada-settings"],
-    queryFn: () => fetchJson("/api/hepsiburada/settings"),
+  const ayar = useBaglantiAyari<HepsiburadaPublicSettings>("hepsiburada");
+  const settings = ayar.data;
+  const formDegerleri = (settings: HepsiburadaPublicSettings): HepsiburadaForm => ({
+    merchantId: settings.merchantId, secretKey: "", developerUsername: settings.developerUsername, environment: settings.environment,
   });
-
   const form = useForm<HepsiburadaForm>({
     resolver: zodResolver(HepsiburadaSchema),
-    defaultValues: { merchantId: "", secretKey: "", developerUsername: "", environment: "test" },
-    values: settings
-      ? { merchantId: settings.merchantId, secretKey: "", developerUsername: settings.developerUsername, environment: settings.environment }
-      : undefined,
+    values: settings ? formDegerleri(settings) : undefined,
+    // Taslak yalnız yeniden okumalarda korunur. Başarılı kayıt boş gizli alanlarla başlar.
+    resetOptions: { keepDirtyValues: true },
   });
+  const { isDirty, errors } = form.formState;
+
   const environment = useWatch({ control: form.control, name: "environment" });
 
   const save = useMutation({
     mutationFn: (data: HepsiburadaForm) =>
-      fetchJson("/api/hepsiburada/settings", {
+      fetchJson<HepsiburadaPublicSettings>("/api/hepsiburada/settings", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(data),
       }),
-    onSuccess: () => {
-      qc.invalidateQueries({ queryKey: ["hepsiburada-settings"] });
-      qc.invalidateQueries({ queryKey: ["integrations-status"] });
+    onSuccess: (d) => {
+      ayar.kaydedildi(d);
+      form.reset(formDegerleri(d), { keepDirtyValues: false });
+      setSample(null);
       toast.success("Hepsiburada ayarları kaydedildi");
     },
     onError: (e: Error) => toast.error(e.message),
@@ -686,10 +686,15 @@ function HepsiburadaTab() {
       qc.invalidateQueries({ queryKey: ["products"] });
       qc.invalidateQueries({ queryKey: ["dashboard"] });
       qc.invalidateQueries({ queryKey: ["app-settings"] });
+      qc.invalidateQueries({ queryKey: ["integrations-status", "ozet"] });
       qc.invalidateQueries({ queryKey: ["unmatched-listings"] });
     },
     onError: (e: Error) => toast.error(e.message),
   });
+
+  if (ayar.bekleme) return ayar.bekleme;
+  const mesgul = ayar.yenileniyor || save.isPending || sync.isPending || test.isPending;
+  const hazir = !mesgul && !isDirty && Boolean(settings?.merchantId && settings.hasSecretKey && settings.developerUsername);
 
   return (
     <div className="space-y-4">
@@ -703,68 +708,75 @@ function HepsiburadaTab() {
           </p>
         </CardHeader>
         <CardContent>
-          <form onSubmit={form.handleSubmit((d) => save.mutate(d))} className="space-y-3">
-            <div>
-              <Label className="text-xs">Ortam</Label>
-              <div className="mt-1 grid grid-cols-2 gap-1 rounded-lg border bg-muted/30 p-1">
-                {(["test", "prod"] as const).map((env) => (
-                  <button
-                    key={env}
-                    type="button"
-                    onClick={() => form.setValue("environment", env, { shouldDirty: true })}
-                    className={cn(
-                      "rounded-md py-1.5 text-xs font-medium transition-colors",
-                      environment === env
-                        ? env === "prod"
-                          ? "bg-emerald-600 text-white shadow-sm"
-                          : "bg-[#7A7EFF] text-white shadow-sm"
-                        : "text-muted-foreground hover:bg-muted"
-                    )}
-                  >
-                    {env === "test" ? "Test" : "Canlı"}
-                  </button>
-                ))}
+          <form onSubmit={form.handleSubmit((d) => {
+            if (isDirty && !mesgul) save.mutate(d);
+          })}>
+            <fieldset className="min-w-0 space-y-3" disabled={mesgul}>
+              <div>
+                <Label className="text-xs">Ortam</Label>
+                <div className="mt-1 grid grid-cols-2 gap-1 rounded-lg border bg-muted/30 p-1">
+                  {(["test", "prod"] as const).map((env) => (
+                    <button
+                      key={env}
+                      type="button"
+                      onClick={() => form.setValue("environment", env, { shouldDirty: true })}
+                      className={cn(
+                        "rounded-md py-1.5 text-xs font-medium transition-colors",
+                        environment === env
+                          ? env === "prod"
+                            ? "bg-emerald-600 text-white shadow-sm"
+                            : "bg-[#7A7EFF] text-white shadow-sm"
+                          : "text-muted-foreground hover:bg-muted"
+                      )}
+                    >
+                      {env === "test" ? "Test" : "Canlı"}
+                    </button>
+                  ))}
+                </div>
               </div>
-            </div>
-            <div>
-              <Label className="text-xs">Mağaza Kimliği</Label>
-              <Input {...form.register("merchantId")} placeholder="xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx" />
-            </div>
-            <div>
-              <Label className="text-xs">Gizli Anahtar</Label>
-              <Input
-                {...form.register("secretKey")}
-                type="password"
-                placeholder={settings?.hasSecretKey ? settings.secretKeyMasked : "Gizli anahtar"}
-              />
-            </div>
-            <div>
-              <Label className="text-xs">Geliştirici Kullanıcı Adı</Label>
-              <Input {...form.register("developerUsername")} placeholder="örn. firmaadi_dev" />
-            </div>
-            <Button type="submit" size="sm" disabled={save.isPending}>
-              {save.isPending ? "Kaydediliyor…" : "Kaydet"}
-            </Button>
+              <div>
+                <Label className="text-xs">Mağaza Kimliği</Label>
+                <Input {...form.register("merchantId")} placeholder="xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx" />
+              </div>
+              <div>
+                <Label className="text-xs">Gizli Anahtar</Label>
+                <Input
+                  {...form.register("secretKey")}
+                  type="password"
+                  placeholder={settings?.hasSecretKey ? settings.secretKeyMasked : "Gizli anahtar"}
+                />
+              </div>
+              <div>
+                <Label className="text-xs">Geliştirici Kullanıcı Adı</Label>
+                <Input {...form.register("developerUsername")} placeholder="örn. firmaadi_dev" />
+              </div>
+              {Object.values(errors).map((err, i) => (
+                <p key={i} role="alert" className="text-xs text-rose-300">{err?.message}</p>
+              ))}
+              <Button type="submit" size="sm" disabled={mesgul || !isDirty}>
+                {save.isPending ? "Kaydediliyor…" : "Kaydet"}
+              </Button>
+            </fieldset>
           </form>
         </CardContent>
       </Card>
 
       <div className="grid grid-cols-2 gap-3">
-        <Button variant="outline" disabled={test.isPending} onClick={() => test.mutate()}>
+        <Button variant="outline" disabled={!hazir} onClick={() => test.mutate()}>
           <PlugZap className={`h-4 w-4 mr-2 ${test.isPending ? "animate-spin" : ""}`} />
-          {test.isPending ? "Test ediliyor…" : "Bağlantıyı Test Et"}
+          {test.isPending ? "Test ediliyor…" : isDirty ? "Önce kaydet" : "Bağlantıyı Test Et"}
         </Button>
-        <Button variant="outline" disabled={sync.isPending} onClick={() => sync.mutate("add-new")}>
+        <Button variant="outline" disabled={!hazir} onClick={() => sync.mutate("add-new")}>
           <Plus className={`h-4 w-4 mr-2 ${sync.isPending && sync.variables === "add-new" ? "animate-spin" : ""}`} />
           {sync.isPending && sync.variables === "add-new" ? "Ekleniyor…" : "Yeni Ürün Ekle"}
         </Button>
       </div>
-      <Button className="w-full" disabled={sync.isPending} onClick={() => sync.mutate("refresh-prices")}>
+      <Button className="w-full" disabled={!hazir} onClick={() => sync.mutate("refresh-prices")}>
         <RefreshCw className={`h-4 w-4 mr-2 ${sync.isPending && sync.variables === "refresh-prices" ? "animate-spin" : ""}`} />
         {sync.isPending && sync.variables === "refresh-prices" ? "Fiyatlar güncelleniyor…" : "Fiyatları Güncelle"}
       </Button>
 
-      {sample !== null && (
+      {sample !== null && !isDirty && !test.isPending && (
         <Card className="border-green-500/40 bg-green-500/5 animate-in fade-in slide-in-from-bottom-2 duration-300">
           <CardHeader className="pb-2">
             <CardTitle className="text-sm">Test başarılı — mağazaya ulaşıldı</CardTitle>
@@ -805,11 +817,8 @@ interface HepsijetAcikAyarlar {
 }
 
 function HepsijetTab() {
-  const qc = useQueryClient();
-  const { data: ayarlar } = useQuery<HepsijetAcikAyarlar>({
-    queryKey: ["hepsijet-settings"],
-    queryFn: () => fetchJson("/api/hepsijet/settings"),
-  });
+  const ayar = useBaglantiAyari<HepsijetAcikAyarlar>("hepsijet");
+  const ayarlar = ayar.data;
   // Seçim yapılana kadar kayıtlı ortam; test ve canlının bilgileri ayrı tutulur.
   const [secilenOrtam, setSecilenOrtam] = useState<"test" | "prod" | null>(null);
   const ortam = secilenOrtam ?? ayarlar?.ortam ?? "test";
@@ -831,7 +840,7 @@ function HepsijetTab() {
         body: JSON.stringify({ ortam, kullaniciAdi, sifre: sifre || undefined }),
       }),
     onSuccess: (d) => {
-      qc.setQueryData(["hepsijet-settings"], d);
+      ayar.kaydedildi(d);
       setTaslak({ ortam: "", kullaniciAdi: null, sifre: "" });
       setSecilenOrtam(null);
       setSonuc(null);
@@ -858,6 +867,8 @@ function HepsijetTab() {
 
   const kaydedilmemis =
     ortam !== ayarlar?.ortam || kullaniciAdi !== (kayitli?.kullaniciAdi ?? "") || sifre !== "";
+  if (ayar.bekleme) return ayar.bekleme;
+  const mesgul = ayar.yenileniyor || kaydet.isPending || dene.isPending;
   const denenebilir = !kaydedilmemis && !!kayitli?.kullaniciAdi && !!kayitli.sifreVar;
 
   return (
@@ -868,64 +879,65 @@ function HepsijetTab() {
             <Truck className="h-4 w-4" /> HepsiJet Bağlantısı
           </CardTitle>
           <p className="text-[11px] text-muted-foreground mt-1">
-            HepsiJet&apos;in gönderdiği kullanıcı adı ve şifreyi gir. Şifre yalnız bu bilgisayarda saklanır.
+            HepsiJet&apos;in gönderdiği kullanıcı adı ve şifreyi gir. Bulut eşitlemesi açıksa bilgiler diğer cihazlarla şifreli olarak paylaşılır.
           </p>
         </CardHeader>
         <CardContent>
           <form
             onSubmit={(e) => {
               e.preventDefault();
-              kaydet.mutate();
+              if (!mesgul && kullaniciAdi.trim() && kaydedilmemis) kaydet.mutate();
             }}
-            className="space-y-3"
           >
-            <div>
-              <Label className="text-xs">Ortam</Label>
-              <div className="mt-1 grid grid-cols-2 gap-1 rounded-lg border bg-muted/30 p-1">
-                {(["test", "prod"] as const).map((o) => (
-                  <button
-                    key={o}
-                    type="button"
-                    onClick={() => {
-                      setSecilenOrtam(o);
-                      setSonuc(null);
-                    }}
-                    className={cn(
-                      "rounded-md py-1.5 text-xs font-medium transition-all duration-200 active:scale-[0.98]",
-                      ortam === o
-                        ? o === "prod"
-                          ? "bg-green-600 text-white shadow-sm"
-                          : "bg-primary text-primary-foreground shadow-sm"
-                        : "text-muted-foreground hover:bg-muted"
-                    )}
-                  >
-                    {o === "test" ? "Test" : "Canlı"}
-                  </button>
-                ))}
+            <fieldset className="min-w-0 space-y-3" disabled={mesgul}>
+              <div>
+                <Label className="text-xs">Ortam</Label>
+                <div className="mt-1 grid grid-cols-2 gap-1 rounded-lg border bg-muted/30 p-1">
+                  {(["test", "prod"] as const).map((o) => (
+                    <button
+                      key={o}
+                      type="button"
+                      onClick={() => {
+                        setSecilenOrtam(o);
+                        setSonuc(null);
+                      }}
+                      className={cn(
+                        "rounded-md py-1.5 text-xs font-medium transition-all duration-200 active:scale-[0.98]",
+                        ortam === o
+                          ? o === "prod"
+                            ? "bg-green-600 text-white shadow-sm"
+                            : "bg-primary text-primary-foreground shadow-sm"
+                          : "text-muted-foreground hover:bg-muted"
+                      )}
+                    >
+                      {o === "test" ? "Test" : "Canlı"}
+                    </button>
+                  ))}
+                </div>
               </div>
-            </div>
-            <div>
-              <Label className="text-xs">Kullanıcı Adı</Label>
-              <Input
-                value={kullaniciAdi}
-                onChange={(e) => setTaslak({ ortam, kullaniciAdi: e.target.value, sifre })}
-                autoComplete="off"
-                placeholder="HepsiJet kullanıcı adı"
-              />
-            </div>
-            <div>
-              <Label className="text-xs">Şifre</Label>
-              <Input
-                type="password"
-                value={sifre}
-                onChange={(e) => setTaslak({ ortam, kullaniciAdi: buTaslak.kullaniciAdi, sifre: e.target.value })}
-                autoComplete="new-password"
-                placeholder={kayitli?.sifreVar ? "•••••••• (kayıtlı)" : "HepsiJet şifresi"}
-              />
-            </div>
-            <Button type="submit" size="sm" disabled={kaydet.isPending || !kullaniciAdi.trim() || !kaydedilmemis}>
-              {kaydet.isPending ? "Kaydediliyor…" : "Kaydet"}
-            </Button>
+              <div>
+                <Label className="text-xs">Kullanıcı Adı</Label>
+                <Input
+                  value={kullaniciAdi}
+                  onChange={(e) => setTaslak({ ortam, kullaniciAdi: e.target.value, sifre })}
+                  autoComplete="off"
+                  placeholder="HepsiJet kullanıcı adı"
+                />
+              </div>
+              <div>
+                <Label className="text-xs">Şifre</Label>
+                <Input
+                  type="password"
+                  value={sifre}
+                  onChange={(e) => setTaslak({ ortam, kullaniciAdi: buTaslak.kullaniciAdi, sifre: e.target.value })}
+                  autoComplete="new-password"
+                  placeholder={kayitli?.sifreVar ? "•••••••• (kayıtlı)" : "HepsiJet şifresi"}
+                />
+              </div>
+              <Button type="submit" size="sm" disabled={mesgul || !kullaniciAdi.trim() || !kaydedilmemis}>
+                {kaydet.isPending ? "Kaydediliyor…" : "Kaydet"}
+              </Button>
+            </fieldset>
           </form>
         </CardContent>
       </Card>
@@ -933,14 +945,14 @@ function HepsijetTab() {
       <Button
         variant="outline"
         className="w-full"
-        disabled={dene.isPending || !denenebilir}
+        disabled={mesgul || !denenebilir}
         onClick={() => dene.mutate()}
       >
         <PlugZap className={`h-4 w-4 mr-2 ${dene.isPending ? "animate-spin" : ""}`} />
         {dene.isPending ? "Deneniyor…" : "Bağlantıyı Dene"}
       </Button>
 
-      {sonuc && (
+      {sonuc && !kaydedilmemis && !dene.isPending && (
         <Card className="border-green-500/40 bg-green-500/5 animate-in fade-in slide-in-from-bottom-2 duration-300">
           <CardContent className="flex items-start gap-3 py-4">
             <CheckCircle2 className="h-5 w-5 shrink-0 text-green-500 animate-in zoom-in-50 duration-300" />
@@ -1036,68 +1048,85 @@ const PLATFORM_NOKTASI: Record<string, string> = { shopify: "#34D399", trendyol:
 
 /** Platformların durumu tek bakışta: bağlı mı, siparişler geliyor mu, fiyatlar ne zaman eşitlendi. */
 function BaglantiOzetiKarti() {
-  const [simdi] = useState(() => Date.now());
-  const durum = useQuery<Record<string, boolean>>({
-    queryKey: ["integrations-status"],
-    queryFn: () => fetchJson("/api/integrations/status"),
-    staleTime: 60_000,
+  const qc = useQueryClient();
+  const durum = useQuery<PlatformOzeti>({
+    queryKey: ["integrations-status", "ozet"],
+    queryFn: ({ signal }) => fetchJson("/api/integrations/status?ozet=1", { signal }),
+    staleTime: 30_000,
   });
-  const ayarlar = useQuery<Record<string, string>>({
-    queryKey: ["app-settings"],
-    queryFn: () => fetchJson("/api/settings"),
+  const kontrol = useMutation({
+    mutationFn: () => fetchJson("/api/orders?fresh=1&baglanti=1"),
+    onSuccess: async () => {
+      void qc.invalidateQueries({ queryKey: ["orders"], refetchType: "none" });
+      await durum.refetch();
+    },
+    onError: (e: Error) => toast.error(e.message),
   });
-  const siparis = useQuery<Record<string, { ok?: boolean; count?: number; needsAdminToken?: boolean; notConfigured?: boolean } | undefined>>({
-    queryKey: ["orders"],
-    queryFn: ({ signal }) => fetchJson("/api/orders", { signal }),
-    staleTime: 5 * 60_000,
-  });
+  const veri = durum.data;
+  const sorun = durum.isError || (veri && (veri.tarihler === null || Object.values(veri.bagli).includes(null)));
+  const mesgul = kontrol.isPending || durum.isFetching;
   return (
-    <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 xl:grid-cols-4">
-      {OZET_PLATFORMLARI.map((p) => {
-        const d = baglantiDurumu({
-          bagli: durum.data?.[p.anahtar],
-          siparis: siparis.data?.[p.anahtar],
-          sonEsitlemeIso: ayarlar.data?.[`${p.anahtar}LastSyncAt`],
-          nowMs: simdi,
-        });
-        return (
-          <div
-            key={p.anahtar}
-            className={cn("rounded-2xl px-3 py-2.5 text-sm ring-1 transition-colors animate-in fade-in slide-in-from-bottom-2 fill-mode-both duration-500", TON_SINIFI[d.ton])}
-          >
-            <p className="flex items-center gap-2 font-medium">
-              <span className="size-1.5 rounded-full" style={{ background: PLATFORM_NOKTASI[p.anahtar] }} />
-              {p.ad}
-            </p>
-            {durum.isLoading ? (
-              <p className="text-xs text-muted-foreground">…</p>
-            ) : durum.isError && !durum.data ? (
-              // Okunamadı ≠ bağlı değil: kullanıcı doğru anahtarı yeniden girip ezmeye yönelmesin.
-              <p className="text-xs text-rose-300">
-                Durum alınamadı ·{" "}
-                <button type="button" className="font-medium text-[#A9AEFF] hover:underline" onClick={() => void durum.refetch()}>
-                  Tekrar dene
-                </button>
+    <section className="space-y-2" aria-label="Bağlantı özeti">
+      <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground">
+        <p>
+          {veri?.hesapAni
+            ? "Son sipariş kontrolü " + new Date(veri.hesapAni).toLocaleString("tr-TR", { dateStyle: "short", timeStyle: "short" })
+            : durum.isLoading ? "Bağlantılar okunuyor…" : "Kayıtlı sipariş özeti yok"}
+        </p>
+        <div className="flex items-center gap-3">
+          {sorun && (
+            <button type="button" className="text-rose-300 hover:underline" disabled={mesgul} onClick={() => void durum.refetch()}>
+              Tekrar dene
+            </button>
+          )}
+          <button type="button" className="inline-flex items-center gap-1 text-[#A9AEFF] hover:underline disabled:opacity-60"
+            disabled={mesgul || !veri || !Object.values(veri.bagli).some(Boolean)} onClick={() => kontrol.mutate()}>
+            <RefreshCw className={cn("size-3", kontrol.isPending && "animate-spin")} />
+            {kontrol.isPending ? "Kontrol ediliyor…" : "Siparişleri kontrol et"}
+          </button>
+        </div>
+      </div>
+      <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 xl:grid-cols-4">
+        {OZET_PLATFORMLARI.map((p) => {
+          const d = baglantiDurumu({
+            bagli: veri?.bagli[p.anahtar] ?? undefined,
+            siparis: veri?.siparis?.[p.anahtar],
+            sonEsitlemeIso: veri?.tarihler?.[`${p.anahtar}LastSyncAt`],
+            nowMs: durum.dataUpdatedAt,
+          });
+          return (
+            <div
+              key={p.anahtar}
+              className={cn("rounded-2xl px-3 py-2.5 text-sm ring-1 transition-colors animate-in fade-in slide-in-from-bottom-2 fill-mode-both duration-500", TON_SINIFI[d.ton])}
+            >
+              <p className="flex items-center gap-2 font-medium">
+                <span className="size-1.5 rounded-full" style={{ background: PLATFORM_NOKTASI[p.anahtar] }} />
+                {p.ad}
               </p>
-            ) : !d.bagli ? (
-              <p className="text-xs text-muted-foreground">Bağlı değil</p>
-            ) : (
-              <>
-                <p className={cn("text-xs", d.ton === "hata" ? "text-rose-300" : "text-muted-foreground")}>
-                  {d.siparisMetni ?? (siparis.isError ? "Siparişler alınamadı" : "Siparişler okunuyor…")}
-                </p>
-                <p className={cn("text-xs", d.ton === "uyari" ? "text-[#C9D2F2]" : "text-muted-foreground")}>
-                  {d.esitlemeGun == null
-                    ? "Fiyatlar hiç eşitlenmedi"
-                    : d.esitlemeGun === 0
-                      ? "Fiyatlar bugün eşitlendi"
-                      : `Fiyatlar ${d.esitlemeGun} gün önce eşitlendi`}
-                </p>
-              </>
-            )}
-          </div>
-        );
-      })}
-    </div>
+              {durum.isLoading ? (
+                <p className="text-xs text-muted-foreground">…</p>
+              ) : durum.isError || veri?.bagli[p.anahtar] == null ? (
+                <p className="text-xs text-rose-300">Durum alınamadı</p>
+              ) : !d.bagli ? (
+                <p className="text-xs text-muted-foreground">Bağlı değil</p>
+              ) : (
+                <>
+                  <p className={cn("text-xs", d.ton === "hata" ? "text-rose-300" : "text-muted-foreground")}>
+                    {d.siparisMetni ?? "Henüz kontrol edilmedi"}
+                  </p>
+                  <p className={cn("text-xs", d.ton === "uyari" ? "text-[#C9D2F2]" : "text-muted-foreground")}>
+                    {!veri.tarihler ? "Eşitleme tarihi alınamadı" : d.esitlemeGun == null
+                      ? "Fiyatlar hiç eşitlenmedi"
+                      : d.esitlemeGun === 0
+                        ? "Fiyatlar bugün eşitlendi"
+                        : `Fiyatlar ${d.esitlemeGun} gün önce eşitlendi`}
+                  </p>
+                </>
+              )}
+            </div>
+          );
+        })}
+      </div>
+    </section>
   );
 }

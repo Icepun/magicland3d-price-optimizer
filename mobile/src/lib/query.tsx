@@ -21,7 +21,17 @@ import {
  */
 const ODAKTA_TAZELENEN = new Set(["orders", "notifications", "printer-snapshots", "prep-done"]);
 
-export function odaktaTazelensinMi(query: Pick<Query, "queryKey">): boolean {
+// Kesintiden sonra başarılı ağır listeleri yeniden indirme. Hatalı okuma kendi staleTime'ı
+// dolmadan da denenebilir. Bu seçim yalnız veri sorgularına uygulanır.
+const HATALI_OKUMALAR = new Set([...ODAKTA_TAZELENEN, "rules", "settings", "match-products",
+  "dashboard-data", "spools", "monthly-finance", "actual-expenses"]);
+
+function tekrarDene(q: Pick<Query, "queryKey" | "state">) {
+  return q.state.status === "error" && HATALI_OKUMALAR.has(String(q.queryKey[0]));
+}
+
+export function odaktaTazelensinMi(query: Pick<Query, "queryKey" | "state">): boolean | "always" {
+  if (tekrarDene(query)) return "always";
   const kok = query.queryKey[0];
   return typeof kok === "string" && ODAKTA_TAZELENEN.has(kok);
 }
@@ -44,17 +54,17 @@ export function AppQueryProvider({ children }: { children: ReactNode }) {
    */
   const [client] = useState(() => {
     const qc = new QueryClient({
-        defaultOptions: {
-          queries: {
-            // Akıcılık: ekran geçişlerinde gereksiz yeniden çekme YOK (cache kullan).
-            // Tazeleme: elle aşağı çek (pull-to-refresh) ya da mutasyon invalidasyonu.
-            staleTime: 5 * 60_000,
-            gcTime: 30 * 60_000,
-            retry: 1,
-            refetchOnWindowFocus: (q) => odaktaTazelensinMi(q),
-            refetchOnReconnect: false,
-          },
+      defaultOptions: {
+        queries: {
+          staleTime: 5 * 60_000,
+          gcTime: 30 * 60_000,
+          retry: 1,
+          refetchOnWindowFocus: (q) => odaktaTazelensinMi(q),
+          refetchOnReconnect: (q) => tekrarDene(q) ? "always" : false,
         },
+        // Yazıcı ve stok komutları bağlantı döndüğünde gecikmeli olarak gönderilmesin.
+        mutations: { networkMode: "always", retry: false },
+      },
     });
     loadOfflineCache(qc);
     // HB sipariş detayları diskten: soğuk açılışta ~40 detay isteği yerine yalnız yenileri.

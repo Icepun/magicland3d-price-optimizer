@@ -7,7 +7,9 @@ import { bustFinanceCaches, bustProfitInputCaches } from "@/lib/cache-busting";
 import { tarifeDonemSiniri } from "@/core/tariff-period";
 import { adRateSnapshot, bustAdRateCache, reklamEtkisiniYenidenHesapla } from "@/lib/ad-rate";
 import { REKLAM_PENCERE_GUN } from "@/core/ad-cost";
-import { TekParcaYazilamadi, tekParcaYaz } from "@/lib/actual-expenses";
+import { TekParcaYazilamadi } from "@/lib/actual-expenses";
+import { reklamDonemiYazma } from "@/core/ad-budget-sql";
+import { batchUpdateCount } from "@/lib/libsql-batch";
 import { dbEpochMs, toDbDate } from "@/lib/sqlite-date";
 
 /**
@@ -55,7 +57,7 @@ const Body = z.object({
   /** "all" = tüm platformlar (marka reklamı) — paydası TOPLAM cirodur. */
   platform: z.enum(["all", "trendyol", "shopify", "hepsiburada", "n11"]),
   /** Günlük reklam harcaması (TL). 0 = reklamı durdur (dönem kapanır, yenisi 0 ile açılır). */
-  dailyAmount: z.coerce.number().min(0),
+  dailyAmount: z.number().finite().min(0),
   /** Bu andan itibaren geçerli (ISO). */
   startsAt: z.string().datetime({ offset: true }),
 });
@@ -102,28 +104,23 @@ export async function POST(req: NextRequest) {
       `SELECT ${dbEpochMs("validFrom")} AS "bas" FROM "AdBudget"
         WHERE "platform" = ? AND ("validTo" IS NULL OR ${dbEpochMs("validTo")} >= ?)`,
       platform,
-      kayitAniMs
+      baslangic.getTime()
     );
 
     // Eski dönemi kapatma + yenisini açma TEK işlemde: biri yazılıp diğeri düşerse ya bütçe
     // tamamen kaybolur ya da iki dönem birden yürürlükte kalırdı (telefon da böyle yazıyor).
     const id = randomUUID();
-    await tekParcaYaz(
-      [
-        {
-          sql: `UPDATE "AdBudget" SET "validTo" = ?
-                 WHERE "platform" = ? AND ("validTo" IS NULL OR ${dbEpochMs("validTo")} >= ?)`,
-          args: [toDbDate(eskiBitis), platform, kayitAniMs],
-        },
-        {
-          sql: `INSERT INTO "AdBudget" ("id","platform","dailyAmount","validFrom","validTo","isActive","createdAt")
-                VALUES (?,?,?,?,NULL,1,?)`,
-          args: [id, platform, dailyAmount, toDbDate(baslangic), toDbDate(new Date(kayitAniMs))],
-        },
-      ],
-      prisma
-    );
-
+    const ifadeler = reklamDonemiYazma({
+      id, platform, dailyAmount, basMs: baslangic.getTime(), baslangic: toDbDate(baslangic),
+      eskiBitis: toDbDate(eskiBitis), olusturma: toDbDate(new Date(kayitAniMs)),
+    });
+    const uzak = await batchUpdateCount(ifadeler).catch(() => { throw new TekParcaYazilamadi(); });
+    const yazilan = uzak ?? (await prisma.$transaction(
+      ifadeler.map(i => prisma.$executeRawUnsafe(i.sql, ...i.args))
+    )).reduce((a, b) => a + b, 0);
+    if (!yazilan) {
+      return NextResponse.json({ error: "Bütçe dönemi değişmiş. Listeyi yenileyip kontrol et." }, { status: 409 });
+    }
     bustAdRateCache();
     bustProfitInputCaches(); // reklam payı değişti → sipariş kârı yeni oranla hesaplansın
 

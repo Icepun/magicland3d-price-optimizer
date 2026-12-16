@@ -9,8 +9,10 @@
  */
 export function thumbUrl(url: string | null | undefined, px = 100): string | null {
   if (!url) return null;
-  if (/(?:cdn|[\w.-]*\.cdn)\.shopify\.com/i.test(url)) {
-    return `${url}${url.includes("?") ? "&" : "?"}width=${px}`;
+  if (/^https?:\/\/(?:[\w-]+\.)*cdn\.shopify\.com\//i.test(url)) {
+    const thumb = new URL(url);
+    thumb.searchParams.set("width", String(px));
+    return thumb.href;
   }
   // Trendyol CDN: host'tan hemen sonra `mnresize/{w}/{h}/` yol öneki (mobil src/lib/image.ts ile
   // aynı; curl ile doğrulandı: 189KB → 2.6KB, ~72x küçülme).

@@ -1,15 +1,19 @@
 "use client";
 
-import { useEffect, useMemo, useState } from "react";
+import { useCallback, useMemo, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import dynamic from "next/dynamic";
 import { Layers, Loader2, AlertTriangle, Minus, Plus, ArrowRight, Check, Play, Boxes, ChevronRight } from "lucide-react";
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter } from "@/components/ui/dialog";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
-import { amsKarari, AMS_YOK_COK_RENK } from "@/core/printers/ams-karari";
+import { UnconfirmedPrintStart } from "@/core/printers/print-start";
+import { amsKarari } from "@/core/printers/ams-karari";
+import { assignSlots, slotChoice, type PrinterSlot, type SlotChoices } from "@/core/printers/slot-assignment";
 import { ParcaOzetKarti, type ParcaBilgisi } from "./parca-gorunum";
 import type { PartPolygon, Cerceve } from "@/app/printers/part-map";
+import type { GcodePreview } from "@/core/printers/u1-gcode";
+import { SelectionSummary, SelectionGcode } from "./SelectionGcode";
 
 // Takılı filamentin rengini/türünü değiştirme penceresi — yalnız açılınca yüklenir.
 const FilamentRenkDialog = dynamic(
@@ -66,7 +70,7 @@ export function parcaBilgisi(m: PrintableModel): ParcaBilgisi {
     fileType: m.fileType, sliced: m.sliced, createdAt: m.createdAt ?? null,
   };
 }
-export interface PrinterSlot { slot: number; color: string; type: string; empty?: boolean }
+export type { PrinterSlot } from "@/core/printers/slot-assignment";
 export type PrintProg = {
   stage: "download" | "status" | "settle" | "pack" | "upload" | "start" | "confirm" | "parts" | "done";
   pct: number | null;
@@ -83,6 +87,8 @@ export type BaskiSecenekleri = {
   prefs?: PrintPrefs;
   /** Baskı başlarken iptal edilecek parçalar (yazıcının göreceği adlar/kimlikler). */
   skipParts?: string[];
+  /** Varsa yalnız önizlemedeki G-code basılır. skipParts seçimi doğrulamak için gider. */
+  preparedToken?: string;
 };
 interface FileColor { index: number; hex: string; type: string; grams: number | null }
 interface ColorInfo { colors: FileColor[]; source: string; fileKind: "gcode" | "3mf" | "other"; originalName?: string; missing?: boolean }
@@ -103,17 +109,12 @@ async function fetchJson<T>(url: string, init?: RequestInit): Promise<T> {
  */
 export async function runPrintStream(
   fileId: string,
-  opts: {
-    amsMapping?: number[];
-    useAms?: boolean;
-    prefs?: PrintPrefs;
+  opts: BaskiSecenekleri & {
     /**
      * Hedef yazıcı. Verilmezse dosyanın yüklendiği yazıcı. Aynı ailedeki (aynı marka + model)
      * başka bir yazıcı da olabilir — iki U1 aynı dosyayı basar.
      */
     printerId?: string;
-    /** Baskı başlarken iptal edilecek parçalar (yazıcının göreceği adlar/kimlikler). */
-    skipParts?: string[];
   },
   onProgress: (p: PrintProg) => void,
 ): Promise<{ uyari: string | null }> {
@@ -126,19 +127,21 @@ export async function runPrintStream(
       prefs: opts.prefs,
       printerId: opts.printerId,
       skipParts: opts.skipParts?.length ? opts.skipParts : undefined,
+      preparedToken: opts.preparedToken,
     }),
-  });
-  if (!res.ok || !res.body) {
-    const j = await res.json().catch(() => ({}) as { error?: string });
-    throw new Error((j as { error?: string }).error || "Baskı başlatılamadı");
+  }).catch(() => { throw new UnconfirmedPrintStart(); });
+  if (!res.ok) {
+    const j = await res.json().catch(() => null);
+    if (typeof j?.error === "string") throw new Error(j.error);
+    if (res.status === 408 || res.status >= 500) throw new UnconfirmedPrintStart();
+    throw new Error("Baskı isteği kabul edilmedi (HTTP " + res.status + ").");
   }
+  if (!res.body) throw new UnconfirmedPrintStart();
   const reader = res.body.getReader();
   const dec = new TextDecoder();
   let buf = "";
-  let errMsg: string | null = null;
   /** Baskıyı durdurmayan uyarı (ör. seçilen parçalar iptal edilemedi) — başarıdan sonra gösterilir. */
   let uyari: string | null = null;
-  let ok = false;
 
   /**
    * KALAN SÜRE burada hesaplanır, bileşende değil.
@@ -150,55 +153,67 @@ export async function runPrintStream(
    */
   let asama = "";
   let asamaT0 = 0;
+  let baslangicYuzdesi = 0;
   let yeniden: PrintProg["yeniden"] = null;
   const ilerle = (stage: PrintProg["stage"], pct: number | null): void => {
-    if (stage !== asama) { asama = stage; asamaT0 = Date.now(); }
+    if (stage !== asama) {
+      // Yeni aşamaya geçen işte önceki kopma uyarısı ve süre hesabı taşınmaz.
+      if (asama) yeniden = null;
+      asama = stage;
+      asamaT0 = Date.now();
+      baslangicYuzdesi = yeniden ? pct ?? 0 : 0;
+    }
     let kalanSn: number | null = null;
-    if (pct != null && pct >= 5 && pct < 100) {
+    if (pct != null && pct - baslangicYuzdesi >= 5 && pct < 100) {
       const gecen = (Date.now() - asamaT0) / 1000;
       if (gecen >= 1.5) { // ilk saniyede tahmin savruluyor
-        const kalan = (gecen * (100 - pct)) / pct;
+        const kalan = (gecen * (100 - pct)) / (pct - baslangicYuzdesi);
         if (kalan > 2 && kalan < 3600) kalanSn = Math.round(kalan);
       }
     }
     onProgress({ stage, pct, kalanSn, yeniden });
   };
-  for (;;) {
-    const { value, done } = await reader.read();
-    if (done) break;
-    buf += dec.decode(value, { stream: true });
-    let nl: number;
-    while ((nl = buf.indexOf("\n")) >= 0) {
-      const line = buf.slice(0, nl).trim();
-      buf = buf.slice(nl + 1);
-      if (!line) continue;
-      let ev: { stage: string; pct?: number | null; message?: string; retry?: number; of?: number; kalanSn?: number };
-      try { ev = JSON.parse(line); } catch { continue; }
-      if (typeof ev.retry === "number") {
-        yeniden = { n: ev.retry, toplam: typeof ev.of === "number" ? ev.of : ev.retry };
-        asama = ""; // kalan süre tahmini yeni denemeden başlasın
+  try {
+    akis: for (;;) {
+      const { value, done } = await reader.read().catch(() => { throw new UnconfirmedPrintStart(); });
+      if (done && !buf) throw new UnconfirmedPrintStart();
+      buf += done ? dec.decode() + "\n" : dec.decode(value, { stream: true });
+      let nl: number;
+      while ((nl = buf.indexOf("\n")) >= 0) {
+        const line = buf.slice(0, nl).trim();
+        buf = buf.slice(nl + 1);
+        if (!line) continue;
+        let ev: { stage: string; pct?: number | null; message?: string; belirsiz?: boolean; retry?: number; of?: number; kalanSn?: number };
+        try { ev = JSON.parse(line); } catch { continue; }
+        if (typeof ev.retry === "number") {
+          yeniden = { n: ev.retry, toplam: typeof ev.of === "number" ? ev.of : ev.retry };
+          asama = ""; // kalan süre tahmini yeni denemeden başlasın
+        }
+        if (ev.stage === "error") {
+          if (ev.belirsiz) throw new UnconfirmedPrintStart(ev.message);
+          throw new Error(ev.message || "Baskı başlatılamadı");
+        }
+        if (ev.stage === "done") break akis;
+        else if (ev.stage === "warn") uyari = ev.message || null;
+        else if (ev.stage === "settle") {
+          // Önceki baskı az önce bitti: yazıcı toparlanıyor — sunucunun geri sayımı (60 sn'lik pencere).
+          const kalan = typeof ev.kalanSn === "number" ? Math.max(0, ev.kalanSn) : null;
+          onProgress({ stage: "settle", pct: kalan != null ? Math.round(((60 - Math.min(60, kalan)) / 60) * 100) : null, kalanSn: kalan, yeniden: null });
+        }
+        else if (ev.stage === "status" || ev.stage === "start" || ev.stage === "confirm" || ev.stage === "parts") ilerle(ev.stage, null);
+        else if (ev.stage === "download") ilerle("download", ev.pct ?? null); // R2 → sunucu (gerçek %)
+        else if (ev.stage === "pack") ilerle("pack", ev.pct ?? null); // U1: gönderim öncesi sıkıştırma
+        else ilerle("upload", ev.pct ?? null);
       }
-      if (ev.stage === "error") errMsg = ev.message || "Baskı başlatılamadı";
-      else if (ev.stage === "done") ok = true;
-      else if (ev.stage === "warn") uyari = ev.message || null;
-      else if (ev.stage === "settle") {
-        // Önceki baskı az önce bitti: yazıcı toparlanıyor — sunucunun geri sayımı (60 sn'lik pencere).
-        const kalan = typeof ev.kalanSn === "number" ? Math.max(0, ev.kalanSn) : null;
-        onProgress({ stage: "settle", pct: kalan != null ? Math.round(((60 - Math.min(60, kalan)) / 60) * 100) : null, kalanSn: kalan, yeniden: null });
-      }
-      else if (ev.stage === "status" || ev.stage === "start" || ev.stage === "confirm" || ev.stage === "parts") ilerle(ev.stage, null);
-      else if (ev.stage === "download") ilerle("download", ev.pct ?? null); // R2 → sunucu (gerçek %)
-      else if (ev.stage === "pack") ilerle("pack", ev.pct ?? null); // U1: gönderim öncesi sıkıştırma
-      else ilerle("upload", ev.pct ?? null);
     }
+  } finally {
+    reader.releaseLock();
   }
-  if (errMsg) throw new Error(errMsg);
-  if (!ok) throw new Error("Baskı başlatılamadı — tekrar dene");
   onProgress({ stage: "done", pct: 100, kalanSn: null });
   // Baskı başladı → arka planda görselleştirme varlıkları (inşa kareleri, md5 anahtarıyla) —
   // yazıcı kartındaki "canlı dolan model" bu baskıda ve sonrakilerde hazır olsun. Dinamik import:
   // three.js ancak burada (arka planda) yüklenir; baskı akışının kendisini asla etkilemez.
-  void import("@/lib/gcode-viz/viz-pipeline")
+  if (!opts.preparedToken) void import("@/lib/gcode-viz/viz-pipeline")
     .then((m) => m.ensureVizAssetsAfterPrint(fileId))
     .catch(() => { /* görselleştirme opsiyonel */ });
   return { uyari };
@@ -249,37 +264,20 @@ export function PrintProgress({ p }: { p: PrintProg }) {
   );
 }
 
-function hexToRgb(hex: string): [number, number, number] | null {
-  const m = /^#?([0-9a-fA-F]{6})$/.exec((hex || "").trim());
-  if (!m) return null;
-  const n = parseInt(m[1], 16);
-  return [(n >> 16) & 255, (n >> 8) & 255, n & 255];
-}
-/** Gözle uyumlu ağırlıklı renk mesafesi (düşük = benzer). */
-function colorDistance(a: string, b: string): number {
-  const ra = hexToRgb(a), rb = hexToRgb(b);
-  if (!ra || !rb) return Number.MAX_SAFE_INTEGER;
-  const rmean = (ra[0] + rb[0]) / 2;
-  const dr = ra[0] - rb[0], dg = ra[1] - rb[1], db = ra[2] - rb[2];
-  return Math.sqrt((2 + rmean / 256) * dr * dr + 4 * dg * dg + (2 + (255 - rmean) / 256) * db * db);
-}
-function nearestSlotId(hex: string, slots: PrinterSlot[]): number | null {
-  const usable = slots.filter((s) => !s.empty && hexToRgb(s.color));
-  if (!usable.length) return null;
-  let best = usable[0], bestD = colorDistance(hex, usable[0].color);
-  for (const s of usable) { const d = colorDistance(hex, s.color); if (d < bestD) { bestD = d; best = s; } }
-  return best.slot;
-}
-
-export function SlotStep({
-  printerId, model, isBambu, isSnapmaker, printing, progress, onBack, onClose, onConfirm,
-}: {
+type SlotProps = {
   printerId: string; model: PrintableModel; isBambu: boolean; isSnapmaker?: boolean; printing: boolean; progress: PrintProg | null;
   onBack: () => void; onClose: () => void;
   onConfirm: (opts: BaskiSecenekleri) => void;
-}) {
-  // Slotlar HER AÇILIŞTA makineden taze okunur + ekran açıkken 5sn'de bir yenilenir —
-  // makinede filament/renk değiştirirsen buradaki çipler de canlı güncellenir.
+};
+
+export function SlotStep(props: SlotProps) {
+  return <SlotForm key={JSON.stringify([props.printerId, props.model.fileId])} {...props} />;
+}
+
+function SlotForm({
+  printerId, model, isBambu, isSnapmaker, printing, progress, onBack, onClose, onConfirm,
+}: SlotProps) {
+  // Her açılışta mevcut makineyi doğrula. Aktarım başladığında ek yoklamaya gerek yok.
   const slotsQ = useQuery<{
     type: string; slots: PrinterSlot[]; fromSnapshot?: boolean; error?: string;
     /** Bambu: AMS takılı mı (false = yok → dış makara). Bilinmiyorsa gelmez. */
@@ -287,49 +285,56 @@ export function SlotStep({
     harici?: { renk: string; tip: string } | null;
   }>({
     queryKey: ["printer-slots", printerId],
-    queryFn: () => fetchJson(`/api/printers/${printerId}/slots`),
+    queryFn: ({ signal }) => fetchJson(`/api/printers/${encodeURIComponent(printerId)}/slots`, { signal }),
+    enabled: !printing,
     staleTime: 0,
+    retry: false,
     refetchOnMount: "always",
-    // Çevrimiçi: 5sn canlı yenileme (makinede renk değişince çipler güncellenir).
-    // Çevrimdışı (snapshot yanıtı): yazıcıyı boşuna hızlı yoklama — 30sn'de bir dene ki
-    // fişi geri takınca dialog açıkken kendiliğinden toparlansın (kurtarma kaçağı yok).
-    // Kullanıcı renk seçerken makinedeki filament değişmiyor; 5 sn'lik yoklama hem
-    // yazıcıyı hem veritabanı şeridini boşuna meşgul ediyordu.
-    refetchInterval: (q) => (q.state.data?.fromSnapshot ? 30_000 : 15_000),
+    refetchInterval: q => q.state.data?.fromSnapshot || q.state.status === "error" ? 30_000 : 15_000,
   });
+  const waitingForSlots = !slotsQ.isFetchedAfterMount && slotsQ.isFetching;
+  const unverified = slotsQ.isError || slotsQ.isPaused || !!slotsQ.data?.fromSnapshot;
   const colorsQ = useQuery<ColorInfo>({
-    queryKey: ["model-colors", model.fileId],
-    queryFn: () => fetchJson(`/api/models/${model.fileId}/colors`),
-    // Dosya renk analizi fileId başına DEĞİŞMEZ → süresiz taze + uzun süre bellekte tut
-    // (aynı modeli tekrar açınca renk analizi yeniden çekilmez/parse edilmez).
-    staleTime: Infinity,
+    queryKey: ["model-colors", model.fileId, model.sizeBytes],
+    queryFn: () => fetchJson(`/api/models/${encodeURIComponent(model.fileId)}/colors`),
+    // Bulut kesintisinde gelen boş yanıt bir sonraki açılışta yeniden denensin.
+    staleTime: q => q.state.data?.missing ? 0 : Infinity,
     gcTime: 24 * 60 * 60_000,
   });
-  const isLoading = slotsQ.isLoading || colorsQ.isLoading;
+  const isLoading = colorsQ.isLoading || (!colorsQ.data?.colors.length && colorsQ.isFetching);
   /**
    * DOSYANIN PARÇALARI — "bazı parçaları basma" seçimi. Dosya içeriğine bağlı → uzun süre taze.
    * Yalnız 2+ etiketli parça varsa satır görünür; okunamazsa sessizce gizlenir (baskıyı engellemez).
    */
   const partsQ = useQuery<{
-    parts: PartPolygon[]; neden?: string; frame: Cerceve | null;
+    parts: PartPolygon[]; neden?: string; unavailable?: boolean; frame: Cerceve | null;
+    canOptimize?: boolean;
     model3d: { fileId: string; cacheKey: string } | null;
   }>({
-    queryKey: ["model-parts", model.fileId, printerId],
-    queryFn: () => fetchJson(`/api/models/${model.fileId}/parts?printerId=${encodeURIComponent(printerId)}`),
-    staleTime: 30 * 60_000,
+    queryKey: ["model-parts", model.fileId, printerId, model.sizeBytes],
+    queryFn: () => fetchJson(`/api/models/${encodeURIComponent(model.fileId)}/parts?printerId=${encodeURIComponent(printerId)}`),
+    staleTime: q => q.state.data?.unavailable ? 0 : 30 * 60_000,
     gcTime: 60 * 60_000,
     retry: false,
   });
   const dosyaParcalari = partsQ.data?.parts ?? [];
   const parcaSecimi = dosyaParcalari.length >= 2;
   const [atlanacakParcalar, setAtlanacakParcalar] = useState<string[]>([]);
+  const [optimize, setOptimize] = useState(false);
+  const [prepared, setPrepared] = useState<{ key: string; preview: GcodePreview } | null>(null);
+  const selectionKey = JSON.stringify([model.fileId, printerId, atlanacakParcalar]);
+  const acceptPreview = useCallback((p: GcodePreview | null) => {
+    setPrepared(p ? { key: selectionKey, preview: p } : null);
+  }, [selectionKey]);
+  const canOptimize = (!!isSnapmaker || isBambu) && !!partsQ.data?.canOptimize && parcaSecimi;
+  const preview = optimize && canOptimize && prepared?.key === selectionKey ? prepared.preview : null;
   const [renkYuvasi, setRenkYuvasi] = useState<PrinterSlot | null>(null);
   const renkDuzenlenir = isBambu || !!isSnapmaker;
   const [parcaPenceresi, setParcaPenceresi] = useState(false);
 
   const slots = useMemo(() => slotsQ.data?.slots ?? [], [slotsQ.data]);
   // AMS TAKILI DEĞİL: yuva seçimi yok, baskı dış makaradan (bkz. core/printers/ams-karari).
-  const amsYok = isBambu && slotsQ.data?.amsVar === false;
+  const amsYok = isBambu && slotsQ.data?.amsVar === false && !unverified;
   const harici = slotsQ.data?.harici ?? null;
   // Slot okunamazsa numarayla yine de eşlemek için 4 jenerik slot
   const pickSlots: PrinterSlot[] = slots.length
@@ -345,54 +350,30 @@ export function SlotStep({
   const [manualCount, setManualCount] = useState(1);
   const [useAms, setUseAms] = useState(true);
   const [prefs, setPrefs] = useState<PrintPrefs>({ timelapse: false, bedLeveling: false, flowCali: false });
-  const [savedAssign, setSavedAssign] = useState<number[]>([]); // kullanıcının elle seçtiği slotlar
+  const [manual, setManual] = useState<SlotChoices>({});
 
   const printColors: FileColor[] = useMemo(
     () => (usingFile ? fileColors : Array.from({ length: manualCount }, (_, i) => ({ index: i, hex: "#9ca3af", type: "", grams: null }))),
     [usingFile, fileColors, manualCount]
   );
-  const amsHatasi = isBambu ? amsKarari(slotsQ.data?.amsVar, useAms, printColors.length).hata : null;
+  const colorCount = preview?.after.tools.length ?? printColors.length;
+  const ams = unverified ? amsKarari(null, useAms, colorCount) : amsKarari(slotsQ.data?.amsVar, useAms, colorCount);
+  const amsHatasi = isBambu ? ams.hata ??
+    (preview && colorCount > 1 && !useAms ? "Kalan renkler için çok renkli besleyiciyi aç." : null) : null;
 
-  // Otomatik eşleme.
-  // ⚠️ Snapmaker (tool-changer): kafa↔slot↔renk eşlemesi dilimleyicide (Orca) gcode'a GÖMÜLÜ.
-  //    Renge göre "en yakın yüklü slot"a remap YAPMA → yanlış kafaya gönderir, o kafa ısınmaz,
-  //    filament hareket etmez → "Filament Anomaly / runout" hatası. Varsayılan = IDENTITY
-  //    (dilimlendiği kafa). Kullanıcı isterse elle değiştirir.
-  //    Bambu (AMS, flush): her renk herhangi bir slottan beslenebilir → renge göre en yakın slot.
-  const defaultAssign = printColors.map((color, index) => {
-    if (!isBambu) return color.index; // Snapmaker: dilimlendiği gibi (identity)
-    const near = usingFile && slots.length ? nearestSlotId(color.hex, slots) : null;
-    return near != null ? near : (pickSlots[index % pickSlots.length]?.slot ?? index);
-  });
-  // İlk geçerli otomatik eşlemeyi state'e sabitle. Slotlar 5sn'de bir yenilense de seçim artık
-  // kendiliğinden değişmez; yalnız renk sayısı değişirse yeni şekil için tekrar seed edilir.
-  useEffect(() => {
-    if (isLoading) return;
-    const raf = requestAnimationFrame(() => {
-      setSavedAssign((current) =>
-        current.length === printColors.length && current.every((value) => value != null)
-          ? current
-          : defaultAssign
-      );
-    });
-    return () => cancelAnimationFrame(raf);
-    // Slot içeriği/refetch'i kullanıcı seçimini sıfırlamamalı; yalnız form şekli değişimi tetikler.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [isLoading, printColors.length]);
-  const savedAssignValid = savedAssign.length === printColors.length && savedAssign.every((value) => value != null);
-  const assign = !isLoading && !savedAssignValid ? defaultAssign : savedAssign;
-
-  const setOne = (i: number, slot: number) => setSavedAssign((current) => {
-    const next = current.length === printColors.length ? [...current] : [...assign];
-    next[i] = slot;
-    return next;
-  });
+  // Sadece elle seçilen satırları sakla. Eski ekrandaki otomatik eşlemeyi sabitleme.
+  const manualAms = isBambu && !amsYok && useAms && (unverified || !slots.length);
+  const rows = assignSlots(printColors, pickSlots, manual, isBambu, usingFile, manualAms);
+  const activeTools = preview?.after.tools;
+  const active = rows.filter((_, i) => !activeTools || activeTools.includes(printColors[i].index));
+  const activeHeads = active.map(row => row.slot);
+  const needsSlots = !isBambu || (!amsYok && useAms);
+  const changed = needsSlots && active.some(row => row.changed);
+  const emptyAms = isBambu && needsSlots && active.some(row => row.slot < 0);
+  const assignReady = !isLoading && !slotsQ.isFetching && !changed && !emptyAms;
   const setCount = (n: number) => setManualCount(Math.max(1, Math.min(4, n)));
-
-  // Atamalar dolmadan başlatma (eski `?? 0` sessizce kafa/slot 1'e düşüyordu); tool-changer'da
-  // (Snapmaker) iki rengi AYNI kafaya atamak her zaman yanlış → engelle.
-  const assignReady = assign.length === printColors.length && assign.every((v) => v != null);
-  const dupHeads = !!isSnapmaker && printColors.length > 1 && assignReady && new Set(assign).size !== assign.length;
+  const missingTool = activeTools?.some((tool) => !fileColors.some((c) => c.index === tool));
+  const dupHeads = !!isSnapmaker && assignReady && new Set(activeHeads).size !== activeHeads.length;
   /**
    * GEÇERSİZ KAFA — yazıcıda olmayan bir kafaya atama.
    *
@@ -402,21 +383,28 @@ export function SlotStep({
    * renk yanlış kafadan basılıyordu). Artık tablo eksiksiz gönderildiği için geçersiz hedefi
    * başlamadan durduruyoruz — yanlış renkle basmaktansa kullanıcıdan seçim istemek doğru.
    */
-  const headIds = slots.map((s) => s.slot);
-  const invalidHeads =
-    !!isSnapmaker && assignReady && headIds.length > 0 && assign.some((v) => !headIds.includes(v as number));
+  const invalidHeads = !!isSnapmaker && assignReady && activeHeads.some(v => !pickSlots.some(slot => slot.slot === v));
+  const invalidParts = atlanacakParcalar.length > 0 && (!parcaSecimi ||
+    atlanacakParcalar.length >= dosyaParcalari.length ||
+    atlanacakParcalar.some(name => !dosyaParcalari.some(part => part.name === name)));
+  const selectionBlocked = invalidParts || (optimize && (!preview || !!missingTool || !atlanacakParcalar.length));
 
+  const blocked = printing || selectionBlocked || !assignReady || dupHeads || invalidHeads ||
+    !!amsHatasi || (rawGcodeBambu && printColors.length > 1);
   const start = () => {
+    if (blocked) return;
     const skipParts = parcaSecimi && atlanacakParcalar.length ? atlanacakParcalar : undefined;
     // ams_mapping: dilimleyici filament index'ine göre yerleştir, boşlukları -1 ile doldur
     const maxIdx = printColors.reduce((m, c) => Math.max(m, c.index), 0);
     const map = Array.from({ length: maxIdx + 1 }, () => -1);
-    printColors.forEach((c, i) => { map[c.index] = assign[i] ?? 0; });
+    printColors.forEach((c, i) => {
+      if (!activeTools || activeTools.includes(c.index)) map[c.index] = rows[i].slot;
+    });
     if (isBambu) {
-      const { useAms: amsIle } = amsKarari(slotsQ.data?.amsVar, useAms, printColors.length);
-      onConfirm(amsIle ? { useAms: true, amsMapping: map, prefs, skipParts } : { useAms: false, prefs, skipParts });
+      const { useAms: amsIle } = ams;
+      onConfirm({ useAms: !!amsIle, amsMapping: amsIle ? map : undefined, prefs, skipParts, preparedToken: preview?.token });
     }
-    else onConfirm({ amsMapping: map, prefs, skipParts }); // Snapmaker: kafa eşlemesi → route'ta gcode tool remap
+    else onConfirm({ amsMapping: map, prefs, skipParts, preparedToken: preview?.token });
   };
 
   return (
@@ -425,7 +413,9 @@ export function SlotStep({
         <DialogHeader>
           <DialogTitle className="flex items-center gap-2"><Layers className="h-4 w-4 text-primary" /> Renk Eşleme — {model.productName}</DialogTitle>
           <p className="text-xs text-muted-foreground mt-1">
-            {amsYok
+            {waitingForSlots
+              ? "Baskı ayarlarını filamentler okunurken düzenleyebilirsin."
+              : amsYok
               ? "Yazıcıda AMS takılı değil — baskı dıştaki makaradan yapılır."
               : isBambu
               ? "Renkler baskı dosyasından okundu. Her renk için hangi makarayı kullanacağını seç."
@@ -434,18 +424,30 @@ export function SlotStep({
         </DialogHeader>
 
         {/* NE BASIYORUM: büyük görsel, süre, gramaj, renkler — başlatmadan önceki son bakış. */}
-        <ParcaOzetKarti
+        {preview ? <SelectionSummary preview={preview} original={dosyaParcalari} frame={partsQ.data?.frame} bambu={isBambu} /> : <ParcaOzetKarti
           p={parcaBilgisi(model)}
           urunAdi={model.productId === "__custom__" ? null : model.productName}
           urunGorseli={model.imageUrl?.startsWith("data:") ? null : model.imageUrl}
           renkler={fileColors.map((c) => c.hex)}
-        />
+        />}
 
         {isLoading ? (
           <div className="py-10 text-center text-muted-foreground"><Loader2 className="h-4 w-4 mx-auto animate-spin" /></div>
         ) : (
           <div className="flex-1 overflow-y-auto -mx-1 px-1 space-y-3">
-            {amsYok ? (
+            {unverified && !waitingForSlots && (
+              <div role="status" className="flex items-center gap-2 text-xs text-amber-500">
+                <AlertTriangle className="h-4 w-4 shrink-0" />
+                <span>{slots.length ? "Son bilinen renkler gösteriliyor. Baskıdan önce filamentleri kontrol et." : "Yazıcıdan güncel renkler alınamadı."}</span>
+                <Button variant="outline" size="sm" disabled={slotsQ.isFetching || printing}
+                  onClick={() => void slotsQ.refetch()}>Yenile</Button>
+              </div>
+            )}
+            {waitingForSlots ? (
+              <div role="status" className="flex items-center gap-2 text-xs text-muted-foreground">
+                <Loader2 className="h-4 w-4 animate-spin" />Yazıcıdaki filamentler okunuyor…
+              </div>
+            ) : amsYok ? (
               <div className="flex items-center gap-2 text-[11px] text-muted-foreground motion-safe:animate-in motion-safe:fade-in duration-300">
                 <span className="inline-flex items-center gap-1.5 rounded-md border px-2 py-1 text-foreground">
                   <span className="h-4 w-4 rounded-full border border-black/20 shrink-0" style={{ background: harici?.renk ?? "#9ca3af" }} />
@@ -455,11 +457,11 @@ export function SlotStep({
             ) : slots.length > 0 ? (
               <div>
                 <p className="text-[11px] text-muted-foreground mb-1.5">
-                  {renkDuzenlenir ? "Yazıcıdaki renkler — değiştirmek için üstüne tıkla" : "Yazıcıdaki renkler — değiştirmek için yazıcı ekranını kullan"}
+                  {unverified ? "Son bilinen renkler" : renkDuzenlenir ? "Yazıcıdaki renkler — değiştirmek için üstüne tıkla" : "Yazıcıdaki renkler — değiştirmek için yazıcı ekranını kullan"}
                 </p>
                 <div className="flex flex-wrap gap-1.5">
                   {slots.map((s) => {
-                    const tiklanir = renkDuzenlenir && !s.empty && !printing;
+                    const tiklanir = renkDuzenlenir && !s.empty && !printing && !unverified;
                     return (
                       <button
                         key={s.slot}
@@ -506,24 +508,27 @@ export function SlotStep({
             <div className="space-y-1.5">
               {usingFile && (
                 <p className="text-[11px] text-muted-foreground truncate">
-                  Baskıda <b>{printColors.length}</b> renk · <span className="font-mono">{colorsQ.data?.originalName}</span>
+                  Baskıda <b>{activeTools?.length ?? printColors.length}</b> renk · <span className="font-mono">{colorsQ.data?.originalName}</span>
                 </p>
               )}
               {printColors.map((c, i) => {
-                const chosen = assign[i];
+                if (activeTools && !activeTools.includes(c.index)) return null;
+                const { slot: chosen, changed: needsReview } = rows[i];
                 return (
                   <div key={i} className="flex items-center gap-2.5 rounded-lg border p-2">
                     <div className="flex items-center gap-2 w-[124px] shrink-0">
                       <span className="h-7 w-7 rounded-md border shadow-inner shrink-0" style={{ background: c.hex }} />
                       <div className="min-w-0">
-                        <p className="text-xs font-medium truncate">Renk {i + 1}</p>
+                        <p className="text-xs font-medium truncate">{preview ? `Kanal ${c.index + 1}` : `Renk ${i + 1}`}</p>
                         <p className="text-[10px] text-muted-foreground truncate font-mono">
-                          {(c.type ? `${c.type} ` : "") + (usingFile ? c.hex : "")}{c.grams != null ? ` · ${c.grams}g` : ""}
+                          {(c.type ? `${c.type} ` : "") + (usingFile ? c.hex : "")}{!preview && c.grams != null ? ` · ${c.grams}g` : ""}
                         </p>
                       </div>
                     </div>
                     <ArrowRight className="h-3.5 w-3.5 text-muted-foreground shrink-0" />
-                    {amsYok ? (
+                    {waitingForSlots ? (
+                      <div className="h-6 w-28 rounded bg-muted animate-pulse" />
+                    ) : amsYok ? (
                       <span className="inline-flex items-center gap-1.5 rounded-md border px-2 py-1 text-[11px]">
                         <span className="h-3 w-3 rounded-full border border-black/10" style={{ background: harici?.renk ?? "#9ca3af" }} />
                         Dış makara
@@ -531,13 +536,15 @@ export function SlotStep({
                     ) : (
                     <div className="flex gap-1.5 flex-wrap flex-1">
                       {pickSlots.map((s) => {
-                        const sel = chosen === s.slot;
+                        const sel = chosen === s.slot && !needsReview;
                         return (
                           <button
                             key={s.slot}
-                            onClick={() => setOne(i, s.slot)}
+                            aria-pressed={sel}
+                            disabled={printing || (isBambu && !!s.empty && !unverified)}
+                            onClick={() => setManual(prev => ({ ...prev, [c.index]: slotChoice(s) }))}
                             title={`${isBambu ? "Makara" : "Kafa"} ${s.slot + 1}${s.type ? ` · ${s.type}` : ""}`}
-                            className={cn("flex items-center gap-1 rounded-md border px-2 py-1 text-[11px] transition-colors", sel ? "border-primary bg-primary/10 ring-1 ring-primary/30" : "border-border hover:bg-muted")}
+                            className={cn("flex items-center gap-1 rounded-md border px-2 py-1 text-[11px] transition-colors disabled:opacity-50", sel ? "border-primary bg-primary/10 ring-1 ring-primary/30" : "border-border hover:bg-muted")}
                           >
                             <span className="font-bold tabular-nums">{s.slot + 1}</span>
                             <span className="h-3 w-3 rounded-full border border-black/10" style={{ background: s.color }} />
@@ -589,7 +596,7 @@ export function SlotStep({
                     {atlanacakParcalar.length ? (
                       <>
                         <span className="font-semibold tabular-nums">{dosyaParcalari.length - atlanacakParcalar.length}</span>
-                        <span className="text-muted-foreground tabular-nums"> / {dosyaParcalari.length} parça basılacak</span>
+                        <span className="text-muted-foreground tabular-nums"> / {dosyaParcalari.length} parça seçildi</span>
                       </>
                     ) : (
                       <span>
@@ -602,6 +609,24 @@ export function SlotStep({
                     Seç <ChevronRight className="h-3.5 w-3.5 transition-transform group-hover:translate-x-0.5" />
                   </span>
                 </button>
+                {canOptimize && atlanacakParcalar.length > 0 && (
+                  <label className="flex items-center gap-2 py-1 text-xs font-medium cursor-pointer">
+                    <input type="checkbox" checked={optimize} disabled={printing}
+                      onChange={(e) => { setPrepared(null); setOptimize(e.target.checked); }} />
+                    Kayıtlı G-code’da gereksiz hareketleri azalt{isBambu && " (deneysel)"}
+                  </label>
+                )}
+                {optimize && canOptimize && (
+                  <SelectionGcode key={selectionKey} fileId={model.fileId} printerId={printerId} bambu={isBambu}
+                    skip={atlanacakParcalar} printing={printing}
+                    preview={preview} onPreview={acceptPreview} />
+                )}
+                {atlanacakParcalar.length > 0 && !optimize && (
+                  <p className="text-[11px] text-muted-foreground">
+                    Atlanan parçalara ait hareketler{isSnapmaker ? " ve kafa değişimleri" : isBambu ? " ve AMS geçişleri" : ""} sürebilir.
+                    {canOptimize && "Seçimin etkisini görmek için optimizasyonu aç."}
+                  </p>
+                )}
               </div>
             )}
 
@@ -640,10 +665,20 @@ export function SlotStep({
         {amsHatasi && (
           <p className="text-[11px] text-destructive flex items-start gap-1.5 motion-safe:animate-in motion-safe:fade-in duration-300">
             <AlertTriangle className="h-3.5 w-3.5 mt-px shrink-0" />
-            {AMS_YOK_COK_RENK}
+            {amsHatasi}
           </p>
         )}
 
+        {changed && (
+          <p role="alert" className="text-[11px] text-amber-500">
+            Elle seçtiğin yuvadaki filament değişti. İşaretsiz renk için yuvayı tekrar seç.
+          </p>
+        )}
+        {emptyAms && !waitingForSlots && (
+          <p role="alert" className="text-[11px] text-destructive">{manualAms
+            ? "Güncel AMS bilgisi alınamadı. Her renk için makara numarasını elle seç."
+            : "AMS’te dolu makara görünmüyor. Yüklü makaraları kontrol et."}</p>
+        )}
         {dupHeads && (
           <p className="text-[11px] text-destructive flex items-start gap-1.5">
             <AlertTriangle className="h-3.5 w-3.5 mt-px shrink-0" />
@@ -658,6 +693,11 @@ export function SlotStep({
           </p>
         )}
 
+        {(invalidParts || missingTool || (optimize && !canOptimize)) && (
+          <p className="text-[11px] text-destructive" role="alert">
+            Seçilen dosyanın renkleri veya parçaları doğrulanamadı. Dosyayı tekrar aç.
+          </p>
+        )}
         {progress && <div className="mt-1"><PrintProgress p={progress} /></div>}
 
         {renkYuvasi && (
@@ -677,15 +717,23 @@ export function SlotStep({
             model3d={partsQ.data?.model3d ?? null}
             secilenler={atlanacakParcalar}
             toolColors={fileColors.map((c) => c.hex)}
-            onKaydet={(liste) => { setAtlanacakParcalar(liste); setParcaPenceresi(false); }}
+            onKaydet={(liste) => {
+              setOptimize(canOptimize && liste.length > 0 && (!isBambu || optimize));
+              if (JSON.stringify(liste) !== JSON.stringify(atlanacakParcalar)) {
+                setPrepared(null);
+                setAtlanacakParcalar(liste);
+              }
+              setParcaPenceresi(false);
+            }}
             onClose={() => setParcaPenceresi(false)}
           />
         )}
 
         <DialogFooter>
           <Button variant="ghost" onClick={onBack} disabled={printing}>Geri</Button>
-          <Button disabled={printing || !assignReady || dupHeads || invalidHeads || !!amsHatasi || (rawGcodeBambu && printColors.length > 1)} onClick={start}>
-            {printing ? <><Loader2 className="h-4 w-4 mr-1.5 animate-spin" />Gönderiliyor…</> : <><Play className="h-4 w-4 mr-1.5" />Bas ({printColors.length} renk)</>}
+          <Button disabled={blocked} onClick={start}>
+            {printing ? <><Loader2 className="h-4 w-4 mr-1.5 animate-spin" />Gönderiliyor…</> :
+              <><Play className="h-4 w-4 mr-1.5" />{optimize ? "Seçilenleri bas" : `Bas (${printColors.length} renk)`}</>}
           </Button>
         </DialogFooter>
       </DialogContent>

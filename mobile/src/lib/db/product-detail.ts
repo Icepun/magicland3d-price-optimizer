@@ -1,4 +1,5 @@
 import { batch, query } from "@/lib/turso";
+import { maliyetDurumu, type MaliyetDurumu, type MaliyetAlanlari } from "@core/cost-snapshot";
 import type { Platform } from "@/lib/platforms";
 
 export interface ProductCostRow {
@@ -58,6 +59,7 @@ export interface ProductDetail {
 }
 
 export interface VariantMember {
+  maliyet: MaliyetDurumu;
   id: string;
   name: string;
   variantLabel: string | null;
@@ -125,11 +127,26 @@ export async function getVariantGroup(groupId: string): Promise<VariantGroupInfo
     [groupId]
   ).catch(() => [] as { id: string; name: string }[]);
   if (!g.length) return null;
-  const members = await query<VariantMember>(
-    `SELECT id, name, variantLabel, imageUrl, stock, currentSalePrice
-       FROM Product WHERE variantGroupId = ?
-      ORDER BY variantLabel COLLATE NOCASE, name COLLATE NOCASE`,
+  type Uye = Omit<VariantMember, "maliyet"> & { desi: number | null } &
+    Omit<MaliyetAlanlari, "tapeUsed"> & { tapeUsed: number | null };
+  const oku = (ek: boolean) => query<Uye>(
+    `SELECT p.id, p.name, p.variantLabel, p.imageUrl, p.stock, p.currentSalePrice, p.desi,
+            c.costMode, c.manualCost, c.filamentTypeId, c.filamentWeight, c.printTimeHours,
+            c.wasteRate, c.packagingOptionId, c.nylonLevel, c.tapeUsed,
+            ${ek ? "c.ekFilamentlerJson" : "NULL AS ekFilamentlerJson"}
+       FROM Product p LEFT JOIN ProductCost c ON c.productId = p.id
+      WHERE p.variantGroupId = ?
+      ORDER BY p.variantLabel COLLATE NOCASE, p.name COLLATE NOCASE`,
     [groupId]
   );
+  const rows = await oku(true).catch(error => {
+    if (!/no such column.*ekFilamentlerJson/i.test(String(error))) throw error;
+    return oku(false);
+  });
+  const members = rows.map(row => {
+    const { id, name, variantLabel, imageUrl, stock, currentSalePrice, desi } = row;
+    return { id, name, variantLabel, imageUrl, stock, currentSalePrice,
+      maliyet: maliyetDurumu({ id, desi, cost: row.costMode == null ? null : row }) };
+  });
   return { id: g[0].id, name: g[0].name, members };
 }

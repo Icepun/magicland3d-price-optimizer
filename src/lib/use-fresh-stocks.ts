@@ -32,23 +32,52 @@ export function useFreshStocks(baslangic: number | undefined, yeniListe?: number
   const hazir = !!baslangic;
   useEffect(() => {
     if (!hazir) return;
-    let son = 0;
-    const tazele = () => {
-      const simdi = Date.now();
-      const bas = baslangicRef.current;
-      if (!bas || simdi - son < EN_SIK_MS) return;
-      son = simdi;
-      void refreshChangedStocks(qc, bas);
-    };
-    tazele();
-    const gorunurOldu = () => {
-      if (!pencereGizliMi()) tazele();
-    };
-    window.addEventListener("focus", tazele);
-    const aboneligiBirak = gizlilikAbone(gorunurOldu);
-    return () => {
-      window.removeEventListener("focus", tazele);
-      aboneligiBirak();
-    };
+    return stokOkumalariniIzle(() => refreshChangedStocks(qc, baslangicRef.current!));
   }, [qc, hazir, yeniListe]);
+}
+
+/** Kesinti devam eden okumayı da etkileyebilir. Bağlantı geri geldiğinde en fazla
+ * bir takip okuması yap. Gizli pencere ve beş saniye kuralı bu olayda da geçerli. */
+export function stokOkumalariniIzle(oku: () => Promise<number>): () => void {
+  let son = -Infinity;
+  let suruyor = false;
+  let bekleyen = false;
+  let kapandi = false;
+  let sayac: ReturnType<typeof setTimeout> | undefined;
+
+  const tazele = () => {
+    if (kapandi || suruyor || pencereGizliMi()) return;
+    const kalan = son + EN_SIK_MS - Date.now();
+    if (kalan > 0 && kalan <= EN_SIK_MS) {
+      if (bekleyen && !sayac) {
+        sayac = setTimeout(() => {
+          sayac = undefined;
+          tazele();
+        }, kalan);
+      }
+      return;
+    }
+    son = Date.now();
+    bekleyen = false;
+    suruyor = true;
+    void oku().finally(() => {
+      suruyor = false;
+      if (bekleyen) tazele();
+    });
+  };
+  const baglandi = () => {
+    bekleyen = true;
+    tazele();
+  };
+  tazele();
+  window.addEventListener("focus", tazele);
+  window.addEventListener("online", baglandi);
+  const birak = gizlilikAbone(tazele);
+  return () => {
+    kapandi = true;
+    clearTimeout(sayac);
+    window.removeEventListener("focus", tazele);
+    window.removeEventListener("online", baglandi);
+    birak();
+  };
 }

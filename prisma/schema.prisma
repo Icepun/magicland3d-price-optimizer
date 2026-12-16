@@ -51,6 +51,20 @@ model Product {
   variantGroup    VariantGroup? @relation(fields: [variantGroupId], references: [id], onDelete: SetNull)
 
   @@index([variantGroupId])
+  @@index([sku])
+  @@index([name])
+}
+
+// Stok isteği tekrar iletilirse aynı fark ikinci kez uygulanmasın.
+model StockOperation {
+  id          String  @id
+  productId   String
+  kind        String
+  amount      Int
+  applied     Boolean @default(false)
+  createdAtMs Float
+
+  @@index([createdAtMs])
 }
 
 /**
@@ -109,6 +123,8 @@ model Listing {
   @@unique([productId, platform])
   @@index([platform, isActive])
   @@index([externalId])
+  @@index([externalSku])
+  @@index([barcode])
 }
 
 /**
@@ -858,15 +874,18 @@ model PrinterCamera {
 model PrintCommand {
   id              String    @id @default(cuid())
   printerConfigId String
-  /** start | pause | resume | cancel */
+  /** start | pause | resume | cancel | exclude */
   action          String
   /** start için: basılacak model dosyası (ProductModelFile.id). */
   modelFileId     String?
-  /** exclude için: iptal edilecek parçanın yazıcıdaki adı (Klipper nesne adı / Bambu identify_id). */
+  /** Parça iptalinde seçilen nesne, diğer baskı kontrollerinde hedef iş kimliği. */
   param           String?
-  /** pending | done | error */
+  /** pending | running | done | error */
   status          String    @default("pending")
   error           String?
+  /** Yalnız sahiplenen masaüstü sonucu yazabilir. Süre dolarsa komut tekrar yürütülmez. */
+  claimToken      String?
+  leaseUntilMs    Float?
   /** Komutu gönderen ("mobile" vb.). */
   source          String?
   createdAt       DateTime  @default(now())

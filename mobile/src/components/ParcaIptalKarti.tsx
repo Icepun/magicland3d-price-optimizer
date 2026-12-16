@@ -17,6 +17,7 @@ import { color, radius, space } from "@/theme/tokens";
  * iptal edilen parçayı basmaya devam ederse parça "atlanmadı" olur (kırmızı).
  */
 export function ParcaIptalKarti({
+  bambu,
   parcalar,
   iptaller,
   bekleyenler = BOS,
@@ -25,6 +26,7 @@ export function ParcaIptalKarti({
   mesgul,
   onIptal,
 }: {
+  bambu: boolean;
   parcalar: YaziciParca[];
   iptaller: string[];
   /** Yazıcı basmaya geçince iptal edilecek parçalar. */
@@ -61,7 +63,9 @@ export function ParcaIptalKarti({
     if (!seciliParca || sonParca) return;
     Alert.alert(
       `${seciliParca.no}. parça iptal edilsin mi?`,
-      "Bu parça yarım kalacak, diğerleri basılmaya devam edecek.",
+      bambu
+        ? "Parça yarım kalacak. İptal geri alınamaz. Atlama gecikebilir ve AMS geçişleri sürebilir."
+        : "Parça yarım kalacak. Planlanmış hareketler ve kafa değişimleri sürebilir. Kalan süre baskı ilerledikçe güncellenir.",
       [
         { text: "Vazgeç", style: "cancel" },
         {
@@ -164,14 +168,14 @@ export function ParcaIptalKarti({
       {atlanmayanNo ? (
         <FadeInView>
           <Txt v="small" tone="bad">
-            {atlanmayanNo} parça atlanmadı. Yazıcı basmaya devam ediyor; bu baskıda yeniden iptal edilemez.
+            {atlanmayanNo} parçanın iptalini kontrol et. Yazıcı basmaya devam ediyor olabilir.
           </Txt>
         </FadeInView>
       ) : null}
       {bekleyenNo ? (
         <FadeInView>
           <Txt v="small" tone="warn">
-            {bekleyenNo} parça, yazıcı basmaya geçince iptal edilecek.
+            {bekleyenNo} parça için yazıcının onayı bekleniyor.
           </Txt>
         </FadeInView>
       ) : null}

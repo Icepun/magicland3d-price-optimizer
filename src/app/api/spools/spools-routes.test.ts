@@ -102,6 +102,13 @@ describe("makara tüketim geçmişi ucu", () => {
     expect(third.nextCursor).toBeNull();
   });
 
+  it("kesirli küçük sınırda boş sayfanın imlecini okumaya çalışmaz", async () => {
+    const spool = await seedSpool([1, 2]);
+    const result = await readUsage(spool.id, "?limit=0.5");
+    expect(result.items).toHaveLength(1);
+    expect(result.nextCursor).toBe(result.items[0].id);
+  });
+
   it("yalnız kendi makarasının kayıtlarını döndürür", async () => {
     const mine = await seedSpool([1, 2, 3]);
     await seedSpool([1, 2, 3]);

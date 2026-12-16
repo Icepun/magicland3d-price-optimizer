@@ -10,7 +10,8 @@
  * dize içindeki geçersiz SQL tsc/eslint/derlemenin üçünden de kaçıp uygulamayı 205 saniye
  * açtırmamıştı.
  */
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { NextRequest } from "next/server";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -216,6 +217,23 @@ describe("readFinanceRecalcReadiness (gerçek libSQL)", () => {
     expect(summary.recalculableOrders).toBe(1); // rd-1
     expect(summary.blockedOrders).toBe(2); // rd-2, rd-4
     expect(summary.blockedReasons["no-item-history"]).toBe(2);
+  });
+
+  it("aylık rapor, kalem geçmişi ve eski hesap sayıları için bağımsız sorguyla aynı sonucu verir", async () => {
+    const { GET } = await import("@/app/api/finance/monthly/route");
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      vi.setSystemTime(new Date("2026-08-18T10:00:00Z"));
+      const response = await GET(new NextRequest("http://localhost/api/finance/monthly?months=2&fresh=1"));
+      expect(response.status).toBe(200);
+      const report = await response.json();
+      expect(report.recalcReadiness).toEqual(await readReadiness({
+        since: new Date("2026-06-30T21:00:00Z"),
+      }));
+      expect(report.months.map((m: { outdatedOrders: number }) => m.outdatedOrders)).toEqual([2, 1]);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("epoch-ms tamsayı olarak yazılmış satırı da doğru aya koyar", async () => {

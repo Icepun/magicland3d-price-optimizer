@@ -246,9 +246,13 @@ function CostEditorImpl({
   packagingSettings,
   globalSettings,
   savePending,
+  conflict,
+  onReload,
+  reloading,
   variantCount,
   applyPending,
   onApply,
+  onEdit,
   onChange,
   onFlush,
 }: {
@@ -258,9 +262,14 @@ function CostEditorImpl({
   packagingSettings: PackagingSettings;
   globalSettings: Record<string, string>;
   savePending: boolean;
+  conflict: string;
+  onReload: () => void;
+  reloading: boolean;
   variantCount: number;
   applyPending: boolean;
-  onApply: () => void;
+  onApply: (values: CostValues) => void;
+  /** İlk tuş ile önizleme arasındaki yerel değişikliği de tazelemeden korur. */
+  onEdit: () => void;
   onChange: (v: CostValues) => void;
   /** Form sökülürken (varyant değişimi / sayfadan çıkış) bekleyen kaydı hemen yazdırır. */
   onFlush: (productId: string, v: CostValues) => void;
@@ -285,6 +294,7 @@ function CostEditorImpl({
   const touchedRef = useRef(false);
   const touch = () => {
     touchedRef.current = true;
+    onEdit();
   };
 
   // ── Canlı maliyet (local, anında) ──
@@ -404,7 +414,9 @@ function CostEditorImpl({
 
   // Başlıktaki tek satırlık durum — üç ayrı yerde tekrarlanan uyarıların yerini alır ve
   // toplam rakamla birlikte kart boyunca ekranda kalır.
-  const durum = hasFieldError
+  const durum = conflict
+    ? { metin: "Kaydedilmedi", renk: "text-amber-400" }
+    : hasFieldError
     ? { metin: "Kırmızı alanı düzelt", renk: "text-rose-400" }
     : !productionKnown
       ? { metin: "Filament ve ağırlık gir", renk: "text-[#A9AEFF]" }
@@ -442,6 +454,14 @@ function CostEditorImpl({
             <p className={cn("mt-1.5 text-[10px] leading-none", durum.renk)}>{durum.metin}</p>
           </div>
         </div>
+        {conflict && (
+          <div role="alert" className="mt-3 space-y-2 text-sm text-amber-500">
+            <p>{conflict} Otomatik kayıt durdu.</p>
+            <Button type="button" size="sm" variant="outline" onClick={onReload} disabled={reloading || savePending || applyPending}>
+              Taslağı bırak ve güncel veriyi yükle
+            </Button>
+          </div>
+        )}
       </CardHeader>
       <CardContent className="space-y-4">
         <Bolum baslik="3D BASKI" gecikmeMs={40}>
@@ -701,8 +721,8 @@ function CostEditorImpl({
             size="sm"
             variant="outline"
             className="w-full transition-transform active:scale-[0.99]"
-            onClick={onApply}
-            disabled={applyPending}
+            onClick={() => onApply(values)}
+            disabled={!!conflict || applyPending || hasFieldError}
             title="Bu maliyeti gruptaki tüm varyantlara yazar"
           >
             {applyPending ? "Uygulanıyor…" : `Tüm varyantlara uygula (${variantCount})`}

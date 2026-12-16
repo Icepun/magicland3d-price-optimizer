@@ -115,7 +115,8 @@ export function reklamOraniIcin(
    * birbirini kapatıyor) toplama çift sayıma yol açmaz.
    */
   let toplam = 0;
-  for (const anahtar of [TUM_PLATFORMLAR, platform]) {
+  const anahtarlar = platform === TUM_PLATFORMLAR ? [TUM_PLATFORMLAR] : [TUM_PLATFORMLAR, platform];
+  for (const anahtar of anahtarlar) {
     const butce = gecerliButce(butceler, anahtar, anMs);
     const oran = butce?.oran;
     if (Number.isFinite(oran) && oran != null && oran > 0) toplam += oran;
@@ -146,6 +147,17 @@ export interface DonemliButce {
   isActive?: boolean;
   /** Bu DÖNEMİN kendi cirosundan hesaplanmış oranı — servis doldurur. */
   oran?: number;
+}
+
+/** Mobilde SQLite 0/1, masaüstünde boolean gelir. Başlangıç ve bitiş dahildir. */
+export function reklamDonemDurumu(
+  b: Pick<DonemliButce, "validFrom" | "validTo"> & { isActive: boolean | number },
+  anMs: number
+): "aktif" | "planli" | "kapali" {
+  const bas = msDeger(b.validFrom);
+  const bit = msDeger(b.validTo);
+  if (!b.isActive || bas == null || (bit != null && (bit < anMs || bit < bas))) return "kapali";
+  return bas > anMs ? "planli" : "aktif";
 }
 
 function msDeger(deger: DonemliButce["validFrom"]): number | null {

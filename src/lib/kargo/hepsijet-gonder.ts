@@ -207,6 +207,7 @@ async function kilitliAc(girdi: KargoOlusturGirdisi): Promise<KargoOlusturSonucu
     siparisinAcikGonderisi(PLATFORM, girdi.siparisId),
   ]);
   if (!hesap) throw new KullaniciHatasi("Önce Entegrasyonlar → HepsiJet'te gönderici bilgilerini gir.");
+  if (acik?.status === "dogrulama") throw new KargoDogrulamaGerekli(acik.barcode);
   if (acik) throw new KullaniciHatasi("Bu siparişin kargosu zaten oluşturuldu.");
   if (bilgi.iptal) throw new KullaniciHatasi("Sipariş iptal edilmiş.");
   const iller = await hepsijetIlleri(hj, ortam);
@@ -220,22 +221,12 @@ async function kilitliAc(girdi: KargoOlusturGirdisi): Promise<KargoOlusturSonucu
     icerik: icerikCikar(bilgi),
   });
 
-  let yanit: { durum: number; govde: unknown };
-  try {
-    yanit = await hj.gonderiOlustur(govde);
-  } catch (hata) {
-    // Belirsiz (zaman aşımı / bağlantı koptu): gönderi HepsiJet'te açılmış olabilir → yarım kayıt
-    // kalmasın diye silmeyi dene (yoksa HepsiJet "bulunamadı" der, zararsız).
-    await hj.gonderiSil(barkod).catch(() => {});
-    throw hata instanceof HepsijetHatasi ? new KullaniciHatasi(hata.message) : new KullaniciHatasi("HepsiJet'e ulaşılamadı. Tekrar dene.");
-  }
-  const sonuc = hepsijetSonucu(yanit);
-  if (!sonuc.ok) throw new KullaniciHatasi(sonuc.mesaj);
-
-  const zpl = zplBul(yanit.govde);
-  if (zpl) kopyaKaydet(barkod, [zpl]);
+  // Barkodu istekten önce kaydet. Uygulama kapanırsa diğer cihaz da bu kaydı görür.
+  await hj.oturumuHazirla().catch((e) => {
+    throw new KullaniciHatasi(e instanceof HepsijetHatasi ? e.message : "HepsiJet oturumu açılamadı.");
+  });
   const simdi = Date.now();
-  const satir = await remotePrisma.cargoShipment.create({
+  const kayit = await remotePrisma.cargoShipment.create({
     data: {
       id: `cs_${randomUUID().replace(/-/g, "")}`,
       platform: PLATFORM,
@@ -245,15 +236,80 @@ async function kilitliAc(girdi: KargoOlusturGirdisi): Promise<KargoOlusturSonucu
       environment: ortam,
       kind: "STD",
       barcode: barkod,
-      status: "olusturuldu",
+      status: "dogrulama",
       createdAtMs: simdi,
       updatedAtMs: simdi,
     },
   });
+
+  const yanit = await hj.gonderiOlustur(govde).catch(() => {
+    throw new KargoDogrulamaGerekli(barkod);
+  });
+  const sonuc = hepsijetSonucu(yanit);
+  if (!sonuc.ok) {
+    const durum = (yanit.govde as { status?: unknown } | null)?.status;
+    // Yalnız açık ret yeniden denemeye izin verir. Zaman aşımı, 5xx,
+    // çakışma veya bozuk yanıt gönderinin açılmadığını kanıtlamaz.
+    if (yanit.durum < 200 || yanit.durum >= 500 || [408, 409, 429].includes(yanit.durum) ||
+        !/^(FAIL|ERROR)$/i.test(String(durum))) throw new KargoDogrulamaGerekli(barkod);
+    await remotePrisma.cargoShipment.deleteMany({ where: { id: kayit.id, status: "dogrulama" } });
+    throw new KullaniciHatasi(sonuc.mesaj);
+  }
+  const zpl = zplBul(yanit.govde);
+  const satir = await barkoduOnayla(barkod, zpl);
   console.info(`[kargo] HepsiJet gönderisi açıldı: ${bilgi.ad} → ${barkod} (${ortam})`);
   // Otomatik kargonun "onayın gerekiyor" uyarısı (varsa) artık geçersiz.
   await onayiKapat(satir.externalOrderId);
   return { gonderi: gonderiOzeti(satir), siparisNo: bilgi.ad, etiketHazir: Boolean(zpl) };
+}
+
+export class KargoDogrulamaGerekli extends KullaniciHatasi {
+  constructor(barkod: string) {
+    super(`HepsiJet sonucu kesinleşmedi. Siparişten ${barkod} barkodunu doğrula. İkinci gönderi açılmayacak.`);
+  }
+}
+
+async function barkoduOnayla(barkod: string, zpl: string | null) {
+  if (zpl) kopyaKaydet(barkod, [zpl]);
+  return remotePrisma.cargoShipment.update({
+    where: { barcode: barkod, status: "dogrulama" },
+    data: { status: "olusturuldu", updatedAtMs: Date.now() },
+  }).catch(() => { throw new KargoDogrulamaGerekli(barkod); });
+}
+
+/** Kurye almadan takip listesi boş kalabilir. Etiket varsa aynı barkodla devam et.
+ * Boş sonuç tek başına iptal sayılmaz. */
+export async function bekleyenBarkoduDogrula(barkod: string, paneldeYok = false): Promise<KargoGonderiOzeti> {
+  const kayit = await barkodlaGonderi(barkod);
+  if (!kayit) throw new KullaniciHatasi("Gönderi bulunamadı.");
+  if (kayit.status !== "dogrulama") return gonderiOzeti(kayit);
+  const kilit = await kilitAl(`kargo.ac.${kayit.externalOrderId}`, ACMA_KILIDI_OMRU_MS);
+  if (!kilit) throw new KargoMesgul();
+  try {
+    const { hj, ortam } = await hepsijet();
+    if (kayit.environment !== ortam) throw new KullaniciHatasi("Önce gönderinin açıldığı HepsiJet ortamına geç.");
+    const zpl = await hj.etiketZpl(barkod).catch(() => { throw new KargoDogrulamaGerekli(barkod); });
+    if (zpl) {
+      const yeni = await barkoduOnayla(barkod, zpl);
+      await onayiKapat(kayit.externalOrderId);
+      return gonderiOzeti(yeni);
+    }
+    if (!paneldeYok) throw new KargoDogrulamaGerekli(barkod);
+    if (Date.now() - kayit.createdAtMs < 10 * 60_000) {
+      throw new KullaniciHatasi("Gönderi henüz işleniyor olabilir. İlk 10 dakika içinde kayıt kapatılamaz.");
+    }
+    const simdi = Date.now();
+    // Kullanıcı panelde de kontrol etti. Yalnızca yerel doğrulamayı kapat,
+    // uzak gönderiye silme komutu gönderme. Takip değişmişse dokunma.
+    const kapali = await remotePrisma.cargoShipment.update({
+      where: { barcode: barkod, status: "dogrulama", updatedAtMs: kayit.updatedAtMs },
+      data: { status: "iptal", cancelledAtMs: simdi, updatedAtMs: simdi, statusText: "Panelde gönderi bulunamadı" },
+    });
+    await onayiKapat(kayit.externalOrderId);
+    return gonderiOzeti(kapali);
+  } finally {
+    await kilitBirak(kilit);
+  }
 }
 
 /** Kurye almadan önce gönderiyi iptal et (HepsiJet'ten siler). */
@@ -262,7 +318,8 @@ export async function kargoGonderisiniIptalEt(barkod: string): Promise<KargoGond
   if (!satir) throw new KullaniciHatasi("Gönderi bulunamadı.");
   if (satir.status === "iptal") return gonderiOzeti(satir);
   if (!kargoIptalEdilebilir(gonderiOzeti(satir))) throw new KullaniciHatasi("Kurye paketi aldı, artık iptal edilemez.");
-  const { hj } = await hepsijet();
+  const { hj, ortam } = await hepsijet();
+  if (satir.environment !== ortam) throw new KullaniciHatasi("Önce gönderinin açıldığı HepsiJet ortamına geç.");
   const yanit = await hj.gonderiSil(barkod).catch(() => {
     throw new KullaniciHatasi("HepsiJet'e ulaşılamadı. Tekrar dene.");
   });
@@ -271,7 +328,7 @@ export async function kargoGonderisiniIptalEt(barkod: string): Promise<KargoGond
   if (!sonuc.ok && !zatenSilinmis) throw new KullaniciHatasi(sonuc.mesaj);
   const simdi = Date.now();
   const guncel = await remotePrisma.cargoShipment.update({
-    where: { barcode: barkod },
+    where: { barcode: barkod, status: "olusturuldu" },
     data: { status: "iptal", statusText: null, cancelledAtMs: simdi, updatedAtMs: simdi },
   });
   console.info(`[kargo] HepsiJet gönderisi iptal edildi: ${satir.orderNumber} → ${barkod}`);

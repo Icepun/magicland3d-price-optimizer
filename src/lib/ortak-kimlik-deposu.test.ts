@@ -3,8 +3,8 @@ import os from "node:os";
 import path from "node:path";
 import { beforeAll, describe, expect, it, vi } from "vitest";
 
-const h = vi.hoisted(() => ({ findUnique: vi.fn(), upsert: vi.fn() }));
-vi.mock("@/lib/prisma", () => ({ remotePrisma: { integrationSecret: { findUnique: h.findUnique, upsert: h.upsert } } }));
+const h = vi.hoisted(() => ({ findUnique: vi.fn(), create: vi.fn(), updateMany: vi.fn(), upsert: vi.fn() }));
+vi.mock("@/lib/prisma", () => ({ remotePrisma: { integrationSecret: h } }));
 vi.mock("@/lib/runtime-schema", () => ({ ensureRuntimeSchema: vi.fn(async () => {}) }));
 
 import { encryptSecret, tryDecryptSecret } from "@/lib/crypto";
@@ -84,7 +84,7 @@ describe("açılış eşitlemesi — yüklemeden önce salt okunur deneme", () =
   it("çalışmayan bilgi ortak kayda YÜKLENMEZ ve aynı dosya ikinci açılışta yeniden DENENMEZ", async () => {
     vi.stubEnv("TURSO_AUTH_TOKEN", "erisim");
     h.findUnique.mockReset().mockResolvedValue(null);
-    h.upsert.mockReset();
+    h.create.mockReset();
     const { tanim, klasor } = n11Tanimi();
     const dogrula = vi.fn(async () => {
       throw new Error("401");
@@ -92,6 +92,7 @@ describe("açılış eşitlemesi — yüklemeden önce salt okunur deneme", () =
     await ortakKimlikleriEsitle([tanim], { n11: dogrula });
     await ortakKimlikleriEsitle([tanim], { n11: dogrula });
     expect(dogrula).toHaveBeenCalledTimes(1);
+    expect(h.create).not.toHaveBeenCalled();
     expect(h.upsert).not.toHaveBeenCalled();
     expect(fs.existsSync(path.join(klasor, "ortak-kimlik-denemeleri.json"))).toBe(true);
   });
@@ -99,16 +100,29 @@ describe("açılış eşitlemesi — yüklemeden önce salt okunur deneme", () =
   it("çalışan bilgi, dosyanın kaydedilme anıyla yüklenir (başka bilgisayardaki yeniyi ezmesin)", async () => {
     vi.stubEnv("TURSO_AUTH_TOKEN", "erisim");
     h.findUnique.mockReset().mockResolvedValue(null);
-    h.upsert.mockReset().mockResolvedValue({});
+    h.create.mockReset().mockResolvedValue({});
     const { tanim } = n11Tanimi();
     const dogrula = vi.fn(async () => {});
     await ortakKimlikleriEsitle([tanim], { n11: dogrula });
     expect(dogrula).toHaveBeenCalledWith({ appKey: "anahtar", appSecret: "sifre" });
-    expect(h.upsert).toHaveBeenCalledTimes(1);
-    const veri = h.upsert.mock.calls[0][0].create;
+    expect(h.create).toHaveBeenCalledTimes(1);
+    const veri = h.create.mock.calls[0][0].data;
     expect(veri.name).toBe("n11");
     expect(veri.updatedAtMs).toBe(fs.statSync(tanim.dosyaYolu()).mtimeMs);
     expect(veri.payload).not.toContain("anahtar");
+  });
+
+  it("deneme sırasında değişen ortak kaydın üzerine yazmaz", async () => {
+    vi.stubEnv("TURSO_AUTH_TOKEN", "erisim");
+    const { tanim } = n11Tanimi();
+    const eski = { payload: "ornek", updatedAtMs: 1 };
+    h.findUnique.mockReset().mockResolvedValue(eski);
+    h.updateMany.mockResolvedValue({ count: 0 });
+    h.create.mockClear();
+    await ortakKimlikleriEsitle([tanim], { n11: vi.fn(async () => {}) });
+    expect(h.updateMany).toHaveBeenCalledWith(expect.objectContaining({ where: { name: "n11", ...eski } }));
+    expect(h.create).not.toHaveBeenCalled();
+    expect(h.upsert).not.toHaveBeenCalled();
   });
 
   it("veritabanı anahtarı yoksa (yerel veritabanı) hiçbir şey yapmaz", async () => {

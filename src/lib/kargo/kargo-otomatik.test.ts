@@ -30,6 +30,8 @@ const h = vi.hoisted(() => ({
   cagrilar: [] as string[],
   olusturYaniti: null as null | { durum: number; govde: unknown },
   olusturGecikmesiMs: 0,
+  kopuk: false,
+  zpl: null as string | null,
 }));
 
 vi.mock("@/services/hepsijet-settings", () => ({
@@ -38,10 +40,15 @@ vi.mock("@/services/hepsijet-settings", () => ({
 vi.mock("@/services/hepsijet-client", async (asil) => ({
   ...(await asil<typeof import("@/services/hepsijet-client")>()),
   HepsijetClient: class {
+    async oturumuHazirla() {}
     async gonderiOlustur(govde: { deliveries?: Array<{ customerDeliveryNo?: string }> } & Record<string, unknown>) {
       if (h.olusturGecikmesiMs) await new Promise((r) => setTimeout(r, h.olusturGecikmesiMs));
       h.cagrilar.push("hj:olustur");
+      if (h.kopuk) throw new Error("Zaman aşımı");
       return h.olusturYaniti ?? { durum: 200, govde: { status: "OK", data: [{ zpl: "^XA^XZ" }], gonderi: govde.customerDeliveryNo } };
+    }
+    async etiketZpl() {
+      return h.zpl;
     }
     async gonderiSil(barkod: string) {
       h.cagrilar.push(`hj:sil:${barkod}`);
@@ -155,6 +162,8 @@ beforeEach(async () => {
   h.cagrilar = [];
   h.olusturYaniti = null;
   h.olusturGecikmesiMs = 0;
+  h.kopuk = false;
+  h.zpl = null;
 });
 
 describe("saf kurallar", () => {
@@ -286,6 +295,62 @@ describe("otomatik kargo turu", () => {
     expect(s.onaya).toEqual(["#1266"]);
     expect((await onay.onayBekleyenler())["sh-1266"].neden).toContain("Geçici sorun");
     expect(await db.cargoShipment.count()).toBe(0);
+  });
+
+  it.each(["kopuk", "sunucu", "bozuk"])("%s yanıtında ikinci barkod ve kör iptal yok, yeniden açılışta da korunur", async (tip) => {
+    h.adresler["gid://shopify/Order/1270"] = NET;
+    h.kopuk = tip === "kopuk";
+    h.olusturYaniti = tip === "sunucu" ? { durum: 503, govde: { status: "FAIL" } } : { durum: 200, govde: null };
+    await tur([siparis(1270)]);
+    oto.otomatikKargoBelleginiSifirla();
+    await tur([siparis(1270)], T0 + 22 * DK);
+    expect(hjAcma()).toBe(1);
+    expect(h.cagrilar.some((c) => c.startsWith("hj:sil:"))).toBe(false);
+    const s = await db.cargoShipment.findFirstOrThrow();
+    expect(s.status).toBe("dogrulama");
+    await expect(gonder.kargoGonderisiAc({ siparisId: "gid://shopify/Order/1270", alici: {
+      ad: "Deneme", soyad: "Kişi", telefon: "05321112233", il: "İZMİR", ilce: "MENEMEN", adres: "372 Sokak No 11",
+    } })).rejects.toThrow(/doğrula/i);
+    expect(hjAcma()).toBe(1);
+    h.zpl = "^XA^XZ";
+    expect((await gonder.bekleyenBarkoduDogrula(s.barcode)).durum).toBe("olusturuldu");
+    expect(await db.cargoShipment.count()).toBe(1);
+    expect(hjAcma()).toBe(1);
+  });
+
+  it("boş etiket yanıtı tek başına kapatmaz, panel teyidi ve bekleme gerekir", async () => {
+    h.adresler["gid://shopify/Order/1271"] = NET;
+    h.kopuk = true;
+    await tur([siparis(1271)]);
+    const { barcode } = await db.cargoShipment.findFirstOrThrow();
+    await expect(gonder.bekleyenBarkoduDogrula(barcode, true)).rejects.toThrow("10 dakika");
+    await db.cargoShipment.update({ where: { barcode }, data: { createdAtMs: Date.now() - 11 * DK } });
+    await expect(gonder.bekleyenBarkoduDogrula(barcode)).rejects.toThrow(/doğrula/i);
+    h.ortam = "test";
+    await expect(gonder.bekleyenBarkoduDogrula(barcode, true)).rejects.toThrow(/ortamına/);
+    h.ortam = "prod";
+    expect((await gonder.bekleyenBarkoduDogrula(barcode, true)).durum).toBe("iptal");
+    expect(h.cagrilar.some((c) => c.startsWith("hj:sil:"))).toBe(false);
+    expect(await onay.onayBekleyenler()).toEqual({});
+    oto.otomatikKargoBelleginiSifirla();
+    await tur([siparis(1271)], T0 + 25 * DK);
+    expect(hjAcma()).toBe(1);
+  });
+
+  it("onay yazımı çökerse önceden ayrılan barkod kalır", async () => {
+    h.adresler["gid://shopify/Order/1272"] = NET;
+    await db.$executeRawUnsafe(`CREATE TRIGGER ship_test BEFORE UPDATE ON "CargoShipment"
+      WHEN OLD.status = 'dogrulama' AND NEW.status = 'olusturuldu'
+      BEGIN SELECT RAISE(ABORT, 'Onay kesintisi'); END`);
+    try {
+      await tur([siparis(1272)]);
+      oto.otomatikKargoBelleginiSifirla();
+      await tur([siparis(1272)], T0 + 20 * DK);
+      expect(hjAcma()).toBe(1);
+      expect((await db.cargoShipment.findFirstOrThrow()).status).toBe("dogrulama");
+    } finally {
+      await db.$executeRawUnsafe("DROP TRIGGER ship_test");
+    }
   });
 
   it("aynı siparişe aynı anda iki açma isteği → HepsiJet'te tek gönderi", async () => {

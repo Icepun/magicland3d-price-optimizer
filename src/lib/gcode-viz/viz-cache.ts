@@ -21,10 +21,12 @@ const DB_NAME = "mlhub-gcode-viz";
 // v7 (23 Eyl 2026): paket biçimi v3 (canlı konum için yol başına bayt + süre). Kart artık canlı
 // 3B çiziyor; hazır inşa kareleri (sprites) kaldırıldı, o depo silinir.
 // v8 (24 Eyl 2026): paketler parça bilgisi taşıyor — eski (parçasız) paketler silinip yeniden alınır.
-const DB_VER = 8;
+// v9: v8 paketleri korunur. Tarih diziniyle yalnız anahtarlar okunur.
+const DB_VER = 9;
+const KAYIT_TARIHI = "savedAt";
 const GEOM = "geom";
 const ESKI_KARELER = "sprites";
-const MAX_GEOM = 16; // LRU üst sınırı (disk şişmesin)
+const MAX_GEOM = 16; // En son kaydedilen paketler (disk şişmesin)
 
 interface PackRow {
   key: string;
@@ -35,45 +37,46 @@ interface PackRow {
 function openDb(): Promise<IDBDatabase> {
   return new Promise((resolve, reject) => {
     const req = indexedDB.open(DB_NAME, DB_VER);
-    req.onupgradeneeded = () => {
+    req.onupgradeneeded = (event) => {
       const db = req.result;
-      // Eski biçimdeki satırlar okunamaz → paket deposu sıfırdan kurulur, kare deposu kalkar.
-      if (db.objectStoreNames.contains(GEOM)) db.deleteObjectStore(GEOM);
-      db.createObjectStore(GEOM, { keyPath: "key" });
-      if (db.objectStoreNames.contains(ESKI_KARELER)) db.deleteObjectStore(ESKI_KARELER);
+      if (event.oldVersion < 8) {
+        if (db.objectStoreNames.contains(GEOM)) db.deleteObjectStore(GEOM);
+        if (db.objectStoreNames.contains(ESKI_KARELER)) db.deleteObjectStore(ESKI_KARELER);
+      }
+      const store = db.objectStoreNames.contains(GEOM)
+        ? req.transaction!.objectStore(GEOM)
+        : db.createObjectStore(GEOM, { keyPath: "key" });
+      if (!store.indexNames.contains(KAYIT_TARIHI)) store.createIndex(KAYIT_TARIHI, "savedAt");
     };
-    req.onsuccess = () => resolve(req.result);
+    // Başka pencerede eski sürüm açıksa önizlemeyi bekletme.
+    let engelli = false;
+    req.onblocked = () => { engelli = true; reject(new Error("Önbellek kullanımda")); };
+    req.onsuccess = () => {
+      if (engelli) req.result.close();
+      else resolve(req.result);
+    };
     req.onerror = () => reject(req.error);
   });
 }
 
-function tx<T>(store: string, mode: IDBTransactionMode, fn: (s: IDBObjectStore) => IDBRequest<T>): Promise<T> {
-  return openDb().then(
-    (db) =>
-      new Promise<T>((resolve, reject) => {
-        const t = db.transaction(store, mode);
-        const r = fn(t.objectStore(store));
-        r.onsuccess = () => resolve(r.result);
-        r.onerror = () => reject(r.error);
-      })
-  );
-}
-
-async function pruneLru(store: string, max: number): Promise<void> {
+async function tx<T>(mode: IDBTransactionMode, fn: (s: IDBObjectStore) => IDBRequest<T>): Promise<T> {
+  const db = await openDb();
   try {
-    const all = await tx<{ key: string; savedAt: number }[]>(store, "readonly", (s) => s.getAll() as IDBRequest<{ key: string; savedAt: number }[]>);
-    if (all.length <= max) return;
-    const victims = all.sort((a, b) => a.savedAt - b.savedAt).slice(0, all.length - max);
-    const db = await openDb();
-    const t = db.transaction(store, "readwrite");
-    for (const v of victims) t.objectStore(store).delete(v.key);
-  } catch { /* önbellek budaması kritik değil */ }
+    return await new Promise<T>((resolve, reject) => {
+      const t = db.transaction(GEOM, mode);
+      t.onabort = () => reject(t.error);
+      const r = fn(t.objectStore(GEOM));
+      t.oncomplete = () => resolve(r.result);
+    });
+  } finally {
+    db.close();
+  }
 }
 
 /** Önbellekteki kompakt paketi getir (yoksa null). */
 export async function getPack(key: string): Promise<ArrayBuffer | null> {
   try {
-    const row = await tx<PackRow | undefined>(GEOM, "readonly", (s) => s.get(key) as IDBRequest<PackRow | undefined>);
+    const row = await tx<PackRow | undefined>("readonly", (s) => s.get(key) as IDBRequest<PackRow | undefined>);
     return row?.pack ?? null;
   } catch {
     return null;
@@ -83,8 +86,17 @@ export async function getPack(key: string): Promise<ArrayBuffer | null> {
 /** Paketi önbelleğe yaz. Kota dolarsa sessizce vazgeçilir (görselleştirme yine çalışır). */
 export async function putPack(key: string, pack: ArrayBuffer): Promise<void> {
   try {
-    await tx(GEOM, "readwrite", (s) => s.put({ key, pack, savedAt: Date.now() } satisfies PackRow));
-    void pruneLru(GEOM, MAX_GEOM);
+    await tx("readwrite", (s) => {
+      const yaz = s.put({ key, pack, savedAt: Date.now() } satisfies PackRow);
+      // Aynı işlemde, yazımdan SONRA tarihe göre sıralı birincil anahtarları oku.
+      // getAll() her kayıtta 16 büyük ArrayBuffer'ı da ana iş parçacığına kopyalıyordu.
+      const anahtarlar = s.index(KAYIT_TARIHI).getAllKeys();
+      anahtarlar.onsuccess = () => {
+        const liste = anahtarlar.result;
+        for (let i = 0; i < liste.length - MAX_GEOM; i++) s.delete(liste[i]);
+      };
+      return yaz;
+    });
   } catch { /* kota/db hatası — önbelleksiz devam */ }
 }
 

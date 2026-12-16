@@ -1,4 +1,4 @@
-import { toDbDate } from "@core/sqlite-date";
+import { dbEpochMs, toDbDate } from "@core/sqlite-date";
 import { yeniKuralBaslangiciMs } from "@core/tariff-period";
 import {
   komisyonKuraliGuncellemePlani,
@@ -168,12 +168,15 @@ async function komisyonKuraliOku(id: string): Promise<KomisyonKuraliKaydi> {
   return satirdanKayit(r);
 }
 
-function yeniKuralIfadesi(k: Omit<KomisyonKuraliKaydi, "id">): { sql: string; args: (string | number | null)[] } {
+function yeniKuralIfadesi(
+  k: Omit<KomisyonKuraliKaydi, "id"> & { id?: string },
+  kapanisaBagli = false
+): { sql: string; args: (string | number | null)[] } {
   return {
     sql: `INSERT INTO CommissionRule (id, name, categoryName, minPrice, maxPrice, commissionRate, fixedCommission, priority, isActive, platform, validFrom, validTo)
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ? ${kapanisaBagli ? "WHERE changes() = 1" : ""}`,
     args: [
-      newId(), k.name, k.categoryName, k.minPrice, k.maxPrice, k.commissionRate, k.fixedCommission, k.priority,
+      k.id ?? newId(), k.name, k.categoryName, k.minPrice, k.maxPrice, k.commissionRate, k.fixedCommission, k.priority,
       k.isActive ? 1 : 0, k.platform, k.validFrom ? toDbDate(k.validFrom) : null, k.validTo ? toDbDate(k.validTo) : null,
     ],
   };
@@ -200,6 +203,11 @@ export async function createCommissionRule(d: CommissionDraft): Promise<void> {
 
 export async function updateCommissionRule(id: string, d: CommissionDraft): Promise<void> {
   const eski = await komisyonKuraliOku(id);
+  const an = new Date();
+  const uyari = "Komisyon dönemi değişmiş. Listeyi yenileyip geçerli kuralı düzenle.";
+  if (!kuralYururluktedir(eski, an)) throw new Error(uyari);
+  const kosul = `id=? AND isActive=1 AND ${dbEpochMs("validTo")} IS ?`;
+  const bitis = eski.validTo?.getTime() ?? null;
   const plan = komisyonKuraliGuncellemePlani(
     eski,
     {
@@ -212,21 +220,24 @@ export async function updateCommissionRule(id: string, d: CommissionDraft): Prom
       ...(d.priority != null ? { priority: d.priority } : {}),
       ...(d.platform ? { platform: d.platform } : {}),
     },
-    new Date()
+    an
   );
   if (plan.tur === "yerinde") {
     const v = { ...eski, ...plan.veri };
-    await execute(
-      `UPDATE CommissionRule SET name=?, categoryName=?, minPrice=?, maxPrice=?, commissionRate=?, fixedCommission=?, priority=?, platform=? WHERE id=?`,
-      [v.name, v.categoryName, v.minPrice, v.maxPrice, v.commissionRate, v.fixedCommission, v.priority, v.platform, id]
+    const result = await execute(
+      `UPDATE CommissionRule SET name=?, categoryName=?, minPrice=?, maxPrice=?, commissionRate=?, fixedCommission=?, priority=?, platform=? WHERE ${kosul}`,
+      [v.name, v.categoryName, v.minPrice, v.maxPrice, v.commissionRate, v.fixedCommission, v.priority, v.platform, id, bitis]
     );
+    if (result.rowsAffected !== 1) throw new Error(uyari);
     return;
   }
-  // Tek parça: eski dönem kapanır + yeni dönem açılır (biri düşerse ikisi de yazılmaz).
-  await writeBatch([
-    { sql: `UPDATE CommissionRule SET validTo=? WHERE id=?`, args: [toDbDate(plan.kapat.validTo), id] },
-    yeniKuralIfadesi(plan.yeni),
+  // İki telefon aynı dönemi okumuş olabilir. Aynı işlemde changes() hemen önceki
+  // UPDATE'i sayar. Sadece eski dönemi gerçekten kapatan istek yeni kuralı açar.
+  const [closed, opened] = await writeBatch([
+    { sql: `UPDATE CommissionRule SET validTo=? WHERE ${kosul}`, args: [toDbDate(plan.kapat.validTo), id, bitis] },
+    yeniKuralIfadesi(plan.yeni, true),
   ]);
+  if (closed.rowsAffected !== 1 || opened.rowsAffected !== 1) throw new Error(uyari);
 }
 
 /**
@@ -247,7 +258,8 @@ export async function setCommissionRuleActive(id: string, active: boolean): Prom
   if (!active) return deleteCommissionRule(id);
   if (kuralYururluktedir(eski, an)) return;
   const ifade = yeniKuralIfadesi(komisyonKuraliYenidenAcmaPlani(eski, an));
-  await execute(ifade.sql, ifade.args);
+  const result = await execute(ifade.sql + " ON CONFLICT(id) DO NOTHING", ifade.args);
+  if (!result.rowsAffected) throw new Error("Bu kural bu ay zaten yeniden açılmış. Listeyi yenile.");
 }
 
 /** Komisyon kuralı şu an yürürlükte mi (liste "geçerli" ve "geçmiş" diye ikiye ayrılır). */

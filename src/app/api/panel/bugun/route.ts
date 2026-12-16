@@ -1,6 +1,6 @@
 import { NextResponse } from "next/server";
 import { jsonError } from "@/lib/api-error";
-import { prisma, remotePrisma } from "@/lib/prisma";
+import { remotePrisma } from "@/lib/prisma";
 import { ensureRuntimeSchema } from "@/lib/runtime-schema";
 import { FILAMENT_COLORS, esikBul, groupSpools } from "@/core/filament-groups";
 import { renkCipleri, TEMEL_RENKLER } from "@/app/spools/spools-view";
@@ -19,7 +19,7 @@ export async function GET() {
         select: { printerConfigId: true, name: true, status: true, online: true, updatedAt: true },
       }),
       remotePrisma.printerConfig.findMany({ where: { enabled: true }, select: { id: true } }),
-      prisma.filamentSpool.findMany({
+      remotePrisma.filamentSpool.findMany({
         where: { isActive: true },
         select: {
           id: true, name: true, material: true, brand: true,

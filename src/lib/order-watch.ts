@@ -1,14 +1,19 @@
 import { remotePrisma } from "./prisma";
-import { matchByPriority, uniqueIndex } from "./listing-index";
+import { anahtarListesi as keyList, satiriEsle, urunIndeksiKur, type EslesenUrun } from "@/core/order-match";
+import { bagliUrunKimligi, type SatirBaglari } from "@/core/order-line-link";
+import { satirBaglariniOku } from "./order-line-links";
+import { readOrderProductIds } from "./order-queries";
 import { ensureRuntimeSchema } from "./runtime-schema";
-import { toDbDate } from "./sqlite-date";
-import { buildFilamentAlerts, groupSpools, type SpoolLike } from "@/core/filament-groups";
+import { bildirimEnvanteri, envanterIcerikIzi, envanteriEsitle } from "./bildirim-envanter";
+export { buildInventoryNotifications, inventoryNotificationIds, INVENTORY_TYPES,
+  type ScanInventory, type WatchNotification, type WatchSeverity } from "./bildirim-envanter";
 import { trendyolOrderId } from "@/core/trendyol-order-id";
 import { trendyolDateToUtc } from "@/core/trendyol-date";
 import { notifyNewOrders, yeniSiparisAdayKimlikleri, type NotifyOrder } from "./order-notify";
+import { gucNesli, turGuncel } from "@/core/printers/guc-durumu";
 import { processSingleton } from "@/core/printers/process-singleton";
 import { perfYaz } from "./server-perf-log";
-import { loadFilamentSettings } from "@/lib/filament-settings";
+import { okunmamisBildirimBellegi } from "./okunmamis-bildirimler";
 import { ShopifyClient, type ShopifyOrder } from "@/services/shopify-client";
 import { otomatikKargoTuru } from "@/lib/kargo/kargo-otomatik";
 import { getShopifyCredentials } from "@/services/shopify-settings";
@@ -51,14 +56,10 @@ const SCAN_WINDOW_MS = 2 * 86_400_000;
  * filament uyarıları bilgilendirmedir — gün içinde eşik defalarca geçilebilir; zilde kalır.
  */
 
-let started = false;
+const izleyici = processSingleton("ow_basladi", () => ({ basladi: false }));
 let warming = false;
 let scanning = false;
 let lastPruneAt = 0;
-
-function dbPaused(): boolean {
-  return Boolean((globalThis as { __MLHUB_DB_PAUSED__?: boolean }).__MLHUB_DB_PAUSED__);
-}
 
 function baseUrl(): string {
   // main.js dinlediği portu MLHUB_PORT'a yazar; dev'de PORT/3000'e düş.
@@ -74,17 +75,6 @@ import { normalizeMatchKey } from "@/core/order-match";
 export { normalizeMatchKey };
 
 // ── Ortak tipler (saf yardımcılar dışarıdan test edilebilsin diye export'lu) ─────────────────
-
-export type WatchSeverity = "critical" | "warning" | "success";
-
-export interface WatchNotification {
-  id: string;
-  type: string;
-  severity: WatchSeverity;
-  title: string;
-  body: string;
-  href: string;
-}
 
 /** Eşleştirme anahtarları — türüne göre ayrı tutulur (aynı metin bir üründe barkod, ötekinde stok kodu). */
 export interface ScanKeys {
@@ -109,35 +99,10 @@ export interface ScanOrder {
   lines: ScanLine[];
 }
 
-export interface ScanProduct extends ScanKeys {
-  id: string;
-  name: string;
+export interface ScanProduct extends EslesenUrun {
   stock: number;
   madeToOrder: boolean;
 }
-
-export interface ScanInventory {
-  lowStock: Array<{ id: string; name: string; stock: number }>;
-  siteOutOfStock: Array<{ productId: string; name: string }>;
-  /**
-   * Filament uyarıları — ZİLLE AYNI ÇEKİRDEKTEN (`buildFilamentAlerts`) gelir.
-   * Burada eşik yeniden hesaplanmaz; iki uç aynı kimlikleri üretmezse zil aynı filamenti
-   * iki ayrı uyarı olarak gösterir (bkz. buildInventoryNotifications başlığı).
-   */
-  filament: Array<{ id: string; severity: "critical" | "warning"; title: string; body: string; href: string }>;
-  /** Bu turda gerçekten okunabilen uyarı türleri — temizlik yalnız bunlara dokunur. */
-  readTypes: string[];
-}
-
-/**
- * Stok/filament kaynaklı kalıcı satırların tipleri — eşik düşünce bu tipler temizlenir.
- *
- * "spool" ARTIK ÜRETİLMİYOR ama listede KALMALI: filament uyarısı gram eşiğinden kapalı-makara
- * sayısı eşiğine geçtiğinde kimlik düzeni de değişti (`spool-<makara>` → `filament-<grup>`).
- * Tip listeden çıkarılsaydı, sahada birikmiş eski `spool-…` satırları hiçbir zaman silinmez ve
- * zilde çelişkili bir ikinci filament uyarısı olarak asılı kalırdı.
- */
-export const INVENTORY_TYPES = ["stock", "site-stock", "spool", "filament"];
 
 // ── Saf yardımcılar ─────────────────────────────────────────────────────────────────────────
 
@@ -148,26 +113,11 @@ export const INVENTORY_TYPES = ["stock", "site-stock", "spool", "filament"];
  * Aynı anahtar birden çok ürüne düşerse o anahtar hiç kullanılmaz: yanlış ürünün stoğunu
  * söylemektense satırı "eşleşmedi" saymak yeğdir.
  */
-export function matchScanOrders(orders: ScanOrder[], products: ScanProduct[]): NotifyOrder[] {
-  type Entry = { key: string; product: ScanProduct };
-  const barcodeEntries: Entry[] = [];
-  const externalIdEntries: Entry[] = [];
-  const skuEntries: Entry[] = [];
-  const nameEntries: Entry[] = [];
-  const push = (bucket: Entry[], raw: string | null | undefined, product: ScanProduct) => {
-    const key = normalizeMatchKey(raw);
-    if (key) bucket.push({ key, product });
-  };
-  for (const p of products) {
-    for (const b of p.barcodes) push(barcodeEntries, b, p);
-    for (const e of p.externalIds) push(externalIdEntries, e, p);
-    for (const s of p.skus) push(skuEntries, s, p);
-    push(nameEntries, p.name, p);
-  }
-  const barcodeIndex = uniqueIndex(barcodeEntries, (e) => e.key);
-  const externalIdIndex = uniqueIndex(externalIdEntries, (e) => e.key);
-  const skuIndex = uniqueIndex(skuEntries, (e) => e.key);
-  const nameIndex = uniqueIndex(nameEntries, (e) => e.key);
+export function matchScanOrders(
+  orders: ScanOrder[], products: ScanProduct[], baglar?: SatirBaglari,
+): NotifyOrder[] {
+  const indeks = urunIndeksiKur(products, p => p);
+  const kimlikle = baglar?.size ? new Map(products.map(p => [p.id, p])) : null;
 
   const out: NotifyOrder[] = [];
   for (const order of orders) {
@@ -178,13 +128,11 @@ export function matchScanOrders(orders: ScanOrder[], products: ScanProduct[]): N
       orderedAtMs: order.orderedAtMs,
       actionable: true,
       lines: order.lines.map((line) => {
-        const candidates: Array<readonly [string, Map<string, Entry>]> = [];
-        for (const b of line.barcodes) candidates.push([normalizeMatchKey(b), barcodeIndex]);
-        for (const e of line.externalIds) candidates.push([normalizeMatchKey(e), externalIdIndex]);
-        for (const s of line.skus) candidates.push([normalizeMatchKey(s), skuIndex]);
-        // Shopify satırı barkod taşımaz → son çare ürün adı (Siparişler ucuyla aynı sıra).
-        if (order.platform === "shopify") candidates.push([normalizeMatchKey(line.name), nameIndex]);
-        const product = matchByPriority(candidates)?.product ?? null;
+        let product = satiriEsle(indeks, line, order.platform);
+        if (!product && kimlikle) {
+          const id = bagliUrunKimligi(baglar, order.platform, line.name);
+          if (id) product = kimlikle.get(id) ?? null;
+        }
         return {
           name: line.name,
           quantity: line.quantity,
@@ -198,55 +146,6 @@ export function matchScanOrders(orders: ScanOrder[], products: ScanProduct[]): N
   return out;
 }
 
-/**
- * Düşük stok / biten filament eşiklerini kalıcı bildirim satırına çevirir.
- *
- * Kimlikler bildirim ucundaki ANLIK uyarı kimlikleriyle aynıdır (`stock-…`, `site-stock-…`,
- * `spool-…`) → zil listesinde aynı uyarı iki kez görünmez. Eşik ilk geçildiğinde satır yazılır,
- * eşiğin altından çıkınca satır silinir (aşağıdaki resolvedInventoryIds) → tekrar düşerse
- * yeniden bildirilir, ama düştüğü sürece tek bildirim atar.
- */
-export function buildInventoryNotifications(inv: ScanInventory): WatchNotification[] {
-  const out: WatchNotification[] = [];
-  for (const p of inv.lowStock) {
-    const empty = p.stock <= 0;
-    out.push({
-      id: `stock-${p.id}`,
-      type: "stock",
-      severity: empty ? "critical" : "warning",
-      title: empty ? "Stok bitti" : "Stok kritik",
-      body: `${p.name} — ${p.stock} adet`,
-      href: `/products/${p.id}`,
-    });
-  }
-  for (const l of inv.siteOutOfStock) {
-    out.push({
-      id: `site-stock-${l.productId}`,
-      type: "site-stock",
-      severity: "warning",
-      title: "Sitede stok bitti",
-      body: `${l.name} — mağaza sayfası satışa kapandı`,
-      href: `/products/${l.productId}`,
-    });
-  }
-  for (const f of inv.filament) {
-    out.push({
-      id: f.id,
-      type: "filament",
-      severity: f.severity,
-      title: f.title,
-      body: f.body,
-      href: f.href,
-    });
-  }
-  return out;
-}
-
-/** Şu an geçerli olan stok/filament bildirim kimlikleri — bunun dışındaki eski satırlar silinir. */
-export function inventoryNotificationIds(inv: ScanInventory): string[] {
-  return buildInventoryNotifications(inv).map((n) => n.id);
-}
-
 // ── Pazaryeri tarafı (ucuz liste çağrıları) ─────────────────────────────────────────────────
 
 /** Pazaryerinden gelen tarih (ISO metin ya da epoch) → epoch ms; okunamazsa null. */
@@ -254,10 +153,6 @@ function zamanMs(v: unknown): number | null {
   if (v == null || v === "") return null;
   const t = typeof v === "number" ? v : Date.parse(String(v));
   return Number.isFinite(t) && t > 0 ? t : null;
-}
-
-function keyList(...values: unknown[]): string[] {
-  return values.filter((v): v is string => typeof v === "string" && v.trim().length > 0);
 }
 
 /** Hepsiburada yanıtları kapsayıcı adı değiştirebiliyor — dizi nerede olursa oradan al. */
@@ -282,15 +177,11 @@ function hbText(...values: unknown[]): string {
 /** Trendyol'da hâlâ aksiyon bekleyen (hazırlanacak) statüler. */
 const TRENDYOL_ACTIONABLE = new Set(["Created", "Awaiting", "Picking", "Invoiced"]);
 
-/** Son taramanın ham Shopify listesi — otomatik kargo aynı listeyi kullanır (ikinci istek yok). */
-let sonShopifyListesi: ShopifyOrder[] = [];
-
-async function fetchShopifyScan(): Promise<ScanOrder[]> {
-  sonShopifyListesi = [];
+/** Otomatik kargoya yalnız aynı turda okunan ham listeyi ver. */
+async function fetchShopifyScan() {
   const client = new ShopifyClient(await getShopifyCredentials());
   const list = await client.listOrders({ sinceDays: 2, limit: 50 });
-  sonShopifyListesi = list;
-  return list.map((o) => {
+  const orders: ScanOrder[] = list.map((o) => {
     const fulfillment = (o.fulfillmentStatus || "").toUpperCase();
     const financial = (o.financialStatus || "").toUpperCase();
     return {
@@ -308,6 +199,7 @@ async function fetchShopifyScan(): Promise<ScanOrder[]> {
       })),
     };
   });
+  return { orders, list };
 }
 
 async function fetchTrendyolScan(): Promise<ScanOrder[]> {
@@ -392,186 +284,41 @@ async function fetchN11Scan(): Promise<ScanOrder[]> {
   });
 }
 
-async function fetchScanOrders(): Promise<ScanOrder[]> {
-  const results = await Promise.all([
-    fetchShopifyScan().catch(() => [] as ScanOrder[]),
+async function fetchScanOrders() {
+  const [shopify, ...diger] = await Promise.all([
+    fetchShopifyScan().catch(() => ({ orders: [] as ScanOrder[], list: [] as ShopifyOrder[] })),
     fetchTrendyolScan().catch(() => [] as ScanOrder[]),
     fetchHepsiburadaScan().catch(() => [] as ScanOrder[]),
     fetchN11Scan().catch(() => [] as ScanOrder[]),
   ]);
-  return results.flat();
+  return { orders: [...shopify.orders, ...diger.flat()], shopifyListesi: shopify.list };
 }
 
 // ── DB tarafı ───────────────────────────────────────────────────────────────────────────────
 
-/** Sipariş satırlarında geçen anahtarlara sahip ürünleri TEK sorguda çeker (maliyet/kural YOK). */
-async function loadScanProducts(orders: ScanOrder[]): Promise<ScanProduct[]> {
+/** Yalnız açık siparişlerin adaylarını, güncel stokla ve maliyet bilgisi olmadan oku. */
+export async function loadScanProducts(orders: ScanOrder[], baglar?: SatirBaglari): Promise<ScanProduct[]> {
   const keys = new Set<string>();
   const names = new Set<string>();
+  const linkedIds = new Set<string>();
   for (const o of orders) {
     if (!o.actionable) continue;
     for (const l of o.lines) {
       for (const k of [...l.barcodes, ...l.externalIds, ...l.skus]) keys.add(k);
       if (o.platform === "shopify" && l.name) names.add(l.name);
+      const id = bagliUrunKimligi(baglar, o.platform, l.name);
+      if (id) linkedIds.add(id);
     }
   }
-  if (keys.size === 0 && names.size === 0) return [];
-  const keyArray = [...keys];
-  const nameArray = [...names];
-  const rows = await remotePrisma.product.findMany({
-    where: {
-      OR: [
-        { barcode: { in: keyArray } },
-        { sku: { in: keyArray } },
-        { listings: { some: { externalId: { in: keyArray } } } },
-        { listings: { some: { externalSku: { in: keyArray } } } },
-        { listings: { some: { barcode: { in: keyArray } } } },
-        ...(nameArray.length ? [{ name: { in: nameArray } }] : []),
-      ],
-    },
+  const ids = await readOrderProductIds(remotePrisma, [...keys], linkedIds, names);
+  if (!ids.length) return [];
+  return remotePrisma.product.findMany({
+    where: { id: { in: ids } },
     select: {
-      id: true,
-      name: true,
-      stock: true,
-      madeToOrder: true,
-      barcode: true,
-      sku: true,
+      id: true, name: true, stock: true, madeToOrder: true, barcode: true, sku: true,
       listings: { select: { externalId: true, externalSku: true, barcode: true } },
     },
   });
-  return rows.map((p) => ({
-    id: p.id,
-    name: p.name,
-    stock: p.stock,
-    madeToOrder: p.madeToOrder,
-    barcodes: keyList(p.barcode, ...p.listings.map((l) => l.barcode)),
-    externalIds: keyList(...p.listings.map((l) => l.externalId)),
-    skus: keyList(p.sku, ...p.listings.map((l) => l.externalSku)),
-  }));
-}
-
-/** Düşük stok / sitede tükenen / azalan filament — bildirim ucundaki eşiklerle BİREBİR aynı. */
-async function loadInventory(): Promise<ScanInventory> {
-  const lowStock = await remotePrisma.product.findMany({
-    // "Sipariş üzerine üretilir" ürünlerde stok TANIMI GEREĞİ 0'dır → hepsi kalıcı KRİTİK
-    // "Stok bitti" satırı doğururdu ve zil sürekli kırmızı kalırdı. Panel de bunları
-    // dışlıyor (api/dashboard: !madeToOrder) — aynı kural.
-    where: { isActive: true, hidden: false, madeToOrder: false, stock: { lte: 1 } },
-    select: { id: true, name: true, stock: true },
-    take: 50,
-  });
-  const listings = await remotePrisma.listing
-    .findMany({
-      where: {
-        platform: "shopify",
-        isActive: true,
-        stock: { lte: 0 },
-        product: { isActive: true, hidden: false, madeToOrder: false },
-      },
-      select: { product: { select: { id: true, name: true } } },
-      take: 50,
-    })
-    .catch(() => null); // okunamadı → o türün satırlarına DOKUNULMAZ (aşağıya bak)
-  // Zilin (/api/notifications) okuduğu ALAN LİSTESİYLE aynı — gruplama bu alanlara dayanıyor.
-  const spoolRows = await remotePrisma.filamentSpool
-    .findMany({
-      where: { isActive: true },
-      select: {
-        id: true, name: true, material: true, brand: true,
-        colorName: true, colorHex: true, colorKey: true,
-        totalGrams: true, remainingGrams: true, openedAt: true,
-      },
-    })
-    .catch(() => null); // okunamadı → filament satırlarına DOKUNULMAZ
-  // Eşik/susturma/izlenen grup ayarları da uyarının parçası; okunamazsa filament turu atlanır.
-  const filamentSettings =
-    spoolRows === null ? null : await loadFilamentSettings().catch(() => null);
-  const filament =
-    spoolRows && filamentSettings
-      ? buildFilamentAlerts(groupSpools(spoolRows as SpoolLike[]), filamentSettings)
-      : [];
-  return {
-    lowStock,
-    siteOutOfStock: (listings ?? [])
-      .filter((l) => l.product)
-      .map((l) => ({ productId: l.product!.id, name: l.product!.name })),
-    filament: filament.map((a) => ({
-      id: a.id,
-      severity: a.severity,
-      title: a.title,
-      body: a.body,
-      href: a.href,
-    })),
-    // Bu turda GERÇEKTEN okunabilen türler. Okunamayan bir tür için "eşiğin üstüne çıktı"
-    // sonucu çıkarılamaz — aşağıdaki temizlik yalnız bunlara dokunur.
-    readTypes: [
-      "stock",
-      // Shopify listing okunamadıysa "sitede stok bitti" satırları çözülmüş SAYILAMAZ.
-      ...(listings === null ? [] : ["site-stock"]),
-      // Filament okunabildiyse eski "spool" satırları da bu turda temizlenir (kimlik düzeni değişti).
-      ...(spoolRows && filamentSettings ? ["filament", "spool"] : []),
-    ],
-  };
-}
-
-/**
- * Yeni bildirimleri yazar ve YALNIZ ilk kez görülen kritikleri telefona gönderir.
- * Var olan kimlikleri önce okuruz: `INSERT OR IGNORE` tek başına "yeni miydi?" bilgisini vermiyor,
- * o bilgi olmadan da her turda aynı olay telefona tekrar tekrar düşerdi.
- */
-async function persistNotifications(rows: WatchNotification[]): Promise<void> {
-  if (rows.length === 0) return;
-  const ids = rows.map((r) => r.id);
-  const existing = await remotePrisma.notification
-    .findMany({ where: { id: { in: ids } }, select: { id: true } })
-    .catch(() => [] as Array<{ id: string }>);
-  const known = new Set(existing.map((e) => e.id));
-  const fresh = rows.filter((r) => !known.has(r.id));
-  if (fresh.length === 0) return;
-
-  // createdAt AÇIKÇA yazılır: kolon boş bırakılınca SQLite'ın DEFAULT CURRENT_TIMESTAMP değeri
-  // giriyor ("2026-08-13 07:00:00"). Prisma'nın yazdığı ISO biçimden farklı bir metin ve metin
-  // sıralamasında boşluk 'T'den küçük → bu satırlar zil listesinin en dibine düşüyordu.
-  const simdi = toDbDate(new Date());
-  for (let i = 0; i < fresh.length; i += 50) {
-    const chunk = fresh.slice(i, i + 50);
-    const placeholders = chunk.map(() => "(?, ?, ?, ?, ?, ?, ?)").join(", ");
-    const params = chunk.flatMap((n) => [
-      n.id,
-      n.type,
-      n.severity,
-      n.title,
-      n.body,
-      n.href,
-      simdi,
-    ]);
-    await remotePrisma
-      .$executeRawUnsafe(
-        `INSERT OR IGNORE INTO "Notification" ("id","type","severity","title","body","href","createdAt") VALUES ${placeholders}`,
-        ...params
-      )
-      .catch(() => 0);
-  }
-  // Telefona GİTMEZ: buradan yalnız stok/filament satırları geçiyor (kullanıcının kararı —
-  // zilde kalsınlar). Sipariş bildirimleri `lib/order-notify` üzerinden gidiyor.
-}
-
-/**
- * Eşiğin üstüne çıkan ürün/makaraların bildirim satırını sil → tekrar düşerse yeniden bildirilir.
- *
- * ⚠️ YALNIZ bu turda GERÇEKTEN okunabilen türlere dokunur. Site-stok sorgusu geçici bir hatada
- * boş dönebiliyor; tüm türleri kapsayan bir silme, o turda okunamayan türün TAMAMINI "çözüldü"
- * sayıp kullanıcının okuduğu uyarıları siliyordu — sonraki turda hepsi okunmamış olarak geri
- * doğuyor ve zil tekrar kırmızıya dönüyordu.
- */
-async function clearResolvedInventory(
-  validIds: string[],
-  readTypes: string[]
-): Promise<void> {
-  if (readTypes.length === 0) return;
-  await remotePrisma.notification
-    .deleteMany({ where: { type: { in: readTypes }, id: { notIn: validIds } } })
-    .catch(() => ({ count: 0 }));
 }
 
 // ── Turlar ──────────────────────────────────────────────────────────────────────────────────
@@ -633,31 +380,38 @@ const sonHataGunlugu = processSingleton("ow_sonHataGunlugu", () => new Map<strin
 
 /** HIZLI TUR — bildirim doğuran tek yol budur; kâr hesabına hiç dokunmaz. */
 async function scanTick(): Promise<void> {
-  if (scanning || dbPaused()) return;
+  const nesil = gucNesli();
+  if (scanning || !turGuncel(nesil)) return;
   scanning = true;
   try {
     await ensureRuntimeSchema();
-    const orders = await fetchScanOrders();
-    if (dbPaused()) return; // ağ çekimi sürerken uyku geldiyse DB'ye dokunma
+    if (!turGuncel(nesil)) return;
+    const { orders, shopifyListesi } = await fetchScanOrders();
+    if (!turGuncel(nesil)) return;
     const yeniVar = await bildirilmemisSiparisVarMi(orders, Date.now(), async (idler) =>
       (await remotePrisma.notification.findMany({ where: { id: { in: idler } }, select: { id: true } })).map((r) => r.id)
     );
+    if (!turGuncel(nesil)) return;
     if (yeniVar) {
-      const products = await loadScanProducts(orders);
+      const baglar = await satirBaglariniOku(remotePrisma);
+      if (!turGuncel(nesil)) return;
+      const products = await loadScanProducts(orders, baglar);
+      if (!turGuncel(nesil)) return;
       // Yeni sipariş → geldiği andaki stokla TEK bildirim (masaüstü + telefon).
-      await notifyNewOrders(matchScanOrders(orders, products));
+      await notifyNewOrders(matchScanOrders(orders, products, baglar));
+      if (!turGuncel(nesil)) return;
       // Siparişler ekranı dakikada bir HAZIR listeyi okur (?pasif=1); yeni sipariş o listeye
       // ancak gövde tazelenince girer → burada bir kez canlı tazelenir (arkada, beklenmez).
       siparisGovdesiniTazele();
     }
     // Yeni Shopify siparişine HepsiJet kargosu (adres emin değilse Siparişler'de onay ister).
-    if (sonShopifyListesi.length > 0 && !dbPaused()) await otomatikKargoTuru(sonShopifyListesi);
-    const inventory = await loadInventory();
-    const bildirimler = buildInventoryNotifications(inventory);
-    const iz = JSON.stringify([bildirimler.map((b) => b.id), inventory.readTypes]);
-    if (envanterEsitlenmeliMi(envanterIzi, iz, Date.now())) {
-      await persistNotifications(bildirimler);
-      await clearResolvedInventory(bildirimler.map((b) => b.id), inventory.readTypes);
+    if (shopifyListesi.length > 0) await otomatikKargoTuru(shopifyListesi);
+    if (!turGuncel(nesil)) return;
+    const inventory = await bildirimEnvanteri(true);
+    const iz = envanterIcerikIzi(inventory);
+    if (turGuncel(nesil) && envanterEsitlenmeliMi(envanterIzi, iz, Date.now())) {
+      await envanteriEsitle(inventory);
+      if (!turGuncel(nesil)) return;
       envanterIzi.iz = iz;
       envanterIzi.at = Date.now();
     }
@@ -683,14 +437,15 @@ function siparisGovdesiniTazele(): void {
   sonGovdeTazeleme = Date.now();
   const ctrl = new AbortController();
   const t = setTimeout(() => ctrl.abort(), 120_000);
-  void fetch(`${baseUrl()}/api/orders?fresh=1`, { signal: ctrl.signal, cache: "no-store" })
+  void fetch(`${baseUrl()}/api/orders?fresh=1`, { method: "HEAD", signal: ctrl.signal, cache: "no-store" })
     .catch(() => {})
     .finally(() => clearTimeout(t));
 }
 
 /** YAVAŞ TUR — Siparişler gövdesini sıcak tutar + bildirim tablosunu budar. */
 async function warmTick(): Promise<void> {
-  if (warming || dbPaused()) return;
+  const nesil = gucNesli();
+  if (warming || !turGuncel(nesil)) return;
   warming = true;
   try {
     // Gövde bayatsa arka planda tazelenir; taze ise anında döner. Bildirim üretimi artık buna
@@ -698,7 +453,8 @@ async function warmTick(): Promise<void> {
     const ctrl = new AbortController();
     const t = setTimeout(() => ctrl.abort(), 30_000);
     try {
-      await fetch(`${baseUrl()}/api/orders`, { signal: ctrl.signal, cache: "no-store" });
+      await fetch(`${baseUrl()}/api/orders`, { method: "HEAD", signal: ctrl.signal, cache: "no-store" });
+      if (!turGuncel(nesil)) return;
     } finally {
       clearTimeout(t);
     }
@@ -706,14 +462,16 @@ async function warmTick(): Promise<void> {
     // Budama (~6 saatte bir): tablo sonsuz büyüyordu + bayat sipariş bildirimleri kalıcı
     // "okunmamış kritik" olarak asılı kalıyordu.
     if (Date.now() - lastPruneAt > 6 * 60 * 60_000) {
-      lastPruneAt = Date.now();
       const now = Date.now();
       // 1) Okunmuşlar 30 gün sonra silinir.
       await remotePrisma.notification
         .deleteMany({
-          where: { acknowledgedAt: { not: null, lt: new Date(now - 30 * 86_400_000) } },
-        })
-        .catch(() => {});
+          where: {
+            acknowledgedAt: { not: null, lt: new Date(now - 30 * 86_400_000) },
+            type: { notIn: ["stock", "site-stock", "filament"] },
+          },
+        });
+      if (!turGuncel(nesil)) return;
       // 2) 7 günden eski sipariş bildirimleri otomatik okundu (aday penceresiyle aynı — sipariş
       //    çoktan kargolandı; sonsuza dek kırmızı rozet üretmesin).
       await remotePrisma.notification
@@ -724,8 +482,9 @@ async function warmTick(): Promise<void> {
             createdAt: { lt: new Date(now - 7 * 86_400_000) },
           },
           data: { acknowledgedAt: new Date() },
-        })
-        .catch(() => {});
+        });
+      okunmamisBildirimBellegi.dusur();
+      lastPruneAt = now;
     }
   } catch {
     /* ağ yok / sunucu meşgul — sonraki tur dener */
@@ -749,7 +508,8 @@ let finansCalisiyor = false;
  * Yalnız OKUMA — n11'e hiçbir şey yazılmaz; bağlı değilse uç 400 döner, geçilir.
  */
 async function financeTick(): Promise<void> {
-  if (finansCalisiyor || dbPaused()) return;
+  const nesil = gucNesli();
+  if (finansCalisiyor || !turGuncel(nesil)) return;
   finansCalisiyor = true;
   try {
     const ctrl = new AbortController();
@@ -757,15 +517,18 @@ async function financeTick(): Promise<void> {
     try {
       // Pazaryerleri sırayla (uzak veritabanı yazımları zaten sıralı); biri düşerse öteki yine çalışır.
       for (const yol of ["/api/finance/hepsiburada-financials?days=35", "/api/finance/trendyol-commissions?days=45"]) {
-        await fetch(`${baseUrl()}${yol}`, { method: "POST", signal: ctrl.signal, cache: "no-store" }).catch(() => {});
+        if (!turGuncel(nesil) || ctrl.signal.aborted) return;
+        await fetch(`${baseUrl()}${yol}`, { method: "POST", signal: ctrl.signal, cache: "no-store" })
+          .then(r => r.body?.cancel()).catch(() => {});
       }
+      if (!turGuncel(nesil) || ctrl.signal.aborted) return;
       await fetch(`${baseUrl()}/api/n11/sync-products`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ mode: "full" }),
         signal: ctrl.signal,
         cache: "no-store",
-      }).catch(() => {});
+      }).then(r => r.body?.cancel()).catch(() => {});
     } finally {
       clearTimeout(t);
     }
@@ -777,8 +540,8 @@ async function financeTick(): Promise<void> {
 }
 
 export function startOrderWatch(): void {
-  if (started) return;
-  started = true;
+  if (izleyici.basladi) return;
+  izleyici.basladi = true;
   setTimeout(() => { void financeTick(); }, FIRST_FINANS_MS);
   setInterval(() => { void financeTick(); }, FINANS_MS);
   setTimeout(() => { void scanTick(); }, FIRST_SCAN_MS);

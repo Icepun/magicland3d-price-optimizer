@@ -9,7 +9,7 @@
  * Model bağlı değilse bu bileşen hiç açılmaz — `GcodeViewerDialog` yol çizen eski izleyiciye düşer.
  */
 import { useCallback, useEffect, useRef, useState } from "react";
-import { pencereGizliMi } from "@/lib/pencere-gorunur";
+import { gorunurKareler } from "@/lib/gcode-viz/gorunur-kareler";
 import * as THREE from "three";
 import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
@@ -150,13 +150,8 @@ export function MeshViewerDialog({ fileId, name, onClose, liveLayer, layerTotal,
     const ro = new ResizeObserver(boyutla);
     ro.observe(mount);
 
-    let id = 0;
-    let son = performance.now();
-    const dongu = (t: number = performance.now()) => {
-      id = requestAnimationFrame(dongu);
-      const dt = Math.min(0.05, Math.max(0, (t - son) / 1000));
-      son = t;
-      if (pencereGizliMi()) return;
+    const dongu = (t: number, saniye: number) => {
+      const dt = Math.min(0.05, saniye);
       kontrol.autoRotate = donmeRef.current && !tutuyor && t - birakti > DONME_BEKLEME_MS;
       /**
        * BOŞTA ÇİZME. `OrbitControls.update()` kamera hâlâ hareket ediyorsa true döner;
@@ -167,10 +162,10 @@ export function MeshViewerDialog({ fileId, name, onClose, liveLayer, layerTotal,
       const hareket = kontrol.update(dt);
       if (hareket || sahne.kirliMi()) renderer.render(sahne.sahne, kamera);
     };
-    dongu();
+    const durdur = gorunurKareler(dongu);
 
     return () => {
-      cancelAnimationFrame(id);
+      durdur();
       ro.disconnect();
       kontrol.removeEventListener("start", basla);
       kontrol.removeEventListener("end", bitir);
@@ -211,18 +206,11 @@ export function MeshViewerDialog({ fileId, name, onClose, liveLayer, layerTotal,
   // ── Oynat ─────────────────────────────────────────────────────────────────
   useEffect(() => {
     if (!oynuyor || !hazir || azHareket) return;
-    let id = 0;
-    let son = performance.now();
-    const adim = (t: number) => {
-      const dt = (t - son) / 1000;
-      son = t;
+    return gorunurKareler((_t, dt) => {
       const yeni = oranRef.current + dt * 0.22; // ~4,5 saniyede tam baskı
-      if (yeni >= 1) { oranUygula(1); setOynuyor(false); return; }
+      if (yeni >= 1) { oranUygula(1); setOynuyor(false); return false; }
       oranUygula(yeni);
-      id = requestAnimationFrame(adim);
-    };
-    id = requestAnimationFrame(adim);
-    return () => cancelAnimationFrame(id);
+    });
   }, [oynuyor, hazir, azHareket, oranUygula]);
 
   const yuzde = Math.round(oran * 100);

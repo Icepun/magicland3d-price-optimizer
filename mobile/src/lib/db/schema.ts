@@ -15,6 +15,14 @@ async function ensureSnapshotCommissionColumns(): Promise<void> {
     ["profitSource", `TEXT NOT NULL DEFAULT 'calculated'`],
     ["estimatedCommissionKurus", "INTEGER"],
     ["actualCommissionKurus", "INTEGER"],
+    // Masaüstündeki mevcut finans alanları. Telefonda açılan eski veritabanlarında eksik olabilir.
+    ["cargoContext", "TEXT"],
+    ["cargoKurus", "INTEGER"],
+    ["actualFeesKurus", "INTEGER"],
+    ["inputVatCreditKurus", "INTEGER"],
+    ["outputVatKurus", "INTEGER"],
+    ["returnLossKurus", "INTEGER"],
+    ["returnLossVatKurus", "INTEGER"],
   ];
   const columns = await query<{ name: string }>(
     `PRAGMA table_info("OrderFinanceSnapshot")`

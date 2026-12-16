@@ -26,6 +26,7 @@ import {
 } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { fetchJson } from "@/lib/fetch-json";
+import { financeQueryFn } from "@/lib/finance-query";
 import { thumbUrl } from "@/lib/image";
 import { formatCurrency, formatNumber, formatPercent, formatRelativeTime } from "@/lib/format";
 import { useDakika, usePageHidden } from "@/lib/client-state";
@@ -33,12 +34,14 @@ import { gonderilecekSayisi } from "@/lib/panel-bugun";
 import { zararGruplari } from "@/lib/panel-gruplama";
 import { openHizliHesap } from "@/components/hizli-hesap/HizliHesap";
 import { PlatformLogo } from "@/components/PlatformLogo";
-import { countsAsSale } from "@/app/orders/siparis-filtre";
+import { gunAnahtari } from "@/app/orders/gun-basliklari";
+import { gunOzetleri } from "@/app/orders/gun-ozetleri";
 import type { FinanceResponse } from "@/app/reports/reports-view";
 import { ayOzeti, aylikTrend, platformSatirlari } from "@/app/reports/rapor-gorunum";
 import { monthPeriodLabel } from "@/app/reports/reports-view";
 import { RaporOzet } from "@/components/reports/rapor-ozet";
-import { RaporPlatformlar, PLATFORM_RENGI } from "@/components/reports/rapor-platformlar";
+import { RaporPlatformlar } from "@/components/reports/rapor-platformlar";
+import { PLATFORM_RENGI } from "@/lib/platform-renkleri";
 import { Adet, BosDurum, DolanCubuk, Para, RaporKart } from "@/components/reports/rapor-ortak";
 import {
   PRICE_CHANGES_URL,
@@ -51,7 +54,7 @@ import {
 
 const TZ = "Europe/Istanbul";
 const PLATFORM_ADI = { trendyol: "Trendyol", hepsiburada: "Hepsiburada", n11: "n11", shopify: "Shopify" } as const;
-const gunAnahtari = (ms: number) => new Date(ms).toLocaleDateString("sv-SE", { timeZone: TZ });
+
 
 /** Panel — Raporlar'ın görsel dili: günün işleri, bu ayın özeti, katalog sağlığı, uyarılar. */
 export function YeniPanel() {
@@ -76,7 +79,8 @@ export function YeniPanel() {
     queryKey: ["panel-bugun"],
     queryFn: ({ signal }) => fetchJson("/api/panel/bugun", { signal }),
     staleTime: 30_000,
-    refetchInterval: 60_000,
+    refetchOnMount: true,
+    refetchInterval: gizli ? false : 60_000,
   });
   const fiyat = useQuery<PriceChangesData>({
     queryKey: ["price-changes"],
@@ -87,7 +91,7 @@ export function YeniPanel() {
   // Bu ayın özeti Raporlar'la AYNI kaynaktan ve aynı bileşenle — iki ekran aynı rakamı gösterir.
   const finans = useQuery<FinanceResponse>({
     queryKey: ["finance-monthly", 12],
-    queryFn: () => fetchJson<FinanceResponse>("/api/finance/monthly?months=12", { cache: "no-store" }),
+    queryFn: financeQueryFn<FinanceResponse>("/api/finance/monthly?months=12"),
     staleTime: 60_000,
     gcTime: 30 * 60_000,
     refetchOnMount: true,
@@ -105,6 +109,7 @@ export function YeniPanel() {
     void Promise.allSettled([
       taze(["dashboard"], "/api/dashboard?fresh=1"),
       taze(["orders"], "/api/orders?fresh=1"),
+      taze(["panel-bugun"], "/api/panel/bugun"),
       taze(["price-changes"], `${PRICE_CHANGES_URL}&fresh=1`),
       queryClient.invalidateQueries({ queryKey: ["finance-monthly"] }),
     ]).finally(() => {
@@ -122,21 +127,13 @@ export function YeniPanel() {
   );
   const trend = useMemo(() => (f && dakika ? aylikTrend(f.months, dakika, f.timeZone || TZ) : []), [f, dakika]);
 
-  // Bugünün satışı — canlı listeden, Siparişler'deki "Bugün" kutusuyla aynı kural.
-  const bugunSatis = useMemo(() => {
-    const liste = siparisler.data?.orders;
-    if (!liste || !dakika) return null;
-    const anahtar = gunAnahtari(dakika);
-    let ciro = 0;
-    let adet = 0;
-    for (const o of liste) {
-      if (!o.date || gunAnahtari(Date.parse(o.date)) !== anahtar) continue;
-      if (!countsAsSale(o as never)) continue;
-      ciro += o.total;
-      adet++;
-    }
-    return { ciro, adet };
-  }, [siparisler.data, dakika]);
+  const ayVerisi = ozet?.ay;
+  const platformlar = useMemo(() => ayVerisi ? platformSatirlari(ayVerisi) : [], [ayVerisi]);
+  // Dakika değişince satışları tekrar tarama. Gün veya siparişler değişince yenilenir.
+  const gun = dakika ? gunAnahtari(dakika) : null;
+  const liste = siparisler.data?.orders;
+  const bugunSatis = useMemo(() => liste && gun ? gunOzetleri(liste, gun).today : null, [liste, gun]);
+  const gonderilecek = useMemo(() => liste ? gonderilecekSayisi(liste) : null, [liste]);
 
   const tazelik = useMemo(() => {
     const damgalar = [d?.computedAt, siparisler.data?.computedAt, fiyat.data?.computedAt]
@@ -146,11 +143,11 @@ export function YeniPanel() {
   }, [d, siparisler.data, fiyat.data]);
 
   // Elde veri varken hata: tazeleme düştü, ekrandaki rakamlar eski. Veri hiç yoksa kart kendi hatasını gösterir.
-  const guncellenemedi = (dashboard.isError && !!d) || (finans.isError && !!f);
+  const guncellenemedi = (dashboard.isError && !!d) || (finans.isError && !!f) ||
+    siparisler.isError || fiyat.isError || bugun.isError;
   // Veri gelmedi ≠ boş: hata ya da ağ kopukluğu (duraklamış sorgu) — iskelet sonsuza kadar dönmesin.
   const dashboardYok = !d && !dashboard.isLoading;
   const finansYok = !f && !finans.isLoading;
-  const gonderilecek = siparisler.data?.orders ? gonderilecekSayisi(siparisler.data.orders) : null;
   const yz = bugun.data?.yazici;
   const biten = bugun.data?.bitenRenkler ?? null;
   const donem = ozet ? monthPeriodLabel(ozet.ay.month, ozet.ilerleme) : null;
@@ -203,8 +200,8 @@ export function YeniPanel() {
           href="/orders"
           ikon={<Coins className="size-4" />}
           baslik="Bugün satış"
-          deger={bugunSatis ? <Para deger={bugunSatis.ciro} /> : <span className="text-muted-foreground">—</span>}
-          alt={bugunSatis ? (bugunSatis.adet === 0 ? "Henüz sipariş yok" : `${formatNumber(bugunSatis.adet)} sipariş`) : " "}
+          deger={bugunSatis ? <Para deger={bugunSatis.revenue} /> : <span className="text-muted-foreground">—</span>}
+          alt={bugunSatis ? (bugunSatis.orderCount === 0 ? "Henüz sipariş yok" : `${formatNumber(bugunSatis.orderCount)} sipariş`) : " "}
         />
         <BugunKutusu
           sira={1}
@@ -287,7 +284,7 @@ export function YeniPanel() {
 
       <div className="grid gap-5 xl:grid-cols-5">
         {ozet ? (
-          <RaporPlatformlar satirlar={platformSatirlari(ozet.ay)} sira={5} className="xl:col-span-2" />
+          <RaporPlatformlar satirlar={platformlar} sira={5} className="xl:col-span-2" />
         ) : (
           <div className="h-[260px] animate-pulse rounded-2xl bg-card ring-1 ring-white/[0.06] xl:col-span-2" />
         )}

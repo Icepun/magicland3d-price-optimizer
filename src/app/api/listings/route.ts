@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { bustProfitInputCaches } from "@/lib/cache-busting";
 import { prisma } from "@/lib/prisma";
 import { z } from "zod";
+import { jsonError } from "@/lib/api-error";
 import { ensureRuntimeSchema } from "@/lib/runtime-schema";
 
 const CreateSchema = z.object({
@@ -38,8 +39,24 @@ export async function GET(req: NextRequest) {
 
 export async function POST(req: NextRequest) {
   await ensureRuntimeSchema();
-  const body = await req.json();
-  const data = CreateSchema.parse(body);
+  const parsed = await req.json().catch(() => null);
+  const validated = CreateSchema.extend({ createOnly: z.boolean().optional() }).safeParse(parsed);
+  if (!validated.success) return jsonError(validated.error);
+  const { createOnly, ...data } = validated.data;
+  // Ekleme ekranı açıldığından beri eşitlemenin oluşturduğu ilanı güncelleme.
+  if (createOnly) {
+    try {
+      const created = await prisma.listing.create({ data });
+      bustProfitInputCaches({ matchKeysChanged: true });
+      return NextResponse.json(created, { status: 201 });
+    } catch (error) {
+      if ((error as { code?: string }).code === "P2002") {
+        bustProfitInputCaches({ matchKeysChanged: true });
+        return NextResponse.json({ error: "Bu platformda bir ilan zaten var. Güncel ilanı kontrol et." }, { status: 409 });
+      }
+      return jsonError(error);
+    }
+  }
 
   // Upsert: aynı productId+platform varsa update
   const existing = await prisma.listing.findFirst({
@@ -51,11 +68,14 @@ export async function POST(req: NextRequest) {
       where: { id: existing.id },
       data,
     });
-    bustProfitInputCaches(); // listing komisyonu/fiyatı kârı etkiler → sipariş önbelleği düşsün
+    bustProfitInputCaches({
+      matchKeysChanged: existing.externalId !== updated.externalId ||
+        existing.externalSku !== updated.externalSku || existing.barcode !== updated.barcode,
+    });
     return NextResponse.json(updated);
   }
 
   const created = await prisma.listing.create({ data });
-  bustProfitInputCaches();
+  bustProfitInputCaches({ matchKeysChanged: true });
   return NextResponse.json(created, { status: 201 });
 }

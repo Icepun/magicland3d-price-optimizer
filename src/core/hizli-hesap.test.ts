@@ -7,6 +7,7 @@
 import { describe, expect, it } from "vitest";
 import { fiyatDagilimi, hizliHesapla, sayiOku, sikKomisyonlar, type HizliHesapBaglam, type HizliHesapGirdi } from "./hizli-hesap";
 import { simulatePrice } from "./pricing-engine";
+import { ilanGiderSatirlari } from "./ilan-dokumu";
 import { resolveProductCost, packagingScopeInput } from "./product-cost";
 
 const settings = {
@@ -162,4 +163,45 @@ describe("hızlı hesap", () => {
     // 349,99 >= 300 → DHL desi listesi, 1 desi 101,49 + KDV
     expect(sonuc!.cargoCost).toBeCloseTo(121.79, 2);
   });
+});
+
+it("fiyat yazmadan da yalnız komisyonu bilinen aralıkta hedef önerir", () => {
+  const b: HizliHesapBaglam = { ...baglam, commissionRules: [{
+    id: "fiyat", name: "Aralık", isActive: true, minPrice: 400, maxPrice: 500,
+    commissionRate: 0.1, fixedCommission: 0, platform: "trendyol", priority: 1,
+  }] };
+  const g = girdi({ platform: "trendyol", fiyat: null, komisyonPct: null, gram: 30 });
+  const { hedefler } = hizliHesapla(g, b);
+  expect(hedefler[0].fiyat).toBe(400);
+  for (const { marj, fiyat } of hedefler) {
+    if (fiyat == null) continue;
+    const { sonuc } = hizliHesapla({ ...g, fiyat }, b, { hedefler: false });
+    expect(sonuc!.appliedCommissionRule?.id).toBe("fiyat");
+    expect(sonuc!.profitMargin).toBeGreaterThanOrEqual(marj / 100 - 1e-12);
+  }
+});
+
+it.each([["hepsiburada", "Tahsilat bedeli"], ["n11", "Pazarlama ve hizmet bedeli"]] as const)(
+  "%s gider dökümü yalnızca kârdan düşülen tutarı gösterir", (platform, ad) => {
+    const { sonuc } = hizliHesapla(girdi({ platform, komisyonPct: 0, fiyat: 350 }), {
+      ...baglam, expenseRules: [{ ...baglam.expenseRules[0], platform, value: 72 }],
+    });
+    const satirlar = ilanGiderSatirlari(platform, sonuc!);
+    expect(satirlar.some(s => s.ad === ad && s.tutar > 0)).toBe(true);
+    expect(satirlar.some(s => s.tutar === 72)).toBe(false);
+    expect(Math.abs(satirlar.reduce((t, s) => t + s.tutar, 0) -
+      (sonuc!.fixedExpenses + sonuc!.variableExpenses))).toBeLessThan(0.0051);
+  }
+);
+
+it("açıkça girilen 0 deside altı ürün tek paket olarak en düşük bareme girer", () => {
+  const b = { ...baglam, cargoRules: [kargo("tek", "trendyol", 0, 1, 15), kargo("çok", "trendyol", 2, 10, 65)] };
+  const g = girdi({ platform: "trendyol", fiyat: 19, desi: 0 });
+  expect(hizliHesapla(g, b).desiVarsayildi).toBe(false);
+  expect(hizliHesapla({ ...g, desi: null }, b).desiVarsayildi).toBe(true);
+  const r = simulatePrice({
+    salePrice: 19, productCost: 1, packagingCost: 0, desi: 0, categoryName: "",
+    minOrderQty: 6, commissionRules: [], cargoRules: b.cargoRules, expenseRules: [],
+  });
+  expect(r.cargoCost).toBe(15);
 });

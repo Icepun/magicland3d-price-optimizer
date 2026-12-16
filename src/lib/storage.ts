@@ -25,9 +25,9 @@ export function getModelsDir(): string {
   return dir;
 }
 
-/** Kullanıcının elle yüklediği ürün görsellerinin saklandığı klasör (yoksa oluşturur). */
-export function getImagesDir(): string {
+/** Kullanıcı görselleri. Okuma sırasında her istek için klasör oluşturmaya çalışma. */
+export function getImagesDir({ create = true } = {}): string {
   const dir = path.join(getUserDataDir(), "images");
-  fs.mkdirSync(dir, { recursive: true });
+  if (create) fs.mkdirSync(dir, { recursive: true });
   return dir;
 }

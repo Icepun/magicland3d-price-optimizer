@@ -4,7 +4,6 @@ import { simulatePrice } from "./pricing-engine";
 import {
   belowShopifyMinBasket,
   platformMinOrderQty,
-  platformPriceBreakpoints,
   shopifyCargoOverride,
   targetPriceFloor,
 } from "./platform-rules";
@@ -14,10 +13,10 @@ import {
   resolveListingCommissionOverride,
 } from "./product-commission";
 import { filterCargoRulesByPlatform, filterRulesByPlatform } from "./cargo-calculator";
-import { packagingScopeInput, resolveProductCost } from "./product-cost";
+import { packagingScopeInput, resolveProductCost, type ResolvedCost } from "./product-cost";
 import { ekFilamentleriYaz, filamentFiyatHaritasi } from "./filament-karisimi";
 import {
-  collectRulePriceBreakpoints,
+  simulationPriceBreakpoints,
   findMinimumPriceForMargin,
 } from "./price-target";
 import type {
@@ -59,7 +58,7 @@ export interface PricingProduct {
   id: string;
   name: string;
   categoryName: string;
-  desi: number | null;
+  desi?: number | null;
   currentSalePrice: number;
   commissionRate?: number | null;
   listings: PricingListing[];
@@ -84,12 +83,12 @@ export interface ProfitPreview {
   packagingCost: number;
   totalCost: number;
   hasCost: boolean;
-  platforms: Array<{
+  platforms: {
     platform: string;
     listingId: string;
     salePrice: number;
     result: SimulationResult | null;
-  }>;
+  }[];
 }
 
 interface TargetRow {
@@ -129,7 +128,7 @@ export interface PriceLab {
 export interface ClientPricingInput {
   product: PricingProduct;
   cost: PricingCost;
-  filaments: Array<{ id: string; costPerGram: number }>;
+  filaments: { id: string; costPerGram: number }[];
   settings: Record<string, string | undefined>;
   commissionRules: CommissionRuleInput[];
   cargoRules: CargoRuleInput[];
@@ -143,6 +142,7 @@ export interface ClientPricingInput {
 
 /** Hem önizleme hem Fiyat Lab'ın paylaştığı çözülmüş taban — kurallar platform başına TEK kez süzülür. */
 interface PricingBase {
+  simulationDate: Date;
   product: PricingProduct;
   settings: Record<string, string | undefined>;
   vatRate: number;
@@ -162,18 +162,7 @@ interface PricingBase {
 }
 
 function buildBase(input: ClientPricingInput): PricingBase {
-  const { product, cost, filaments, settings } = input;
-  const vatRate = vatRateOf(settings);
-
-  // Sunucu route'ları kuralları isActive:true ile çeker; liste endpoint'i hepsini döner → birebir
-  // parite için BURADA süz (bir kez).
-  // ⚠️ `reviveRuleDates` ŞART: bu kurallar istemciye ham JSON olarak geliyor, yani
-  // validFrom/validTo METİN. Motorların tarih süzgeci metinle sessizce ölür (NaN karşılaştırması
-  // her zaman false) ve süresi dolmuş tarife hâlâ kazanır. Ayrıntı: `core/rule-dates.ts`.
-  const commissionRules = reviveRuleDates(input.commissionRules ?? []).filter((r) => r.isActive);
-  const cargoRules = reviveRuleDates(input.cargoRules ?? []).filter((r) => r.isActive);
-  const expenseRules = (input.expenseRules ?? []).filter((r) => r.isActive);
-
+  const { cost, filaments, settings } = input;
   const filamentFiyatlari = filamentFiyatHaritasi(filaments);
   const filamentCostPerGram = filamentFiyatlari.get(cost.filamentTypeId) ?? 0;
   const resolved = resolveProductCost(
@@ -193,6 +182,25 @@ function buildBase(input: ClientPricingInput): PricingBase {
     filamentCostPerGram,
     filamentFiyatlari
   );
+  // Formda desi silinirse ürünün eski değerine dönme.
+  return buildResolvedBase(input, resolved, cost.desi ?? 1);
+}
+
+type ResolvedPricingInput = Omit<ClientPricingInput, "cost" | "filaments">;
+
+function buildResolvedBase(input: ResolvedPricingInput, resolved: ResolvedCost | null, desi: number): PricingBase {
+  const { product, settings } = input;
+  const vatRate = vatRateOf(settings);
+
+  // Sunucu route'ları kuralları isActive:true ile çeker; liste endpoint'i hepsini döner → birebir
+  // parite için BURADA süz (bir kez).
+  // ⚠️ `reviveRuleDates` ŞART: bu kurallar istemciye ham JSON olarak geliyor, yani
+  // validFrom/validTo METİN. Motorların tarih süzgeci metinle sessizce ölür (NaN karşılaştırması
+  // her zaman false) ve süresi dolmuş tarife hâlâ kazanır. Ayrıntı: `core/rule-dates.ts`.
+  const commissionRules = reviveRuleDates(input.commissionRules ?? []).filter((r) => r.isActive);
+  const cargoRules = reviveRuleDates(input.cargoRules ?? []).filter((r) => r.isActive);
+  const expenseRules = (input.expenseRules ?? []).filter((r) => r.isActive);
+
   const productCost = resolved?.productionCost ?? 0;
   const packagingCost = resolved?.packagingCost ?? 0;
   const totalCost = resolved?.totalCost ?? 0;
@@ -200,8 +208,6 @@ function buildBase(input: ClientPricingInput): PricingBase {
 
   const activeListings = product.listings.filter((l) => l.isActive);
   const productRules = withProductCommissionRule(product, commissionRules);
-  const desi = cost.desi ?? product.desi ?? 1;
-
   // Platform başına BİR KEZ süz (önizleme + tüm ikili-arama adımları bunu paylaşır).
   const cargoByPlatform: Record<string, CargoRuleInput[]> = {};
   const expenseByPlatform: Record<string, ExpenseRuleInput[]> = {};
@@ -212,6 +218,7 @@ function buildBase(input: ClientPricingInput): PricingBase {
   }
 
   return {
+    simulationDate: new Date(),
     product,
     settings,
     vatRate,
@@ -231,30 +238,46 @@ function buildBase(input: ClientPricingInput): PricingBase {
   };
 }
 
-function previewFromBase(b: PricingBase): ProfitPreview {
-  const platforms = b.activeListings.map((listing) => {
-    if (!b.hasCost) {
-      return { platform: listing.platform, listingId: listing.id, salePrice: listing.salePrice, result: null };
-    }
-    const result = simulatePrice({
-      salePrice: listing.salePrice,
+// Sunucunun ham haritasında marka ve kanal ayrı, mobilde kanal payı önceden toplanmış gelir.
+function rateFor(rates: Record<string, number>, platform: string): number {
+  const positive = (v: number) => Number.isFinite(v) && v > 0 ? v : 0;
+  return positive(rates[platform]) + (platform === "all" ? 0 : positive(rates.all));
+}
+
+function simulator(b: PricingBase, platform: string, listing: PricingListing | null) {
+  const overrides = resolveListingCommissionOverride(
+    listing ?? { platform, commissionRate: null, commissionFixed: null }, b.settings
+  );
+  const totalAdRate = rateFor(b.adRates, platform);
+  return (salePrice: number, discountBuffer = 0) =>
+    simulatePrice({
+      salePrice,
+      simulationDate: b.simulationDate,
       productCost: b.productCost,
       packagingCost: b.packagingCost,
       ...b.packagingScope,
       categoryName: b.product.categoryName,
       desi: b.desi,
       commissionRules: b.productRules,
-      cargoRules: b.cargoByPlatform[listing.platform] ?? [],
-      adRate: b.adRates[listing.platform] ?? 0,
-      expenseRules: b.expenseByPlatform[listing.platform] ?? [],
+      cargoRules: b.cargoByPlatform[platform] ?? [],
+      adRate: totalAdRate,
+      expenseRules: b.expenseByPlatform[platform] ?? [],
       vatRate: b.vatRate,
-      ...resolveListingCommissionOverride(listing, b.settings),
-      // Platform kuralları TEK kaynaktan (core/platform-rules).
+      discountBuffer,
+      ...overrides,
       cargoCostOverride:
-        listing.cargoCost ?? shopifyCargoOverride(listing.platform, listing.salePrice),
-      minOrderQty: platformMinOrderQty(listing.platform, listing.salePrice),
+        listing?.cargoCost ?? shopifyCargoOverride(platform, salePrice * (1 - discountBuffer / 100)),
+      minOrderQty: platformMinOrderQty(platform, salePrice),
       vatableProductCost: b.filamentMatCost,
     });
+}
+
+function previewFromBase(b: PricingBase): ProfitPreview {
+  const platforms = b.activeListings.map((listing) => {
+    if (!b.hasCost) {
+      return { platform: listing.platform, listingId: listing.id, salePrice: listing.salePrice, result: null };
+    }
+    const result = simulator(b, listing.platform, listing)(listing.salePrice);
     return { platform: listing.platform, listingId: listing.id, salePrice: listing.salePrice, result };
   });
   return {
@@ -269,65 +292,32 @@ function previewFromBase(b: PricingBase): ProfitPreview {
 function priceLabFromBase(b: PricingBase): PriceLab {
   if (!b.hasCost) return { hasCost: false };
 
-  const simFor = (
-    platform: string,
-    listing: PricingListing | null,
-    salePrice: number,
-    discountBuffer = 0
-  ) =>
-    simulatePrice({
-      salePrice,
-      productCost: b.productCost,
-      packagingCost: b.packagingCost,
-      ...b.packagingScope,
-      categoryName: b.product.categoryName,
-      desi: b.desi,
-      commissionRules: b.productRules,
-      cargoRules: b.cargoByPlatform[platform] ?? [],
-      adRate: b.adRates[platform] ?? 0,
-      expenseRules: b.expenseByPlatform[platform] ?? [],
-      vatRate: b.vatRate,
-      discountBuffer,
-      ...resolveListingCommissionOverride(
-        listing
-          ? {
-              platform,
-              commissionRate: listing.commissionRate,
-              commissionFixed: listing.commissionFixed,
-              dispatchDays: listing.dispatchDays ?? null,
-              vatRate: listing.vatRate ?? null,
-            }
-          : { platform, commissionRate: null, commissionFixed: null },
-        b.settings
-      ),
-      // Eşiğe müşterinin GERÇEKTEN ödediği tutar girer → kampanyada indirim uygulandıktan
-      // sonraki fiyat. Sepet minimumu ürünün etiketine değil, müşterinin ödediğine bakar.
-      cargoCostOverride:
-        listing?.cargoCost ??
-        shopifyCargoOverride(platform, salePrice * (1 - discountBuffer / 100)),
-      minOrderQty: platformMinOrderQty(platform, salePrice),
-      vatableProductCost: b.filamentMatCost,
-    });
-
-  // Hedef marj → fiyat. Kargo/min-adet eşiklerinde marj aşağı sıçrayabilir; aralık bazlı ara.
-  const priceForMargin = (
-    platform: string,
-    listing: PricingListing | null,
-    targetMargin: number,
-    currentPrice: number | null
-  ): number | null => {
-    const breakpoints = collectRulePriceBreakpoints(
-      b.productRules,
-      b.cargoByPlatform[platform] ?? [],
-      b.expenseByPlatform[platform] ?? []
+  // Dört hedef aynı kural aralıklarını ve birçok fiyatı ortak kullanır. Hesap
+  // yalnız bu ilan için paylaşılır, maliyet veya kural değişince yeniden başlar.
+  const targetRows = (
+    platform: string, listing: PricingListing | null, currentPrice: number, simulate: ReturnType<typeof simulator>
+  ) => {
+    const breakpoints = simulationPriceBreakpoints(
+      platform, b.productRules, b.cargoByPlatform[platform] ?? [],
+      b.expenseByPlatform[platform] ?? [], b.simulationDate
     );
-    breakpoints.push(...platformPriceBreakpoints(platform));
-    return findMinimumPriceForMargin({
-      marginAt: (price) => simFor(platform, listing, price).profitMargin,
-      targetMargin,
-      breakpoints,
-      minPrice: targetPriceFloor(platform, currentPrice),
-    });
+    const minPrice = targetPriceFloor(platform, currentPrice);
+    const margins = new Map<number, number>();
+    const marginAt = (price: number) => {
+      const cached = margins.get(price);
+      if (cached !== undefined) return cached;
+      const sim = simulate(price);
+      // Güncel ilan kuralı, adayın fiyat aralığını kapsamıyor olabilir.
+      const value = komisyonBilinmiyor({ platform, commissionRate: listing?.commissionRate }, sim)
+        ? Number.NEGATIVE_INFINITY
+        : sim.profitMargin;
+      margins.set(price, value);
+      return value;
+    };
+    return MARGINS.map(margin => ({
+      margin,
+      price: findMinimumPriceForMargin({ marginAt, targetMargin: margin / 100, breakpoints, minPrice }),
+    }));
   };
 
   const platformNames = b.activeListings.map((l) => l.platform);
@@ -335,7 +325,8 @@ function priceLabFromBase(b: PricingBase): PriceLab {
   const targets = targetPlatforms.map((platform) => {
     const listing = b.activeListings.find((l) => l.platform === platform) ?? null;
     const currentPrice = listing?.salePrice ?? b.product.currentSalePrice;
-    const simdiki = simFor(platform, listing, currentPrice);
+    const simulate = simulator(b, platform, listing);
+    const simdiki = simulate(currentPrice);
     const komisyonEksik = komisyonBilinmiyor(
       { platform, commissionRate: listing ? listing.commissionRate : null },
       simdiki
@@ -344,10 +335,9 @@ function priceLabFromBase(b: PricingBase): PriceLab {
       platform,
       currentPrice,
       currentMargin: komisyonEksik ? Number.NaN : simdiki.profitMargin,
-      rows: MARGINS.map((m) => ({
-        margin: m,
-        price: komisyonEksik ? null : priceForMargin(platform, listing, m / 100, currentPrice),
-      })),
+      rows: komisyonEksik && currentPrice > 0
+        ? MARGINS.map(margin => ({ margin, price: null }))
+        : targetRows(platform, listing, currentPrice, simulate),
       komisyonEksik,
     };
   });
@@ -356,12 +346,13 @@ function priceLabFromBase(b: PricingBase): PriceLab {
   const shopifyPrice =
     shopifyListing?.salePrice ??
     (platformNames.includes("shopify") ? b.product.currentSalePrice : null);
+  const campaignSim = shopifyListing ? simulator(b, "shopify", shopifyListing) : null;
   const campaign =
-    shopifyPrice != null
+    shopifyPrice != null && campaignSim
       ? {
           currentPrice: shopifyPrice,
           rows: DISCOUNTS.map((d) => {
-            const sim = simFor("shopify", shopifyListing, shopifyPrice, d);
+            const sim = campaignSim(shopifyPrice, d);
             const effectivePrice = shopifyPrice * (1 - d / 100);
             return {
               discount: d,
@@ -380,7 +371,12 @@ function priceLabFromBase(b: PricingBase): PriceLab {
   return { hasCost: true, productCost: b.productCost, packagingCost: b.packagingCost, targets, campaign };
 }
 
-/** Yalnız önizleme (UCUZ — her maliyet değişiminde çalıştırılabilir). */
+/** Kayıtlı manuel veya detaylı maliyetle API ve mobil için ortak fiyat laboratuvarı. */
+export function computeResolvedPriceLab(input: ResolvedPricingInput, resolved: ResolvedCost | null): PriceLab {
+  return priceLabFromBase(buildResolvedBase(input, resolved, input.product.desi ?? 1));
+}
+
+/** Yalnız önizleme (her maliyet değişiminde çalıştırılabilir). */
 export function computeProfitPreview(input: ClientPricingInput): ProfitPreview {
   return previewFromBase(buildBase(input));
 }

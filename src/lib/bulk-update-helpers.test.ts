@@ -19,7 +19,25 @@ vi.mock("@/lib/cache-busting", () => ({
   bustProfitInputCaches: vi.fn(),
 }));
 
-const { chunkIds, affectsProfitInputs } = await import("@/lib/bulk-update-helpers");
+const { chunkIds, affectsProfitInputs, topluDuzenlemeIstegi } = await import("@/lib/bulk-update-helpers");
+
+describe("toplu düzenleme isteği", () => {
+  const ilk = { id: "z", desi: 0, categoryName: "Kutu", madeToOrder: false };
+  it("1.001 üründe yalnız gerekli başlangıç değerini bir kez gönderir", () => {
+    const liste = Array.from({ length: 1001 }, (_, i) => ({ ...ilk, id: "id" + i }));
+    const istek = topluDuzenlemeIstegi(liste, { desi: 2 });
+    expect(istek).toEqual({ ids: liste.map(p => p.id), desi: 2, expected: { desi: 0 } });
+  });
+  it("sıralamayı değiştirmez, boş desi, sıfır ve false değerlerini korur", () => {
+    const liste = [ilk, { ...ilk, id: "a", desi: null, categoryName: "Model" }];
+    const patch = { desi: 3, categoryName: "Araç", madeToOrder: true };
+    expect(topluDuzenlemeIstegi(liste, patch)).toEqual({
+      ids: ["z", "a"], ...patch,
+      expected: { desi: [0, null], categoryName: ["Kutu", "Model"], madeToOrder: false },
+    });
+    expect(() => topluDuzenlemeIstegi([], patch)).toThrow();
+  });
+});
 
 describe("kimlik dilimleme", () => {
   it("tek sorgu değişken sınırına dayanmasın diye dilimler", () => {

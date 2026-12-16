@@ -21,7 +21,29 @@ const BASLAMA_GECIKMESI_MS = 45_000; // açılışın kendi işleri (relay, sipa
 const ARA_MS = 1_500;
 const ZAMAN_ASIMI_MS = 90_000;
 
-const g = globalThis as unknown as { __MLHUB_ISITMA_BASLADI__?: boolean };
+const g = globalThis as unknown as {
+  __MLHUB_ISITMA_BASLADI__?: boolean;
+  __MLHUB_DB_PAUSED__?: boolean;
+};
+
+/** Yalnız önbelleği isteyen çağrı, hesap tamamlanınca JSON üretmeden döner. */
+export function warmupResponse(req: Request): Response | null {
+  return req.headers?.get("x-mlhub-isitma") === "1"
+    ? new Response(null, { status: 204, headers: { "Cache-Control": "no-store" } })
+    : null;
+}
+
+export async function warmRoute(port: string, yol: string, timeout: number): Promise<number | null> {
+  if (g.__MLHUB_DB_PAUSED__) return null;
+  const response = await fetch(`http://127.0.0.1:${port}${yol}`, {
+    signal: AbortSignal.timeout(timeout),
+    headers: { "x-mlhub-isitma": "1" },
+    cache: "no-store",
+  });
+  // Eski veya hata dönen uçlar gövde gönderebilir. Tamamını belleğe kopyalama.
+  await response.body?.cancel();
+  return response.status;
+}
 
 export function startRouteWarmup(): void {
   const port = process.env.MLHUB_PORT;
@@ -32,12 +54,9 @@ export function startRouteWarmup(): void {
       for (const yol of ISITILACAK_UCLAR) {
         const bas = Date.now();
         try {
-          const yanit = await fetch(`http://127.0.0.1:${port}${yol}`, {
-            signal: AbortSignal.timeout(ZAMAN_ASIMI_MS),
-            headers: { "x-mlhub-isitma": "1" },
-          });
-          await yanit.arrayBuffer(); // gövde okunmadan bağlantı serbest kalmaz
-          console.info(`[isitma] ${yol} ${yanit.status} · ${Date.now() - bas} ms`);
+          const status = await warmRoute(port, yol, ZAMAN_ASIMI_MS);
+          if (status === null) break;
+          console.info(`[isitma] ${yol} ${status} · ${Date.now() - bas} ms`);
         } catch (error) {
           console.warn(`[isitma] ${yol} atlandı:`, error instanceof Error ? error.message : error);
         }

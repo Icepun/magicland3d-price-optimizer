@@ -13,6 +13,7 @@
  */
 import type { QueryClient } from "@tanstack/react-query";
 import { toast } from "sonner";
+import { UnconfirmedPrintStart } from "@/core/printers/print-start";
 import { runPrintStream, type PrintProg, type BaskiSecenekleri } from "@/components/printers/print-flow";
 
 export interface ActivePrint {
@@ -20,6 +21,7 @@ export interface ActivePrint {
   pct: number | null;
   label: string;
   message?: string;
+  belirsiz?: boolean;
   startedAt: number;
   /** Bağlantı koptu, aktarım yeniden deneniyor. */
   yeniden?: { n: number; toplam: number } | null;
@@ -40,6 +42,11 @@ export function startBackgroundPrint(
   },
 ): void {
   const key = activePrintKey(opts.printerId);
+  const active = qc.getQueryData<ActivePrint | null>(key);
+  if (active && active.stage !== "error" && active.stage !== "done") {
+    toast.warning("Bu yazıcıya zaten bir baskı gönderiliyor.");
+    return;
+  }
   const startedAt = Date.now();
   const set = (v: ActivePrint | null) => qc.setQueryData(key, v);
   set({ stage: "upload", pct: 0, label: opts.label, startedAt });
@@ -57,10 +64,13 @@ export function startBackgroundPrint(
       setTimeout(() => qc.invalidateQueries({ queryKey: ["printers"] }), 800);
     })
     .catch((e) => {
+      void qc.invalidateQueries({ queryKey: ["printers"] });
       const msg = e instanceof Error ? e.message : "Baskı başlatılamadı";
-      toast.error(`${opts.label}: ${msg}`, { duration: 9000 }); // POP-UP: kullanıcı başka yerdeyken de görür
+      const belirsiz = e instanceof UnconfirmedPrintStart;
+      if (belirsiz) toast.warning(`${opts.label} — ${msg}`, { duration: 12000 });
+      else toast.error(`${opts.label} — ${msg}`, { duration: 9000 });
       // Hata kartta KAPATILANA DEK kalır: eskiden 12 sn sonra siliniyordu ve başından ayrılan
       // kullanıcı baskının neden başlamadığını hiç göremiyordu (sunucu ayrıca kalıcı bildirim atar).
-      set({ stage: "error", pct: null, label: opts.label, message: msg, startedAt });
+      set({ stage: "error", pct: null, label: opts.label, message: msg, belirsiz, startedAt });
     });
 }

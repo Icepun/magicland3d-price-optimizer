@@ -4,7 +4,7 @@ import * as Haptics from "expo-haptics";
 import { router, useFocusEffect, useLocalSearchParams } from "expo-router";
 import { SymbolView } from "expo-symbols";
 import { useCallback, useMemo, useState } from "react";
-import { Modal, Pressable, StyleSheet, View } from "react-native";
+import { Alert, Modal, Pressable, StyleSheet, View } from "react-native";
 
 import { Pill } from "@/components/kit/Chip";
 import {
@@ -29,9 +29,9 @@ import {
 import { invalidateProductSuperset } from "@/lib/db/dashboard";
 import { getProductDetail, getVariantGroup, type ProductDetail } from "@/lib/db/product-detail";
 import { refreshChangedStocks } from "@/lib/fresh-stocks";
-import { stoklariYama } from "@/lib/stock-cache";
+import { stoklariYama, stokYazimiBaslat } from "@/lib/stock-cache";
 import { adjustProductStock, getPriceHistory, setProductAlias, type PriceChange } from "@/lib/db/products";
-import { getRules, getSettingsMap } from "@/lib/db/rules";
+import { getRules, getSettingsMap, kurallarReklamBilinmiyor } from "@/lib/db/rules";
 import { formatCurrency, formatDate, formatPercent } from "@/lib/format";
 import { thumbUrl } from "@/lib/image";
 import { PLATFORM_COLOR, PLATFORM_LABEL } from "@/lib/platforms";
@@ -55,15 +55,17 @@ export default function ProductDetailScreen() {
     isRefetching: productRefetching,
     refetch: refetchProduct,
   } = useQuery({ queryKey: ["product", id], queryFn: () => getProductDetail(id) });
-  const { data: rules, isError: kurallarHata, refetch: kurallariYenile } = useQuery({ queryKey: ["rules"], queryFn: getRules });
+  const { data: hamKurallar, isError: kurallarHata, refetch: kurallariYenile } = useQuery({ queryKey: ["rules"], queryFn: getRules });
   const { data: settings, isError: ayarlarHata, refetch: ayarlariYenile } = useQuery({
     queryKey: ["settings"],
     queryFn: getSettingsMap,
   });
   // Kurallar/ayarlar gelmeden kâr HESAPLANMAZ: eskiden bu sırada "Maliyet girilmemiş" ve "Maliyet
   // ekle" görünüyordu (yanlış). Yüklenirken iskelet, gelmezse "tekrar dene" (denetim, 23 Kas 2026).
+  const reklamHata = kurallarReklamBilinmiyor(hamKurallar);
+  const rules = reklamHata ? undefined : hamKurallar;
   const kurallarHazir = !!rules && !!settings;
-  const kurallarDustu = !kurallarHazir && (kurallarHata || ayarlarHata);
+  const kurallarDustu = !kurallarHazir && (kurallarHata || ayarlarHata || reklamHata);
   const kurallariTekrarDene = () => {
     void kurallariYenile();
     void ayarlariYenile();
@@ -80,25 +82,28 @@ export default function ProductDetailScreen() {
   // GRUBU). Varyant grubu bir tur unutulmuştu: detaydaki "Varyant grubu" bölümü eski stoğu
   // gösteriyor, stok düşüp geri gelince eski değerde takılı kalıyordu.
   const stockMutation = useMutation({
+    scope: { id: "stock:" + id },
+    retry: false,
     mutationFn: (delta: number) => adjustProductStock(id, delta),
     onMutate: async (delta: number) => {
       void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
-      await Promise.all([
+      void Promise.all([
         qc.cancelQueries({ queryKey: ["product", id] }),
         qc.cancelQueries({ queryKey: ["dashboard-data"] }),
         qc.cancelQueries({ queryKey: ["variant-group"] }),
       ]);
       const oncekiStok = qc.getQueryData<ProductDetail>(["product", id])?.stock;
       if (oncekiStok != null) stoklariYama(qc, [{ id, stock: Math.max(0, oncekiStok + delta) }]);
-      return { oncekiStok };
+      return stokYazimiBaslat(qc, id, oncekiStok);
     },
-    onError: (_e, _v, ctx) => {
-      if (ctx?.oncekiStok != null) stoklariYama(qc, [{ id, stock: ctx.oncekiStok }]);
+    onError: () => {
+      Alert.alert("Stok doğrulanamadı", "Tekrar değiştirmeden önce güncel stoğu kontrol et.");
     },
-    onSuccess: (stock) => {
-      stoklariYama(qc, [{ id, stock }]);
-    },
-    onSettled: () => {
+    onSettled: (sonuc, _hata, _delta, bitir) => {
+      const son = bitir?.(sonuc);
+      if (!son) return;
+      const stock = son.stock;
+      if (stock !== undefined) stoklariYama(qc, [{ id, stock }]);
       // Tampon ÖNCE boşalır: yoksa liste tazelemesi yazımdan önceki stoğu getirip doğru
       // değerin üstüne yazıyordu (bkz. invalidateProductSuperset).
       invalidateProductSuperset();
@@ -117,28 +122,35 @@ export default function ProductDetailScreen() {
     }, [qc])
   );
 
-  // Takma ad — iyimser düzenleme.
   const [aliasOpen, setAliasOpen] = useState(false);
   const [aliasDraft, setAliasDraft] = useState("");
+  const [aliasOriginal, setAliasOriginal] = useState<string | null>(null);
   const aliasMutation = useMutation({
-    mutationFn: (a: string) => setProductAlias(id, a),
-    onMutate: async (a: string) => {
-      const v = a.trim() || null;
+    mutationFn: ({ value, original }: { value: string; original: string | null }) =>
+      setProductAlias(id, value, original),
+    onMutate: async ({ value }) => {
       await qc.cancelQueries({ queryKey: ["product", id] });
-      const prev = qc.getQueryData<ProductDetail>(["product", id]);
-      qc.setQueryData<ProductDetail>(["product", id], (o) => (o ? { ...o, alias: v } : o));
+      const prev = qc.getQueryData<ProductDetail>(["product", id])?.alias;
+      qc.setQueryData<ProductDetail>(["product", id], o => o ? { ...o, alias: value || null } : o);
       return { prev };
     },
-    onError: (_e, _v, ctx) => {
-      if (ctx?.prev) qc.setQueryData(["product", id], ctx.prev);
+    onError: (_e, { value }, ctx) => {
+      // Takma ad hatası sırasında aynı ürüne gelen stok değişikliği geri alınmaz.
+      qc.setQueryData<ProductDetail>(["product", id], o =>
+        o && o.alias === (value || null) ? { ...o, alias: ctx?.prev ?? null } : o);
+      Alert.alert("Takma ad doğrulanamadı", "Bağlantını kontrol edip ürünü yenile.");
     },
-    onSuccess: (_d, a) => {
-      // Takma ad listede de görünüyor — liste önbelleği yeniden kurulmadan yamalanır.
+    onSuccess: ({ alias, cakisma }) => {
       invalidateProductSuperset();
-      const v = a.trim() || null;
-      qc.setQueryData<ProductDetail[]>(["dashboard-data"], (o) =>
-        o ? o.map((p) => (p.id === id ? { ...p, alias: v } : p)) : o
-      );
+      qc.setQueryData<ProductDetail>(["product", id], o => o ? { ...o, alias } : o);
+      for (const kok of ["dashboard-data", "match-products"]) {
+        const q = qc.getQueryCache().find({ queryKey: [kok], exact: true });
+        const eski = q?.state.data;
+        if (q && Array.isArray(eski) && eski.some(p => p.id === id && p.alias !== alias)) {
+          q.setState({ data: eski.map(p => p.id === id ? { ...p, alias } : p) });
+        }
+      }
+      if (cakisma) Alert.alert("Takma ad değişti", "Başka bir yerde kaydedilen güncel değer gösteriliyor.");
     },
   });
 
@@ -180,7 +192,10 @@ export default function ProductDetailScreen() {
 
   const stock = product.stock;
   const kaydetAlias = () => {
-    aliasMutation.mutate(aliasDraft);
+    const value = aliasDraft.trim();
+    if (!aliasMutation.isPending && value !== (aliasOriginal ?? "").trim()) {
+      aliasMutation.mutate({ value, original: aliasOriginal });
+    }
     setAliasOpen(false);
   };
 
@@ -207,9 +222,11 @@ export default function ProductDetailScreen() {
             ) : null}
             <Pressable
               onPress={() => {
+                setAliasOriginal(product.alias ?? null);
                 setAliasDraft(product.alias ?? "");
                 setAliasOpen(true);
               }}
+              disabled={aliasMutation.isPending}
               hitSlop={6}
               accessibilityRole="button"
               accessibilityLabel="Takma adı düzenle"
@@ -456,6 +473,7 @@ export default function ProductDetailScreen() {
               <Input
                 value={aliasDraft}
                 onChangeText={setAliasDraft}
+                maxLength={80}
                 placeholder="örn. Kırmızı Kedi Figürü"
                 autoFocus
                 returnKeyType="done"

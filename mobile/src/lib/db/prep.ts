@@ -1,4 +1,5 @@
 import { execute, query, writeBatch } from "@/lib/turso";
+import { PREP_READ_SQL, prepReadSince, prepStatements } from "@core/prep-writer";
 
 /**
  * Paketleme "hazırlandı" işaretleri — masaüstüyle ORTAK (şema v46, `PrepDone`).
@@ -7,49 +8,33 @@ import { execute, query, writeBatch } from "@/lib/turso";
  * masaüstünde tarayıcının oturum deposundaydı; yani yalnız o cihazda, yalnız o oturumda
  * yaşıyordu. Artık iki cihaz aynı satırları görüyor.
  *
- * Anahtar (`key`) hazırlık satırının kimliği: `id:<productId>` ya da `ad:<ürün adı>` — gruplama
- * ortak çekirdekte (`@core/prep-list`) yapıldığı için iki cihaz AYNI anahtarı üretir.
+ * Sipariş, platform ve adet değiştiğinde eski işaret yeni kaleme taşınmaz.
  */
 
-/** Tablo eski sürüm bir cihazda henüz yaratılmamış olabilir → ilk dokunuşta garanti et. */
-async function ensurePrepSchema(): Promise<void> {
-  await execute(
-    `CREATE TABLE IF NOT EXISTS "PrepDone" (
-       "key" TEXT NOT NULL PRIMARY KEY,
-       "doneAt" DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
-     )`
-  ).catch(() => {
-    /* yazma izni/ağ yoksa okuma yine denenir; liste işaretsiz çalışır */
-  });
-}
-
-export async function getPrepDone(): Promise<string[]> {
-  await ensurePrepSchema();
-  const rows = await query<{ key: string }>(`SELECT key FROM "PrepDone"`);
-  return (rows as unknown as { key: string }[]).map((r) => String(r.key));
-}
-
-/** Tek satırı işaretle/işareti kaldır. */
-export async function setPrepDone(key: string, done: boolean): Promise<void> {
-  await ensurePrepSchema();
-  if (done) {
-    // ⚠️ TARİH ISO METİN — `CURRENT_TIMESTAMP` DEĞİL. SQLite'ın kendi damgası "YYYY-MM-DD HH:MM:SS"
-    // biçiminde (T'siz, UTC ama öyle görünmüyor); okurken yerel sanılırsa 3 saat kayıyor.
-    // Masaüstü Prisma üzerinden ISO yazıyor; iki cihazın aynı kolona iki biçim yazması,
-    // projedeki en pahalı hataların kaynağıydı.
-    await execute(
-      `INSERT INTO "PrepDone" ("key", "doneAt") VALUES (?, ?)
-       ON CONFLICT("key") DO UPDATE SET "doneAt" = excluded."doneAt"`,
-      [key, new Date().toISOString()]
-    );
-  } else {
-    await execute(`DELETE FROM "PrepDone" WHERE "key" = ?`, [key]);
+/** Eski kurulumda eksik tabloyu ilk erişimde oluştur. Bağlantı hatasında yazmayı tekrarlama. */
+async function withPrepTable<T>(run: () => Promise<T>): Promise<T> {
+  try {
+    return await run();
+  } catch (error) {
+    if (!(error instanceof Error) || !/no such table:\s*(?:main\.)?PrepDone\b/i.test(error.message)) throw error;
+    await execute(`CREATE TABLE IF NOT EXISTS "PrepDone" (
+      "key" TEXT NOT NULL PRIMARY KEY,
+      "doneAt" DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+    )`);
+    return run();
   }
 }
 
-/** Listeyi sıfırla (paketleme bitti). Tek gidişte — 20 satır için 20 ağ turu atmasın. */
-export async function clearPrepDone(keys: string[]): Promise<void> {
-  if (keys.length === 0) return;
-  await ensurePrepSchema();
-  await writeBatch(keys.map((k) => ({ sql: `DELETE FROM "PrepDone" WHERE "key" = ?`, args: [k] })));
+export async function getPrepDone(): Promise<string[]> {
+  const rows = await withPrepTable(() => query<{ key: string }>(PREP_READ_SQL, [prepReadSince()]));
+  return rows.map((r) => r.key);
+}
+
+export async function setPrepDone(keys: string[], done: boolean): Promise<void> {
+  const stmts = prepStatements(keys, done);
+  if (!stmts.length) return;
+  await withPrepTable(async () => {
+    if (stmts.length === 1) await execute(stmts[0].sql, stmts[0].args);
+    else await writeBatch(stmts);
+  });
 }

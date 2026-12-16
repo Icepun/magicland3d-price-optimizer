@@ -37,6 +37,7 @@ const h = vi.hoisted(() => ({
     manualRows: [] as any[],
     manualArgs: null as any,
     sharedCalls: 0,
+    cached: null as { at: number; body: unknown } | null,
     /** Doluysa paylaşılan hesap gerçek hesabı çalıştırmadan bu gövdeyi döndürür. */
     sharedResult: null as any,
     /** Doluysa paylaşılan hesap bu mesajla patlar. */
@@ -50,7 +51,7 @@ vi.mock("@/lib/route-cache", () => ({
 }));
 vi.mock("@/lib/orders-cache", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/orders-cache")>()),
-  getOrdersCache: () => null,
+  getOrdersCache: () => h.state.cached,
   isOrdersRefreshing: () => false,
   setOrdersRefreshing: () => {},
   // Rota artık paylaşılan hesabı KENDİ kopyasıyla değil bu uçla çağırıyor (nesil koruması orada).
@@ -75,6 +76,7 @@ vi.mock("@/lib/prisma", () => {
   return {
     prisma: {
       product: table(),
+      $queryRaw: vi.fn(async () => []),
       commissionRule: table(),
       cargoRule: table(),
       expenseRule: table(),
@@ -188,7 +190,7 @@ vi.mock("@/lib/manual-orders", () => ({
   parseManualOrderBreakdown: () => ({ breakdown: { commissionCost: 0, missingCostItems: 0 } }),
 }));
 
-const { GET } = await import("./route");
+const { GET, HEAD } = await import("./route");
 const { trendyolIadeOnbelleginiSifirla } = await import("@/lib/trendyol-iadeleri");
 
 const now = () => new Date().toISOString();
@@ -232,6 +234,7 @@ beforeEach(async () => {
   h.state.manualRows = [];
   h.state.manualArgs = null;
   h.state.sharedCalls = 0;
+  h.state.cached = null;
   h.state.sharedResult = null;
   h.state.sharedError = null;
 });
@@ -243,6 +246,66 @@ const trendyolOrder = () => ({
   orderDate: Date.now(),
   totalPrice: 250,
   lines: [{ barcode: "BAR-1", productName: "Ürün", quantity: 1, price: 250 }],
+});
+
+describe("siparişler arka plan yenilemesi", () => {
+  const kontrol = (ek = "") => HEAD(new Request("http://localhost/api/orders" + ek, { method: "HEAD" }) as NextRequest);
+
+  it("sıcak listeyi JSON'a çevirmez, normal GET gövdeyi aynen verir", async () => {
+    const toJSON = vi.fn(() => ({ orders: [1] }));
+    h.state.cached = { at: Date.now(), body: { toJSON } };
+    const cevap = await kontrol();
+    expect(cevap.status).toBe(200);
+    expect(cevap.body).toBeNull();
+    expect(toJSON).not.toHaveBeenCalled();
+    expect(h.state.sharedCalls).toBe(0);
+    const liste = await GET(new Request("http://localhost/api/orders") as NextRequest);
+    expect(await liste.json()).toEqual({ orders: [1] });
+    expect(toJSON).toHaveBeenCalledOnce();
+  });
+
+  it.each(["", "?fresh=1"])("listeyi hesaplar ama göndermeden biter (%s)", async ek => {
+    if (ek) h.state.cached = { at: Date.now(), body: { orders: [] } };
+    const toJSON = vi.fn(() => { throw new Error("gövde üretilmemeli"); });
+    h.state.sharedResult = { toJSON };
+    expect((await kontrol(ek)).status).toBe(200);
+    expect(h.state.sharedCalls).toBe(1);
+    expect(toJSON).not.toHaveBeenCalled();
+  });
+
+  it("GET gün değişince önceki pencereyi sunmadan yeniden hesaplar", async () => {
+    h.state.cached = { at: Date.now() - 86_400_000, body: { orders: ["eski"] } };
+    h.state.sharedResult = { orders: ["yeni"] };
+    const liste = await GET(new Request("http://localhost/api/orders") as NextRequest);
+    expect(h.state.sharedCalls).toBe(1);
+    expect(await liste.json()).toEqual({ orders: ["yeni"] });
+  });
+
+  it("hesap sırasında kaynak değişirse hata anında önceki mağazanın listesini döndürmez", async () => {
+    h.state.cached = { at: Date.now() - 86_400_000, body: { orders: ["eski"] } };
+    let reddet!: (hata: Error) => void;
+    h.state.sharedResult = new Promise((_, reject) => { reddet = reject; });
+    const istek = GET(new Request("http://localhost/api/orders") as NextRequest);
+    expect(h.state.sharedCalls).toBe(1);
+    h.state.cached = { at: Date.now(), body: { orders: ["başka mağaza"] } };
+    reddet(new Error("geçici kesinti"));
+    const yanit = await istek;
+    expect(yanit.status).toBe(500);
+    expect(await yanit.json()).not.toHaveProperty("orders");
+  });
+
+  it("canlı hesap hatasını yutmaz, başka güne ait önbellek yalnız normal isteği kurtarır", async () => {
+    h.state.cached = { at: Date.now() - 86_400_000, body: { orders: [] } };
+    h.state.sharedError = "geçici kesinti";
+    const canli = await kontrol("?fresh=1");
+    expect(canli.status).toBe(500);
+    expect(canli.body).toBeNull();
+    expect((await kontrol()).status).toBe(200);
+    const liste = await GET(new Request("http://localhost/api/orders") as NextRequest);
+    expect(liste.status).toBe(200);
+    expect(await liste.json()).toEqual({ orders: [] });
+    expect(h.state.sharedCalls).toBe(3);
+  });
 });
 
 describe("siparişler ucu — hesap ve hata yolu", () => {

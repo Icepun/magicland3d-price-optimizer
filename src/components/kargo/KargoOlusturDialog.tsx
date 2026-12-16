@@ -150,6 +150,8 @@ export function KargoOlusturDialog({
       if (baski.ok) toast.success("Kargo oluşturuldu, etiket basıldı");
       else toast.success("Kargo oluşturuldu");
     } catch (e) {
+      void qc.invalidateQueries({ queryKey: ["kargo-gonderileri"] });
+      void hazirlik.refetch();
       setHata(e instanceof Error ? e.message : "Kargo oluşturulamadı.");
       setAsama("form");
     }
@@ -203,7 +205,9 @@ export function KargoOlusturDialog({
                   </Link>
                 </Bilgi>
               )}
-              {engel === "acik" && <Bilgi ton="bilgi">Bu siparişin kargosu zaten oluşturuldu ({h.acikGonderi?.barkod}).</Bilgi>}
+              {engel === "acik" && <Bilgi ton="bilgi">{h.acikGonderi?.durum === "dogrulama"
+                ? "Bu pencereyi kapatıp siparişteki barkodu doğrula."
+                : `Bu siparişin kargosu zaten oluşturuldu (${h.acikGonderi?.barkod}).`}</Bilgi>}
               {engel && engel !== "hesap" && engel !== "acik" && <Bilgi ton="hata">{engel}</Bilgi>}
               {!engel && h.siparis.shopifydaGonderildi && (
                 <Bilgi ton="uyari">Bu sipariş Shopify&apos;da zaten gönderildi olarak işaretli.</Bilgi>

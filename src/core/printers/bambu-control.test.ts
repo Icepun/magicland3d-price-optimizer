@@ -80,8 +80,53 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  vi.unstubAllGlobals();
   vi.useRealTimers();
   dropBambuConns(HOST, SERIAL);
+});
+
+describe("Bambu bağlantısı uzun süre kesildiğinde", () => {
+  const olay = (ad: string) => client().handlers[ad]?.forEach(f => f());
+  it("uyanınca eski MQTT raporunu ve komut kanalını bırakır, tek yeni bağlantı açar", async () => {
+    await setup("RUNNING");
+    const eski = client();
+    vi.stubGlobal("__MLHUB_POWER_GEN__", 2);
+    const ilk = getBambuStatus(HOST, CODE, SERIAL);
+    const ikinci = getBambuStatus(HOST, CODE, SERIAL);
+    expect(h.clients).toHaveLength(2);
+    await expect(bambuControl(HOST, CODE, SERIAL, "pause")).rejects.toThrow(/bağlı değil/);
+    expect(eski.published).toHaveLength(0);
+    olay("connect");
+    push({ gcode_state: "IDLE" });
+    eski.handlers.message?.forEach(f => f("t", Buffer.from('{"print":{"gcode_state":"RUNNING"}}')));
+    await vi.advanceTimersByTimeAsync(3000);
+    for (const p of [ilk, ikinci]) expect((await p).gcodeState).toBe("IDLE");
+  });
+
+  it("kısa kesintide son durumu korur ama her başarısız denemede süreyi baştan başlatmaz", async () => {
+    await setup("RUNNING");
+    olay("offline");
+    for (let i = 1; i <= 720; i++) {
+      await vi.advanceTimersByTimeAsync(5000);
+      olay("reconnect");
+      olay("close");
+      if (i === 1 || i === 2 || i === 3 || i === 720) {
+        expect((await getBambuStatus(HOST, CODE, SERIAL)).online, i + ". deneme").toBe(i < 3);
+      }
+    }
+    expect(h.clients).toHaveLength(1);
+    olay("connect");
+    push({ gcode_state: "IDLE" });
+    expect(await getBambuStatus(HOST, CODE, SERIAL)).toMatchObject({ online: true, gcodeState: "IDLE" });
+    olay("close");
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect((await getBambuStatus(HOST, CODE, SERIAL)).online).toBe(true);
+  });
+  it("rapor bekçisi kopardığı bağlantının eski baskısını canlı olarak döndürmez", async () => {
+    await setup("RUNNING");
+    await vi.advanceTimersByTimeAsync(76_000);
+    expect((await getBambuStatus(HOST, CODE, SERIAL)).online).toBe(false);
+  });
 });
 
 describe("bambuControl — ön koşul ve tazelik", () => {
@@ -123,7 +168,8 @@ describe("bambuControl — ön koşul ve tazelik", () => {
     await vi.advanceTimersByTimeAsync(30_000);
     const r = await s;
     expect(r.ok).toBe(false);
-    expect(r.ok ? "" : r.e.message).toMatch(/uygulamadı/i);
+    expect(r.ok ? "" : r.e.message).toContain("sonucu doğrulanamadı");
+    expect(client().published.filter(m => m.payload.includes('"command":"resume"'))).toHaveLength(1);
   });
 
   it("durum BAYATSA komut gönderilmeden net hata verilir", async () => {

@@ -30,7 +30,7 @@ import { getPrepDone } from "@/lib/db/prep";
 import { getPrinterSnapshots, type PrinterSnapshot } from "@/lib/db/printers";
 import { thumbUrl } from "@/lib/image";
 import { durumBilgisi, kalanSure, yazicilariSirala } from "@/lib/yazici-durum";
-import { satirBayatMi } from "@/lib/yazici-tazelik";
+import { kalanBaskiSn, satirBayatMi, yaziciCanli } from "@/lib/yazici-tazelik";
 import { getSpools } from "@/lib/db/spools";
 import { formatNumber } from "@/lib/format";
 import { prepItemsFromOrders } from "@/lib/prep";
@@ -44,14 +44,15 @@ import { color, radius, space } from "@/theme/tokens";
 
 
 /** Tek yazıcı kartı: solda durum renginde çizgi, baskının görseli, durum, iş, ilerleme, kalan süre, ısılar. */
-function YaziciKarti({ s, bayat }: { s: PrinterSnapshot; bayat: boolean }) {
+function YaziciKarti({ s, simdi }: { s: PrinterSnapshot; simdi: number }) {
+  const bayat = satirBayatMi(s.updatedAt, simdi);
   // Satır eskiyse (masaüstü kapalı / uyuyor) durum BİLİNMİYOR: eski "%45 basıyor" canlı gibi gösterilmez.
   const info = bayat ? { label: "Canlı değil", color: color.textFaint } : durumBilgisi(s.status, Boolean(s.online));
   const cevrimdisi = bayat || !s.online || s.status === "offline";
   const aktif = !cevrimdisi && (s.status === "printing" || s.status === "paused");
   const isVar = !cevrimdisi && (aktif || s.status === "finished" || s.status === "error");
   const oran = s.status === "finished" ? 1 : Math.max(0, Math.min(1, s.progress || 0));
-  const kalan = aktif ? kalanSure(s.etaSec) : null;
+  const kalan = aktif ? kalanSure(kalanBaskiSn(s, simdi)) : null;
   // Dilimleyicinin plaka önizlemesi (masaüstü R2'ye koyar) varsa o — Bambu işinde tek görsel bu.
   const gorsel = isVar ? (s.detay?.plateUrl ?? (s.productImage ? thumbUrl(s.productImage, 120) : null)) : null;
   return (
@@ -122,7 +123,7 @@ function YaziciKarti({ s, bayat }: { s: PrinterSnapshot; bayat: boolean }) {
 
 /** Üstteki durum şeridi: kaç yazıcı yazdırıyor / duraklatıldı / hazır / hatada (masaüstü renkleriyle). */
 function DurumSeridi({ yazicilar, simdi }: { yazicilar: PrinterSnapshot[]; simdi: number }) {
-  const canli = yazicilar.filter((s) => s.online && !satirBayatMi(s.updatedAt, simdi));
+  const canli = yazicilar.filter((s) => yaziciCanli(s, simdi));
   const say = (d: string) => canli.filter((s) => s.status === d).length;
   const hucreler: { durum: string; label: string }[] = [
     { durum: "printing", label: "Yazdırıyor" },
@@ -210,11 +211,11 @@ export default function AtolyeScreen() {
   });
 
   const snaps = printers.data ?? [];
-  const basanlar = snaps.filter((s) => s.online && !satirBayatMi(s.updatedAt, simdi) && (s.status === "printing" || s.status === "paused"));
+  const basanlar = snaps.filter((s) => yaziciCanli(s, simdi) && (s.status === "printing" || s.status === "paused"));
   // Atölye DÖRT YAZICININ DÖRDÜNÜ gösterir. Bir tur yalnız basan ve hatalı olanlar listeleniyordu;
   // işi biten ya da boştaki yazıcı hiç görünmüyor, "yazıcım nerede" sorusu doğuyordu.
   const yazicilar = yazicilariSirala(snaps);
-  const cevrimici = snaps.filter((s) => s.online && !satirBayatMi(s.updatedAt, simdi)).length;
+  const cevrimici = snaps.filter((s) => yaziciCanli(s, simdi)).length;
 
   // Filament uyarıları ortak çekirdekten — zil ve Filament ekranıyla AYNI kural.
   const gruplar = groupSpools(spools.data ?? []);
@@ -227,7 +228,9 @@ export default function AtolyeScreen() {
   const prepKalan = useMemo(() => {
     if (!orders.data) return 0;
     const isaretli = new Set(prepDone.data ?? []);
-    return prepItemsFromOrders(visibleOrders(orders.data.orders), urunler.data).filter((i) => !isaretli.has(i.key)).length;
+    return prepItemsFromOrders(visibleOrders(orders.data.orders), urunler.data).filter((i) =>
+      i.marks.some((m) => !isaretli.has(m.key))
+    ).length;
   }, [orders.data, urunler.data, prepDone.data]);
 
   const hata = printers.error ?? spools.error;
@@ -305,7 +308,7 @@ export default function AtolyeScreen() {
           ) : null}
           {yazicilar.map((s, i) => (
             <FadeInView key={s.printerConfigId} index={i}>
-              <YaziciKarti s={s} bayat={satirBayatMi(s.updatedAt, simdi)} />
+              <YaziciKarti s={s} simdi={simdi} />
             </FadeInView>
           ))}
 

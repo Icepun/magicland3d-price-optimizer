@@ -102,6 +102,10 @@ export interface YaziciDetay {
   toolColors: (string | null)[];
   /** Parça iptali yapılabilen baskıda (2+ etiketli parça) parçalar; değilse boş. */
   parcalar: YaziciParca[];
+  /** Klipper'da seçimin ait olduğu iş. Bambu anahtarı doğrudan parça adında taşır. */
+  partJobKey: string | null;
+  /** Pause, resume ve cancel hedefi. Bambu parça adı zaten kendi kimliğini içerir. */
+  controlJobKey?: string | null;
   /** İptal edilmiş parçaların adları (`YaziciParca.ad`). */
   iptalParcalar: string[];
   /** Baskı devam edince iptal edilecek parçalar (Bambu: duraklatılmışken istenen). */
@@ -130,6 +134,8 @@ export const BOS_DETAY: YaziciDetay = {
   live: null,
   toolColors: [],
   parcalar: [],
+  partJobKey: null,
+  controlJobKey: null,
   iptalParcalar: [],
   bekleyenParcalar: [],
   atlanmayanParcalar: [],
@@ -228,11 +234,27 @@ export function yaziciDetayOku(json: string | null | undefined): YaziciDetay | n
       ? d.toolColors.map((c) => (typeof c === "string" && /^#[0-9a-fA-F]{6}$/.test(c) ? c : null))
       : [],
     parcalar: parcalarOku(d.parcalar),
+    partJobKey: metin(d.partJobKey),
+    controlJobKey: metin(d.controlJobKey) ?? metin(d.partJobKey),
     iptalParcalar: adListesi(d.iptalParcalar),
     // Eski masaüstü bu alanları yazmaz → boş.
     bekleyenParcalar: adListesi(d.bekleyenParcalar),
     atlanmayanParcalar: adListesi(d.atlanmayanParcalar),
   };
+}
+
+/** Eski masaüstü yalnız ham adı alabilir. Yeni ekran iş anahtarını seçim anında sabitler. */
+export function parcaKomutu(ad: string, jobKey: string | null) {
+  return jobKey ? "part-v1:" + JSON.stringify([jobKey, ad]) : ad;
+}
+
+export function parcaKomutuOku(param: string): { ad: string; jobKey?: string } {
+  if (!param.startsWith("part-v1:")) return { ad: param };
+  const veri: unknown = JSON.parse(param.slice("part-v1:".length));
+  if (!Array.isArray(veri) || veri.length !== 2 || !veri.every(v => typeof v === "string" && v.length)) {
+    throw new Error("Baskı ve parça seçimi doğrulanamadı.");
+  }
+  return { jobKey: veri[0], ad: veri[1] };
 }
 
 function adListesi(v: unknown): string[] {

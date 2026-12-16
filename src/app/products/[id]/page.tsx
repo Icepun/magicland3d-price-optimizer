@@ -2,7 +2,8 @@
 
 import { use, useState, useEffect, useMemo, memo, useCallback, useDeferredValue, useRef } from "react";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
-import { patchProductsInCache, urunListesiniYamala } from "@/lib/products-cache";
+import { patchProductsInCache, urunAlaniniDegistir, urunListesiniYamala } from "@/lib/products-cache";
+import { useProductAlias } from "@/lib/use-product-alias";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -48,6 +49,8 @@ import { ekFilamentleriOku, ekFilamentleriYaz } from "@/core/filament-karisimi";
 import { belowShopifyMinBasket } from "@/core/platform-rules";
 import { computeProfitPreview, computePriceLab, type ProfitPreview } from "@/core/client-pricing";
 import { fetchJson } from "@/lib/fetch-json";
+import { ilanDegisikligi, ilanFormu } from "@/lib/listing-edit";
+import { maliyetDurumu, type MaliyetDurumu } from "@/core/cost-snapshot";
 
 interface FilamentType {
   id: string;
@@ -115,6 +118,8 @@ interface ProductDetail {
     name: string;
     shareModels: boolean;
     products: {
+      desi: number | null;
+      cost: MaliyetDurumu["cost"];
       id: string;
       name: string;
       variantLabel: string | null;
@@ -129,6 +134,26 @@ interface CostSaveAttempt {
   productId: string;
   values: CostValues;
   revision: number;
+}
+
+interface VariantCostAttempt {
+  productId: string;
+  values: CostValues;
+  memberIds: string[];
+  expectedCosts: MaliyetDurumu[];
+}
+
+function maliyetIstegi(v: CostValues) {
+  const { desi, filamentTypeId, packagingOptionId, ...fields } = v;
+  return {
+    desi,
+    cost: {
+      ...fields,
+      costMode: "detailed",
+      filamentTypeId: filamentTypeId || null,
+      packagingOptionId: packagingOptionId || null,
+    },
+  };
 }
 
 const PLATFORM_INFO = {
@@ -218,6 +243,11 @@ export default function ProductDetailPage({
   params: Promise<{ id: string }>;
 }) {
   const { id } = use(params);
+  // Eski üründeki kayıt sırası ve açık onay, yeni varyanta taşınmasın.
+  return <ProductDetailView key={id} id={id} />;
+}
+
+function ProductDetailView({ id }: { id: string }) {
   const queryClient = useQueryClient();
 
   const {
@@ -229,7 +259,7 @@ export default function ProductDetailPage({
     isFetching: detayCekiliyor,
   } = useQuery<ProductDetail>({
     queryKey: ["product", id],
-    queryFn: () => fetchJson(`/api/products/${id}`),
+    queryFn: ({ signal }) => fetchJson(`/api/products/${id}`, { signal }),
     // Açılışta HER ZAMAN tazele (uç hafif: iki paralel sorgu). Önbellekten açılan detay telefonda
     // değişen maliyeti göstermiyor, form eski değerle açılıyordu (denetim, 23 Kas 2026).
     refetchOnMount: "always",
@@ -244,14 +274,14 @@ export default function ProductDetailPage({
   // Önbellekten açılan detay da telefonda değişen stoğu göstersin (tek küçük sorgu).
   useFreshStocks(detayAlindi || undefined);
 
-  const { data: filaments = [], isError: filamentsFailed } = useQuery<FilamentType[]>({
+  const { data: filaments, isError: filamentsFailed } = useQuery<FilamentType[]>({
     queryKey: ["filament-types"],
     queryFn: () => fetchJson("/api/filament-types"),
     // Filament türleri nadir değişir → uzun taze; ekleme/düzenleme mutasyonları invalidate eder.
     staleTime: 10 * 60_000,
   });
 
-  const { data: globalSettings = {}, isError: settingsFailed } = useQuery<Record<string, string>>({
+  const { data: globalSettings, isError: settingsFailed } = useQuery<Record<string, string>>({
     queryKey: ["app-settings"],
     queryFn: () => fetchJson("/api/settings"),
   });
@@ -301,9 +331,8 @@ export default function ProductDetailPage({
   // Kimlik formu state (maliyet formu artık izole CostEditor'da → yazarken bu dev sayfa render olmaz)
   const productKey = product?.id ?? "";
   const aliasSource = product?.alias ?? "";
-  const [aliasDraft, setAliasDraft] = useState({ productId: "", value: "" });
-  const aliasInput = aliasDraft.productId === productKey ? aliasDraft.value : aliasSource;
-  const setAliasInput = (value: string) => setAliasDraft({ productId: productKey, value });
+  const [aliasDraft, setAliasDraft] = useState<{ productId: string; value: string; original: string } | null>(null);
+  const aliasInput = aliasDraft?.productId === productKey ? aliasDraft.value : aliasSource;
   const [imageEditorOpen, setImageEditorOpen] = useState(false);
   // Ürün adı yerinde düzenlenir (başlığa tıkla → yaz → Enter). Shopify'dan eklenen ürünün adı da
   // burada değiştirilir; fiyat tazelemesi adı ezmez.
@@ -312,7 +341,7 @@ export default function ProductDetailPage({
   const [kaldirSor, setKaldirSor] = useState(false);
 
   // Paketleme ayarları — globalSettings değişmedikçe yeniden parse etme (her render'da JSON.parse YOK).
-  const packagingSettings = useMemo(() => parsePackagingSettings(globalSettings), [globalSettings]);
+  const packagingSettings = useMemo(() => parsePackagingSettings(globalSettings ?? {}), [globalSettings]);
 
   // ── İzole maliyet formu ⇄ parent köprüsü ──
   // CostEditor tüm input state'ini LOCAL tutar; 250ms debounce'la buraya bildirir. Böylece tuşa
@@ -321,6 +350,13 @@ export default function ProductDetailPage({
   // değişiklik YOKSA form yeniden tohumlanır. Eskiden form yalnız ürün kimliği değişince doluyordu:
   // telefonda değişen maliyet görünmüyor, tek alana dokunmak telefondaki düzenlemeyi eziyordu.
   const [formNesli, setFormNesli] = useState(0);
+  const sonOnay = useRef<MaliyetDurumu | null>(null);
+  const cakisma = useRef(false);
+  const [cakismaMesaji, setCakismaMesaji] = useState("");
+  const cakismayiBildir = (mesaj: string) => {
+    cakisma.current = true;
+    setCakismaMesaji(mesaj);
+  };
   const seededCostValues = useMemo<CostValues | null>(() => {
     if (!product) return null;
     // Seed, "değişti mi?" karşılaştırması ve flush AYNI dönüşümü kullanır (costValuesOf) —
@@ -335,7 +371,10 @@ export default function ProductDetailPage({
   const latestCostRef = useRef<CostValues | null>(null);
   const costRevisionRef = useRef(0);
   const attemptedCostRevisionRef = useRef(0);
+  const pendingInput = useRef(false);
+  const handleCostEdit = useCallback(() => { pendingInput.current = true; }, []);
   const handleCostChange = useCallback((v: CostValues) => {
+    pendingInput.current = false;
     latestCostRef.current = v;
     costRevisionRef.current += 1;
     setCostDraft({ productId: productKey, values: v });
@@ -364,11 +403,14 @@ export default function ProductDetailPage({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [product?.id, formNesli]);
 
-  // Ürün değişince autosave revizyonlarını sıfırla; form değeri render sırasında ürün anahtarından türetilir.
+  // Aynı ürüne sunucudan yeni veri geldiğinde revizyon geriye gitmemeli.
+  // Farklı ürüne geçişte bileşenin anahtarı değişir ve sayaçlar yeniden başlar.
   useEffect(() => {
     latestCostRef.current = seededCostValues;
-    costRevisionRef.current = 0;
-    attemptedCostRevisionRef.current = 0;
+    attemptedCostRevisionRef.current = costRevisionRef.current;
+    sonOnay.current = product ? maliyetDurumu(product) : null;
+    // Formun açılışı dışında yalnız sunucunun onayladığı yazma başlangıcı değiştirir.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [productKey, seededCostValues]);
 
   // En son GÖNDERİLEN kayıt revizyonu. Tekrar denemesi bekleyen eski bir kayıt (A), sayfadan
@@ -376,8 +418,9 @@ export default function ProductDetailPage({
   const sonGonderilenRevizyonRef = useRef(0);
   const sonKayitBasarisizRef = useRef(false);
   const saveCostMutation = useMutation({
+    scope: { id: `product-cost:${id}` },
     mutationFn: async ({ productId, values: v, revision }: CostSaveAttempt) => {
-      if (revision < sonGonderilenRevizyonRef.current) {
+      if (cakisma.current || !sonOnay.current || revision < sonGonderilenRevizyonRef.current) {
         throw Object.assign(new Error("eskidi"), { eskidi: true, status: 409 });
       }
       sonGonderilenRevizyonRef.current = revision;
@@ -389,20 +432,7 @@ export default function ProductDetailPage({
           method: "PATCH",
           headers: { "Content-Type": "application/json" },
           signal: ctrl.signal,
-          body: JSON.stringify({
-            desi: v.desi,
-            cost: {
-              costMode: "detailed",
-              filamentTypeId: v.filamentTypeId || null,
-              filamentWeight: v.filamentWeight,
-              ekFilamentler: v.ekFilamentler,
-              printTimeHours: v.printTimeHours,
-              wasteRate: v.wasteRate,
-              packagingOptionId: v.packagingOptionId || null,
-              nylonLevel: v.nylonLevel,
-              tapeUsed: v.tapeUsed,
-            },
-          }),
+          body: JSON.stringify({ ...maliyetIstegi(v), expectedCost: sonOnay.current }),
         });
         if (!r.ok) {
           // Sunucu reddettiyse SEBEBİ kullanıcıya göster (eskiden yalnız "HTTP 500" vardı ve
@@ -410,7 +440,10 @@ export default function ProductDetailPage({
           const j = (await r.json().catch(() => null)) as { error?: string } | null;
           throw Object.assign(new Error(j?.error || "Kaydedilemedi"), { status: r.status });
         }
-        return r.json();
+        const data = await r.json() as { saved?: MaliyetDurumu };
+        if (!data.saved || data.saved.id !== productId) throw new Error("Maliyet doğrulanamadı.");
+        sonOnay.current = data.saved;
+        return data;
       } finally {
         clearTimeout(to);
       }
@@ -457,8 +490,16 @@ export default function ProductDetailPage({
       sonKayitBasarisizRef.current = true;
       // Sunucudaki/cache'teki kayıtlı değeri geri al. CostEditor yerel alanları korur; kullanıcı
       // bağlantı geldikten sonra küçük bir düzenlemeyle tekrar kaydetmeyi tetikleyebilir.
-      if (ctx?.prev) queryClient.setQueryData(["product", ctx.productId], ctx.prev);
+      // Beklerken gelen stok, görsel ve kimlik güncellemelerini geri alma.
+      const prev = ctx?.prev;
+      if (prev) queryClient.setQueryData<ProductDetail>(["product", ctx.productId], old =>
+        old ? { ...old, cost: prev.cost, desi: prev.desi } : old
+      );
       const status = (e as { status?: number })?.status ?? 0;
+      if (status === 409) {
+        cakismayiBildir(e.message);
+        void patchProductsInCache(queryClient, [vars.productId]);
+      }
       toast.error(
         status >= 400 && status < 500
           ? e.message // sunucunun kısa açıklaması ("Fire en fazla %100 olabilir")
@@ -467,6 +508,7 @@ export default function ProductDetailPage({
     },
     onSuccess: (_data, { productId }) => {
       sonKayitBasarisizRef.current = false;
+      void queryClient.invalidateQueries({ queryKey: ["orders"], refetchType: "none" });
       // Panel'in ilan sağlığı da bu ürünün kârını içeriyor (staleTime: Infinity → işaretlenmezse eski kalır).
       void queryClient.invalidateQueries({ queryKey: ["dashboard"], refetchType: "none" });
       toast.success("Maliyet kaydedildi");
@@ -478,106 +520,52 @@ export default function ProductDetailPage({
 
   // Bu maliyeti (ve desi) aynı varyant grubundaki TÜM ürünlere uygula
   const applyCostToVariantsMutation = useMutation({
-    mutationFn: () => {
-      const v = costValues;
-      if (!v) return Promise.resolve({});
-      return fetchJson<{ count?: number }>(`/api/products/${id}/apply-cost-to-variants`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          desi: v.desi,
-          cost: {
-            costMode: "detailed",
-            filamentTypeId: v.filamentTypeId || null,
-            filamentWeight: v.filamentWeight,
-            ekFilamentler: v.ekFilamentler,
-            printTimeHours: v.printTimeHours,
-            wasteRate: v.wasteRate,
-            packagingOptionId: v.packagingOptionId || null,
-            nylonLevel: v.nylonLevel,
-            tapeUsed: v.tapeUsed,
-          },
-        }),
-      });
+    // Aynı ürünün otomatik kaydı ve grup kaydı birbirini geçemez.
+    scope: { id: `product-cost:${id}` },
+    mutationFn: async ({ productId, values, memberIds, expectedCosts }: VariantCostAttempt) => {
+      const onay = sonOnay.current;
+      if (cakisma.current || !onay) throw new Error("Önce güncel maliyeti yükle.");
+      // Aynı sırada tamamlanan otomatik kaydı yalnız kaynak üründe kullan.
+      const data = await fetchJson<{ count: number; ids: string[]; saved: MaliyetDurumu[] }>(
+        `/api/products/${productId}/apply-cost-to-variants`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ ...maliyetIstegi(values), memberIds,
+            expectedCosts: expectedCosts.map(m => m.id === productId ? onay : m) }),
+        });
+      sonOnay.current = data.saved.find(m => m.id === productId) ?? null;
+      return data;
     },
-    meta: { blocking: true }, // çok varyanta yayılan ağır yazma → bitene dek ekranı kibarca bloke et
-    onSuccess: (d: { count?: number }) => {
-      // Panel'in ilan sağlığı da bu ürünün kârını içeriyor (staleTime: Infinity → işaretlenmezse eski kalır).
+    meta: { blocking: true },
+    onSuccess: ({ count, ids, saved }, { productId, values }) => {
       void queryClient.invalidateQueries({ queryKey: ["dashboard"], refetchType: "none" });
-      // Maliyet grup üyelerine uygulandı.
-      const groupIds = product?.variantGroup?.products.map((p) => p.id) ?? [];
-      const siblingIds = groupIds.filter((gid) => gid !== id);
-      // Mevcut varyant: aktif sorgu → hemen tazele.
-      queryClient.invalidateQueries({ queryKey: ["price-lab", id] });
-      // Diğer varyantların pasif detay/önizleme cache'lerini TEMİZLE → o varyanta girince taze çekilir.
-      // (refetchOnMount:false olduğundan sadece "stale" işaretlemek yetmiyor; eski maliyet görünüyordu →
-      //  "gir-çık edince geliyor" sorunu. removeQueries: veri silinince bir sonraki ziyarette zorunlu fetch.)
-      for (const sid of siblingIds) {
-        queryClient.removeQueries({ queryKey: ["product", sid] });
-        queryClient.removeQueries({ queryKey: ["profit-preview", sid] });
-        queryClient.removeQueries({ queryKey: ["price-lab", sid] });
-      }
-      // Listede SADECE grup üyelerini güncelle (tüm liste değil → minimum okuma).
-      patchProductsInCache(queryClient, [id, ...groupIds]);
-      toast.success(`Maliyet ${d?.count ?? ""} varyanta uygulandı`);
+      void queryClient.invalidateQueries({ queryKey: ["orders"], refetchType: "none" });
+      // Onay anındaki formu aynı üründe de hemen göster. Yeni bir düzenleme varsa onu koru.
+      const { desi, cost: { ekFilamentler, ...cost } } = maliyetIstegi(values);
+      const durumlar = new Map(saved.map(m => [m.id, m]));
+      queryClient.setQueryData<ProductDetail>(["product", productId], old => old ? {
+        ...old, desi,
+        variantGroup: old.variantGroup && { ...old.variantGroup,
+          products: old.variantGroup.products.map(m => ({ ...m, ...durumlar.get(m.id) })) },
+        cost: { ...old.cost, ...cost, ekFilamentlerJson: ekFilamentleriYaz(ekFilamentler) } as ProductDetail["cost"],
+      } : old);
+      const group = new Set(ids);
+      queryClient.removeQueries({
+        type: "inactive",
+        predicate: ({ queryKey: [key, pid] }) =>
+          group.has(String(pid)) && (key === "profit-preview" || key === "price-lab" || (key === "product" && pid !== productId)),
+      });
+      void patchProductsInCache(queryClient, ids);
+      toast.success(`Maliyet ${count} varyanta uygulandı`);
     },
-    onError: () => toast.error("Varyantlara uygulanamadı"),
+    onError: (error: Error) => {
+      if ((error as { status?: number }).status === 409) cakismayiBildir(error.message);
+      toast.error(error.message || "Varyantlara uygulanamadı");
+    },
   });
 
-  // Takma ad + barkod kaydet. Barkod siparişlerin ürünle eşleşmesini sağlar (UNIQUE);
-  // çakışmada 409 → retry YOK (kalıcı hata). Geçici ağ kopmasında 2 kez tekrar dener.
-  const saveIdentityMutation = useMutation({
-    mutationFn: async () => {
-      const ctrl = new AbortController();
-      const to = setTimeout(() => ctrl.abort(), 12_000);
-      try {
-        const r = await fetch(`/api/products/${id}`, {
-          method: "PATCH",
-          headers: { "Content-Type": "application/json" },
-          signal: ctrl.signal,
-          body: JSON.stringify({ alias: aliasInput.trim() || null }),
-        });
-        if (!r.ok) {
-          const j = (await r.json().catch(() => null)) as { error?: string } | null;
-          throw new Error(j?.error || `HTTP ${r.status}`);
-        }
-        return r.json();
-      } finally {
-        clearTimeout(to);
-      }
-    },
-    retry: 2,
-    retryDelay: (n) => Math.min(1000 * 2 ** n, 4000),
-    // Optimistic: cache'i anında yama → ["product",id] REFETCH YOK (yaz-sonrası donma yok).
-    onMutate: async () => {
-      await queryClient.cancelQueries({ queryKey: ["product", id] });
-      const prev = queryClient.getQueryData<ProductDetail>(["product", id]);
-      const alias = aliasInput.trim() || null;
-      queryClient.setQueryData<ProductDetail | undefined>(["product", id], (old) =>
-        old ? { ...old, alias } : old
-      );
-      // Alias listede gösterilir → orada da optimistic yamala (fetch YOK). Bayat işareti korunur.
-      const eskiAlias = prev?.alias ?? null;
-      urunListesiniYamala<{ id: string; alias?: string | null }>(queryClient, (old) =>
-        old.map((p) => (p.id === id ? { ...p, alias } : p))
-      );
-      return { prev, eskiAlias };
-    },
-    onError: (e: Error, _v, ctx) => {
-      if (ctx?.prev) queryClient.setQueryData(["product", id], ctx.prev);
-      // Listedeki yama da geri alınır (eskiden detay geri dönüyor, liste yanlış kalıyordu).
-      if (ctx) {
-        urunListesiniYamala<{ id: string; alias?: string | null }>(queryClient, (old) =>
-          old.map((p) => (p.id === id ? { ...p, alias: ctx.eskiAlias } : p))
-        );
-      }
-      toast.error(e?.message || "Kaydedilemedi");
-    },
-    onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ["products"], refetchType: "none" });
-      toast.success("Kaydedildi");
-    },
-  });
+  // Takma ad, listedekiyle aynı karşılaştırmalı kaydı kullanır.
+  const saveIdentityMutation = useProductAlias();
 
   const adKaydetMutation = useMutation({
     mutationFn: (name: string) =>
@@ -588,15 +576,10 @@ export default function ProductDetailPage({
       }),
     onMutate: async (name) => {
       await queryClient.cancelQueries({ queryKey: ["product", id] });
-      const prev = queryClient.getQueryData<ProductDetail>(["product", id]);
-      queryClient.setQueryData<ProductDetail | undefined>(["product", id], (old) => (old ? { ...old, name } : old));
-      urunListesiniYamala<{ id: string; name?: string }>(queryClient, (old) =>
-        old.map((p) => (p.id === id ? { ...p, name } : p))
-      );
-      return { prev };
+      return { geriAl: urunAlaniniDegistir(queryClient, id, "name", name) };
     },
     onError: (e: Error, _v, ctx) => {
-      if (ctx?.prev) queryClient.setQueryData(["product", id], ctx.prev);
+      ctx?.geriAl();
       toast.error(e?.message || "Ad kaydedilemedi");
     },
     onSuccess: () => {
@@ -658,21 +641,10 @@ export default function ProductDetailPage({
     },
     onMutate: async (madeToOrder) => {
       await queryClient.cancelQueries({ queryKey: ["product", id] });
-      const prev = queryClient.getQueryData<ProductDetail>(["product", id]);
-      queryClient.setQueryData<ProductDetail | undefined>(["product", id], (old) =>
-        old ? { ...old, madeToOrder } : old
-      );
-      // M2O kâr-etkilemez → listede de optimistic yamala (fetch YOK, anında doğru). Bayat işareti korunur.
-      urunListesiniYamala<{ id: string; madeToOrder?: boolean }>(queryClient, (old) =>
-        old.map((p) => (p.id === id ? { ...p, madeToOrder } : p))
-      );
-      return { prev };
+      return { geriAl: urunAlaniniDegistir(queryClient, id, "madeToOrder", madeToOrder) };
     },
-    onError: (_e, madeToOrder, ctx) => {
-      if (ctx?.prev) queryClient.setQueryData(["product", id], ctx.prev);
-      urunListesiniYamala<{ id: string; madeToOrder?: boolean }>(queryClient, (old) =>
-        old.map((p) => (p.id === id ? { ...p, madeToOrder: !madeToOrder } : p))
-      );
+    onError: (_e, _v, ctx) => {
+      ctx?.geriAl();
       toast.error("Kaydedilemedi — bağlantını kontrol et (geri alındı)");
     },
     onSuccess: (_d, madeToOrder) =>
@@ -691,27 +663,34 @@ export default function ProductDetailPage({
   // → donma yok). costValues (CostEditor'dan 250ms debounce'lu), ürün veya kurallar değişince anında
   // yeniden hesaplanır. Sunucu profit-preview/price-lab route'larıyla BİREBİR aynı @/core mantığı.
   // ÖNİZLEME — UCUZ (~0.4ms): her maliyet değişiminde CANLI hesaplanır → platform kartları anında.
-  const preview: ProfitPreview | undefined = useMemo(() => {
-    if (!product || !costValues || !commissionRules || !cargoRules || !expenseRules) return undefined;
-    return computeProfitPreview({
-      product,
-      cost: costValues,
+  // Stok, görsel ve iyimser maliyet kaydı ürün nesnesini değiştirir. Bunlar
+  // aynı form ve aynı fiyat girdileriyle yeniden hedef fiyat hesabı başlatmasın.
+  const { name, categoryName, currentSalePrice, commissionRate, listings } = product ?? {};
+  const pricingInputs = useMemo(() => {
+    if (pricingRulesFailed || !productKey || !listings || name == null || categoryName == null ||
+        currentSalePrice == null || !filaments || !globalSettings || !adBudgetData ||
+        !commissionRules || !cargoRules || !expenseRules) return undefined;
+    return {
+      product: { id: productKey, name, categoryName, currentSalePrice, commissionRate, listings },
       filaments,
       settings: globalSettings,
       commissionRules,
       cargoRules,
-      adRates: Object.fromEntries(
-        Object.entries(adBudgetData?.oranlar ?? {}).map(([p, o]) => [p, o.oran])
-      ),
+      adRates: Object.fromEntries(Object.entries(adBudgetData.oranlar ?? {}).map(([p, o]) => [p, o.oran])),
       expenseRules,
-    });
-  }, [product, costValues, filaments, globalSettings, commissionRules, cargoRules, expenseRules, adBudgetData]);
+    };
+  }, [pricingRulesFailed, productKey, listings, name, categoryName, currentSalePrice, commissionRate,
+    filaments, globalSettings, adBudgetData, commissionRules, cargoRules, expenseRules]);
+  const preview: ProfitPreview | undefined = useMemo(() => {
+    if (!pricingInputs || !costValues) return undefined;
+    return computeProfitPreview({ ...pricingInputs, cost: costValues });
+  }, [pricingInputs, costValues]);
 
   // Kâr hangi VARSAYIMLARLA çıktı? Fiyatı bu ekranda belirlediğimiz için eksik girdiyi burada
   // söylemek şart: desi boşken kargo 1 desi kabul edilir, ürüne uyan kargo fiyatı yoksa kargo 0₺
   // sayılır — iki durumda da kâr olduğundan yüksek görünür. (Hesap DEĞİŞMEZ, yalnız uyarılır.)
   // Desi 0 bilinçli bir değerdir → uyarı üretmez; yalnız hiç girilmemişse (null) uyarılır.
-  const desiMissing = costValues ? costValues.desi == null && product?.desi == null : false;
+  const desiMissing = costValues ? costValues.desi == null : false;
   const cargoRuleMissingAnywhere = useMemo(
     () =>
       (preview?.platforms ?? []).some((p) => {
@@ -747,26 +726,14 @@ export default function ProductDetailPage({
   // durunca lab boşta yetişir. (useDeferredValue: ara değerleri atlar, düşük öncelikte çalışır.)
   const deferredCost = useDeferredValue(costValues);
   const priceLab = useMemo(() => {
-    if (!product || !deferredCost || !commissionRules || !cargoRules || !expenseRules) return undefined;
-    return computePriceLab({
-      product,
-      cost: deferredCost,
-      filaments,
-      settings: globalSettings,
-      commissionRules,
-      cargoRules,
-      // Platform kartlarıyla AYNI reklam payı — eksikken Lab kartlardan yüksek marj gösteriyordu.
-      adRates: Object.fromEntries(
-        Object.entries(adBudgetData?.oranlar ?? {}).map(([p, o]) => [p, o.oran])
-      ),
-      expenseRules,
-    });
-  }, [product, deferredCost, filaments, globalSettings, commissionRules, cargoRules, expenseRules, adBudgetData]);
+    if (!pricingInputs || !deferredCost) return undefined;
+    return computePriceLab({ ...pricingInputs, cost: deferredCost });
+  }, [pricingInputs, deferredCost]);
 
   // Maliyet OTOMATİK kaydedilir (costValues değişince 800ms sonra) — optimistic, "Kaydet" butonu yok.
   // Form, ürünün kayıtlı maliyetiyle aynıysa kaydetmez (ilk yükleme / değişiklik yok → gereksiz yazma yok).
   useEffect(() => {
-    if (!product || !costValues) return;
+    if (cakisma.current || !product || !costValues || applyCostToVariantsMutation.isPending) return;
     const unchanged = costValuesEqual(costValuesOf(product), costValues);
     const revision = costRevisionRef.current;
     if (unchanged) {
@@ -779,13 +746,13 @@ export default function ProductDetailPage({
     const t = setTimeout(() => {
       const values = latestCostRef.current;
       const latestRevision = costRevisionRef.current;
-      if (!values || latestRevision <= attemptedCostRevisionRef.current || saveCostMutation.isPending) return;
+      if (cakisma.current || !values || pendingInput.current || latestRevision <= attemptedCostRevisionRef.current || saveCostMutation.isPending) return;
       attemptedCostRevisionRef.current = latestRevision;
       saveCostMutation.mutate({ productId: id, values, revision: latestRevision });
     }, 800);
     return () => clearTimeout(t);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [costValues, product, saveCostMutation.isPending]);
+  }, [costValues, product, saveCostMutation.isPending, applyCostToVariantsMutation.isPending]);
 
   // Bekleyen kaydı HEMEN yaz — form sökülürken (varyant değişimi / sayfadan çıkış) çağrılır.
   // Yazma zinciri ~1sn sürüyordu (250ms form → 800ms otomatik kayıt); o süre dolmadan çıkanın
@@ -794,6 +761,11 @@ export default function ProductDetailPage({
   const saveCostMutate = saveCostMutation.mutate;
   const flushCostSave = useCallback(
     (productId: string, values: CostValues) => {
+      // Sunucudan yeni değer geldiğinde eski form sökülür. Önceden kaydedilen
+      // formu tekrar göndermek diğer cihazdaki daha yeni maliyeti ezerdi.
+      if (cakisma.current) return;
+      if (!pendingInput.current && !sonKayitBasarisizRef.current &&
+          costRevisionRef.current <= attemptedCostRevisionRef.current) return;
       const saved = queryClient.getQueryData<ProductDetail>(["product", productId]);
       if (saved && costValuesEqual(costValuesOf(saved), values)) return;
       costRevisionRef.current += 1;
@@ -816,29 +788,48 @@ export default function ProductDetailPage({
   const formuTazeVeriyleEsle = useCallback((taze: ProductDetail | undefined) => {
     if (!taze) return;
     const yazilmamis =
+      pendingInput.current ||
       savePendingRef.current ||
       sonKayitBasarisizRef.current ||
       costRevisionRef.current > attemptedCostRevisionRef.current;
-    if (yazilmamis) return;
+    if (yazilmamis || cakisma.current) return;
     const form = latestCostRef.current;
     if (form && costValuesEqual(costValuesOf(taze), form)) return;
     setCostDraft(null);
     setFormNesli((n) => n + 1);
   }, []);
-  const oncekiCekiliyorRef = useRef(false);
   useEffect(() => {
-    // Bir çekim az önce BİTTİ (iyimser kayıt değil, gerçek sunucu yanıtı).
-    if (oncekiCekiliyorRef.current && !detayCekiliyor) {
-      formuTazeVeriyleEsle(queryClient.getQueryData<ProductDetail>(["product", id]));
-    }
-    oncekiCekiliyorRef.current = detayCekiliyor;
-  }, [detayCekiliyor, formuTazeVeriyleEsle, queryClient, id]);
+    // Hızlı yanıtta React iki çizim arasında hem çekime başlar hem bitirir.
+    // Her yeni veriyi denetle. Form kirliyken veya yazma sürerken üstüne yazılmaz.
+    if (detayAlindi && !detayCekiliyor) formuTazeVeriyleEsle(product);
+  }, [detayAlindi, detayCekiliyor, formuTazeVeriyleEsle, product]);
 
-  // CostEditor'a STABİL onApply ver (memo bozulmasın) — mutate referansı zaten sabit.
-  const applyMutate = applyCostToVariantsMutation.mutate;
-  // Onaysız çalıştırılmıyor: tek tık 28 ürünün maliyetini birden değiştirebiliyor ve geri alınamıyor.
-  const [applyConfirmOpen, setApplyConfirmOpen] = useState(false);
-  const handleApplyToVariants = useCallback(() => setApplyConfirmOpen(true), []);
+  // Tıklama anındaki değerleri ve onaylanan üyeleri sabitle. Formun 250 ms'lik
+  // önizleme gecikmesi, son düzenlemeden hemen sonra verilen onayı etkilemez.
+  const [applyDraft, setApplyDraft] = useState<VariantCostAttempt | null>(null);
+  const members = product?.variantGroup?.products;
+  const handleApplyToVariants = useCallback((values: CostValues) => {
+    if (!members || members.length < 2) return;
+    if (members.some(m => m.cost === undefined || m.desi === undefined)) {
+      toast.error("Varyant bilgileri eksik. Ürünü yenile.");
+      return;
+    }
+    setApplyDraft({ productId: id, values, memberIds: members.map(m => m.id),
+      expectedCosts: members.map(maliyetDurumu) });
+  }, [id, members]);
+
+  const guncelMaliyetiYukle = async () => {
+    const r = await refetchProduct();
+    if (!r.isSuccess || !r.data) { toast.error("Ürün yenilenemedi. Form korundu."); return; }
+    pendingInput.current = false;
+    sonKayitBasarisizRef.current = false;
+    attemptedCostRevisionRef.current = costRevisionRef.current;
+    sonOnay.current = maliyetDurumu(r.data);
+    cakisma.current = false;
+    setCakismaMesaji("");
+    setCostDraft(null);
+    setFormNesli(n => n + 1);
+  };
 
   // Bu ürünü elle tazele (her ihtimale karşı) — uygulama mount'ta otomatik refetch yapmaz, bu yüzden
   // başka cihazdaki değişiklik veya kargo/komisyon kuralı güncellemesi için manuel yenileme.
@@ -846,16 +837,13 @@ export default function ProductDetailPage({
   const handleRefresh = useCallback(async () => {
     setRefreshing(true);
     try {
-      await Promise.all([
-        queryClient.refetchQueries({ queryKey: ["product", id] }),
-        // Kurallar/ayarlar da tazelensin → önizleme + Fiyat Lab (istemcide) güncel kurallarla yeniden hesaplanır.
-        queryClient.refetchQueries({ queryKey: ["commission-rules"] }),
-        queryClient.refetchQueries({ queryKey: ["cargo-rules"] }),
-        queryClient.refetchQueries({ queryKey: ["expense-rules"] }),
-        queryClient.refetchQueries({ queryKey: ["app-settings"] }),
-        queryClient.refetchQueries({ queryKey: ["price-history", id] }),
-        queryClient.refetchQueries({ queryKey: ["product-models", id] }),
-      ]);
+      const anahtarlar = [
+        ["product", id], ["commission-rules"], ["cargo-rules"], ["expense-rules"],
+        ["app-settings"], ["filament-types"], ["ad-budgets"], ["price-history", id], ["product-models", id],
+      ];
+      await Promise.all(anahtarlar.map(queryKey =>
+        queryClient.refetchQueries({ queryKey, type: "active" }, { throwOnError: true })
+      ));
       toast.success("Ürün verileri tazelendi");
     } catch {
       toast.error("Tazelenemedi");
@@ -903,7 +891,8 @@ export default function ProductDetailPage({
     );
   }
 
-  if (isError || !product) {
+  // Yenileme hatası önceden yüklenmiş formu sökmemeli. Taslak CostEditor içinde.
+  if (!product) {
     return (
       <div className="p-6 max-w-xl">
         <Card>
@@ -931,6 +920,11 @@ export default function ProductDetailPage({
 
   return (
     <div className="p-6 space-y-6 mx-auto w-full max-w-[1600px]">
+      {isError && (
+        <p role="alert" className="rounded-lg border border-amber-500/40 bg-amber-500/10 p-3 text-sm text-amber-500">
+          Ürün yenilenemedi. Ekrandaki bilgiler güncel olmayabilir.
+        </p>
+      )}
       {/* Header */}
       <header className="relative flex items-start gap-4 overflow-hidden rounded-2xl bg-card p-4 ring-1 ring-white/[0.07] shadow-[0_24px_60px_-40px_rgba(0,0,0,0.85)] animate-in fade-in slide-in-from-top-2 duration-500 motion-reduce:animate-none">
         {/* Hafif marka ışıltısı — başlık kartı sayfanın geri kalanından ayrılsın. */}
@@ -997,9 +991,16 @@ export default function ProductDetailPage({
               <span className="text-[11px] text-muted-foreground">Takma ad</span>
               <Input
                 value={aliasInput}
-                onChange={(e) => setAliasInput(e.target.value)}
+                onFocus={() => setAliasDraft({ productId: productKey, original: aliasSource, value: aliasSource })}
+                onChange={(e) => setAliasDraft({
+                  productId: productKey, original: aliasDraft?.original ?? aliasSource, value: e.target.value,
+                })}
                 onBlur={() => {
-                  if (aliasInput.trim() !== (product.alias ?? "")) saveIdentityMutation.mutate();
+                  setAliasDraft(null);
+                  if (aliasDraft?.productId !== productKey || aliasInput.trim() === aliasDraft.original.trim()) return;
+                  saveIdentityMutation.mutate({
+                    id, alias: aliasInput.trim() || null, expectedAlias: aliasDraft.original || null,
+                  }, { onSuccess: () => toast.success("Kaydedildi") });
                 }}
                 maxLength={80}
                 placeholder="örn. kırmızı vazo"
@@ -1024,7 +1025,7 @@ export default function ProductDetailPage({
                   {/* Elle giriş: 900 → 0 gibi büyük değişiklikler için (+/- ile tek tek imkânsızdı) */}
                   <StockInput
                     value={product.stock}
-                    onCommit={(next) => setStock(id, next)}
+                    onCommit={(next, initial) => setStock(id, next, initial)}
                     className="text-sm w-[5ch] py-0.5"
                   />
                   <Button
@@ -1139,20 +1140,30 @@ export default function ProductDetailPage({
       <div className="grid grid-cols-1 xl:grid-cols-3 gap-6 items-start">
         {/* Sol: Maliyet formu (izole — yazarken sadece bu kart render olur) */}
         <div className="space-y-4 xl:col-span-1">
-          <CostEditor
-            key={`${id}:${formNesli}`}
-            productId={id}
-            initial={initialCost}
-            filaments={filaments}
-            packagingSettings={packagingSettings}
-            globalSettings={globalSettings}
-            savePending={saveCostMutation.isPending}
-            variantCount={product.variantGroup?.products?.length ?? 0}
-            applyPending={applyCostToVariantsMutation.isPending}
-            onApply={handleApplyToVariants}
-            onChange={handleCostChange}
-            onFlush={flushCostSave}
-          />
+          {filaments && globalSettings ? (
+            <CostEditor
+              key={`${id}:${formNesli}`}
+              productId={id}
+              initial={initialCost}
+              filaments={filaments}
+              packagingSettings={packagingSettings}
+              globalSettings={globalSettings}
+              savePending={saveCostMutation.isPending}
+              conflict={cakismaMesaji}
+              onReload={() => void guncelMaliyetiYukle()}
+              reloading={detayCekiliyor}
+              variantCount={product.variantGroup?.products?.length ?? 0}
+              applyPending={applyCostToVariantsMutation.isPending}
+              onApply={handleApplyToVariants}
+              onEdit={handleCostEdit}
+              onChange={handleCostChange}
+              onFlush={flushCostSave}
+            />
+          ) : filamentsFailed || settingsFailed ? (
+            <ProfitUnavailable onRetry={retryPricingRules} />
+          ) : (
+            <Skeleton className="h-[560px] rounded-xl" />
+          )}
         </div>
 
         {/* Sağ: 3 Platform Yan Yana + hemen altında hedef fiyatlar */}
@@ -1184,6 +1195,7 @@ export default function ProductDetailPage({
                   style={{ animationDelay: `${i * 70}ms`, animationFillMode: "both" }}
                 >
                   <PlatformProfitCard
+                    key={listing?.id ?? "new"}
                     platform={platform}
                     listing={listing ?? null}
                     productId={product.id}
@@ -1240,8 +1252,8 @@ export default function ProductDetailPage({
       )}
 
       <Dialog
-        open={applyConfirmOpen}
-        onOpenChange={(open) => !open && !applyCostToVariantsMutation.isPending && setApplyConfirmOpen(false)}
+        open={applyDraft !== null}
+        onOpenChange={(open) => !open && setApplyDraft(null)}
       >
         <DialogContent>
           <DialogHeader>
@@ -1250,19 +1262,20 @@ export default function ProductDetailPage({
           <p className="text-sm text-muted-foreground">
             Bu maliyet ve desi, gruptaki{" "}
             <strong className="text-foreground tabular-nums">
-              {product.variantGroup?.products?.length ?? 0} ürünün
+              {applyDraft?.memberIds.length ?? 0} ürünün
             </strong>{" "}
             hepsine yazılacak. Eski maliyetleri geri getiremezsin.
           </p>
           <DialogFooter>
-            <Button variant="outline" onClick={() => setApplyConfirmOpen(false)}>
+            <Button variant="outline" onClick={() => setApplyDraft(null)}>
               Vazgeç
             </Button>
             <Button
-              disabled={applyCostToVariantsMutation.isPending}
+              disabled={!applyDraft || applyCostToVariantsMutation.isPending}
               onClick={() => {
-                setApplyConfirmOpen(false);
-                applyMutate();
+                if (!applyDraft) return;
+                applyCostToVariantsMutation.mutate(applyDraft);
+                setApplyDraft(null);
               }}
             >
               Uygula
@@ -1308,24 +1321,22 @@ function PlatformProfitCardImpl({
   const info = PLATFORM_INFO[platform];
   const queryClient = useQueryClient();
 
-  const [editing, setEditing] = useState(false);
   const [matchOpen, setMatchOpen] = useState(false);
-  const listingSource = {
-    key: `${productId}:${listing?.id ?? "new"}:${listing?.salePrice ?? ""}:${listing?.commissionRate ?? ""}:${listing?.barcode ?? ""}`,
-    salePrice: listing?.salePrice ? String(listing.salePrice) : "",
-    // %0 GEÇERLİ bir orandır: eskiden kutu boş görünüyor, kaydedilince "girilmemiş"e dönüyordu.
-    commissionRate: listing?.commissionRate != null ? String(Math.round(listing.commissionRate * 10000) / 100) : "",
-    listingBarcode: listing?.barcode ?? "",
-  };
-  const [listingDraft, setListingDraft] = useState(listingSource);
-  const activeDraft = listingDraft.key === listingSource.key ? listingDraft : listingSource;
+  const [listingDraft, setListingDraft] = useState<ReturnType<typeof ilanFormu> | null>(null);
+  const editing = listingDraft !== null;
+  const setEditing = (open: boolean) => setListingDraft(open ? ilanFormu(listing) : null);
+  const activeDraft = listingDraft ?? ilanFormu(listing);
   const { salePrice, commissionRate, listingBarcode } = activeDraft;
-  const updateListingDraft = (patch: Partial<Omit<typeof listingSource, "key">>) =>
-    setListingDraft((current) => ({
-      ...(current.key === listingSource.key ? current : listingSource),
-      ...patch,
-      key: listingSource.key,
-    }));
+  const updateListingDraft = (patch: Partial<Omit<typeof activeDraft, "ilan">>) =>
+    setListingDraft(current => current ? { ...current, ...patch } : current);
+  const ilanHatasi = (error: Error) => {
+    if ([404, 409].includes((error as { status?: number }).status ?? 0)) {
+      setEditing(false);
+      void queryClient.invalidateQueries({ queryKey: ["product", productId] });
+      void patchProductsInCache(queryClient, [productId]);
+    }
+    toast.error(error.message);
+  };
   const setSalePrice = (value: string) => updateListingDraft({ salePrice: value });
   const setCommissionRate = (value: string) => updateListingDraft({ commissionRate: value });
   const setListingBarcode = (value: string) => updateListingDraft({ listingBarcode: value });
@@ -1342,10 +1353,7 @@ function PlatformProfitCardImpl({
         body: JSON.stringify({
           productId,
           platform,
-          salePrice: parseFloat(salePrice) || 0,
-          commissionRate: commissionRate.trim() !== "" && Number.isFinite(parseFloat(commissionRate)) ? parseFloat(commissionRate) / 100 : null,
-          cargoCost: null, // kargo her zaman otomatik (manuel override kaldırıldı)
-          ...(showBarcodeField ? { barcode: listingBarcode.trim() || null } : {}),
+          ...ilanDegisikligi(activeDraft, showBarcodeField),
         }),
       }),
     onSuccess: () => {
@@ -1360,22 +1368,22 @@ function PlatformProfitCardImpl({
       toast.success(`${info.label} listing'i eklendi`);
       setEditing(false);
     },
-    onError: () => toast.error("Eklenemedi"),
+    onError: ilanHatasi,
   });
 
   const updateListing = useMutation({
-    mutationFn: () =>
-      fetchJson(`/api/listings/${listing!.id}`, {
+    mutationFn: async () => {
+      const body = ilanDegisikligi(activeDraft, showBarcodeField);
+      if (!body) return false;
+      await fetchJson(`/api/listings/${activeDraft.ilan!.id}`, {
         method: "PATCH",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          salePrice: parseFloat(salePrice) || 0,
-          commissionRate: commissionRate.trim() !== "" && Number.isFinite(parseFloat(commissionRate)) ? parseFloat(commissionRate) / 100 : null,
-          // cargoCost GÖNDERİLMEZ: her kayıtta null yazılıp ilandaki kargo bedeli siliniyordu (denetim).
-          ...(showBarcodeField ? { barcode: listingBarcode.trim() || null } : {}),
-        }),
-      }),
-    onSuccess: () => {
+        body: JSON.stringify(body),
+      });
+      return true;
+    },
+    onSuccess: changed => {
+      if (!changed) { setEditing(false); return; }
       queryClient.invalidateQueries({ queryKey: ["product", productId] });
       // Canlı kâr önizlemesini de tazele → yeni komisyon/fiyat/kargo ANINDA hesaba girsin
       // (yoksa oran etiketi güncellenir ama komisyon tutarı sayfaya tekrar girilene dek 0 kalır).
@@ -1384,10 +1392,11 @@ function PlatformProfitCardImpl({
       patchProductsInCache(queryClient, [productId]); // listede yalnız bu ürün (tüm liste değil)
       // Panel'in ilan sağlığı da bu ürünün kârını içeriyor (staleTime: Infinity → işaretlenmezse eski kalır).
       void queryClient.invalidateQueries({ queryKey: ["dashboard"], refetchType: "none" });
+      void queryClient.invalidateQueries({ queryKey: ["price-history", productId] });
       toast.success("Güncellendi");
       setEditing(false);
     },
-    onError: () => toast.error("Güncellenemedi"),
+    onError: ilanHatasi,
   });
 
   // İlan silme geri alınamaz (komisyon ve barkod da gider) → iki adımlı onay.
@@ -1569,7 +1578,7 @@ function PlatformProfitCardImpl({
               variant="ghost"
               size="icon"
               className="h-6 w-6"
-              onClick={() => setEditing((v) => !v)}
+              onClick={() => setEditing(!editing)}
               title="Düzenle"
             >
               <svg className="h-3 w-3" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"/><path d="M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z"/></svg>

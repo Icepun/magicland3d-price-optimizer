@@ -35,6 +35,7 @@
  * "ÇİÇEĞİ" yapar, Python upper() ise "ÇIÇEĞI" — eşleşme kaybolur.)
  */
 export function klipperParamKacisla(deger: string): string {
+  if (/[\r\n\u2028\u2029]/.test(deger) || deger.includes("\0")) throw new Error("Geçersiz parça adı.");
   if (!/[\s'"#;=\\]/.test(deger)) return deger;
   return `"${deger.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`;
 }

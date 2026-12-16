@@ -56,6 +56,36 @@ afterEach(() => {
   vi.unstubAllEnvs();
 });
 
+it("başlıklar gelse de yanıt gövdesi takılırsa 12 saniyede keser ve yazma tekrarlanmaz", async () => {
+  vi.useFakeTimers();
+  try {
+    const { execute } = await modul();
+    let sinyal: AbortSignal | undefined;
+    let birak!: () => void;
+    const bekle = new Promise<void>(r => { birak = r; });
+    const gonder = vi.fn(async (_url: string, init: RequestInit) => {
+      sinyal = init.signal!;
+      return { ok: true, json: async () => {
+        await bekle;
+        if (sinyal?.aborted) throw new Error("abort");
+        return { results: [{ type: "ok", response: { type: "execute", result: bos } }, kapat] };
+      } };
+    });
+    vi.stubGlobal("fetch", gonder);
+    const istek = execute("UPDATE A SET x = 1");
+    await vi.advanceTimersByTimeAsync(12_001);
+    birak();
+    await expect(istek).rejects.toThrow(/zaman aşımı/);
+    expect(gonder).toHaveBeenCalledOnce();
+  } finally { vi.useRealTimers(); }
+});
+
+it("eksik toplu yanıtta kalan sonuçlar yanlış sorguyla eşleştirilmez", async () => {
+  fetchKur(() => yanit({ results: [{ type: "ok", response: { type: "execute", result: bos } }, kapat] }));
+  const { batch } = await modul();
+  await expect(batch([{ sql: "SELECT 1" }, { sql: "SELECT 2" }])).rejects.toThrow(/eksik/i);
+});
+
 describe("writeBatch — istek biçimi", () => {
   it("BEGIN IMMEDIATE → koşullu adımlar → COMMIT → ROLLBACK, sonunda close", async () => {
     fetchKur(() => batchYaniti([bos, bos, bos, bos, null], [null, null, null, null, null]));

@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -193,6 +193,18 @@ async function seedProduct(opts: {
 }
 
 describe("GET /api/dashboard", () => {
+  it("ısıtma gövde döndürmez, sonraki normal sorgu hazırlanan veriyi okur", async () => {
+    bustCache("dashboard:");
+    const res = await dashboard(new Request("http://localhost/api/dashboard", {
+      headers: { "x-mlhub-isitma": "1" },
+    }) as NextRequest);
+    expect(res.status).toBe(204);
+    expect(res.body).toBeNull();
+    await seedProduct({ id: "sonraki", stock: 1, salePrice: 200, withListing: false });
+    expect((await callDashboard()).totalProducts).toBe(0);
+    expect((await readDashboard()).totalProducts).toBe(1);
+  });
+
   it("düşük stok listesini ÖNCE sıralar SONRA keser — stoğu bitenler dışarı itilmez", async () => {
     // Stoğu 1 olanlar önce eklenir: eski kod ilk N satırı alıp sonra sıraladığı için
     // bunlar stoğu 0 olanları listeden atıyordu.
@@ -399,6 +411,51 @@ describe("GET /api/dashboard/price-changes", () => {
     // kaynaklardaki toplamı (3) yazılsaydı "3×" derken iki hareketlik aralık gösterilirdi.
     expect(item?.changeCount).toBe(2);
     expect(body.totalChanges).toBe(3);
+  });
+
+  it("son sırada eşitlik varsa Türkçe adla seçer, toplamı liste sınırıyla kesmez", async () => {
+    const son = daysAgoAtMidnight(1);
+    for (const [id, name] of [["ta", "Çanta"], ["tb", "Ceviz"], ["tc", "Şapka"], ["td", "Zil"]]) {
+      await seedProduct({ id, name, salePrice: 150, withListing: false });
+      await seedHistory(id, [
+        { id: id + "-0", oldPrice: 80, newPrice: 100, source: "manual", at: daysAgoAtMidnight(5) },
+        { id: id + "-1", oldPrice: 100, newPrice: 150, source: "manual", at: id === "td" ? new Date(+son + 1) : son },
+      ]);
+    }
+    const body = await readPriceChanges("days=30&limit=2");
+    expect(body.recent.map(r => r.productName)).toEqual(["Zil", "Ceviz"]);
+    expect(body.totalChanges).toBe(8);
+    expect(body.productsAffected).toBe(4);
+    expect(body.recent[1]).toMatchObject({ firstPrice: 80, lastPrice: 150, changeCount: 2 });
+  });
+
+  it("son hareket başka kaynaktaysa güncel fiyatı açıklayan çizgiyi ve kendi adedini korur", async () => {
+    await seedProduct({ id: "kaynak", salePrice: 200, withListing: false });
+    await seedHistory("kaynak", [
+      { id: "kaynak-1", oldPrice: 190, newPrice: 200, source: "manual", at: daysAgoAtMidnight(4) },
+      { id: "kaynak-2", oldPrice: 80, newPrice: 85, source: "shopify_sync", at: daysAgoAtMidnight(3) },
+      { id: "kaynak-3", oldPrice: 85, newPrice: 96, source: "shopify_sync", at: daysAgoAtMidnight(1) },
+    ]);
+    const body = await readPriceChanges();
+    expect(body.totalChanges).toBe(3);
+    expect(body.recent[0]).toMatchObject({ source: "manual", firstPrice: 190, lastPrice: 200, changeCount: 1 });
+  });
+
+  it("gece yarısından önceki sonuç beş dakika dolmadan da yenilenir", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      vi.setSystemTime(new Date(2026, 11, 16, 23, 59, 55));
+      await seedProduct({ id: "gece", salePrice: 200, withListing: false });
+      await seedHistory("gece", [
+        { id: "gece-1", oldPrice: 180, newPrice: 200, source: "manual", at: daysAgoAtMidnight(0) },
+      ]);
+      expect((await readPriceChanges("days=1")).totalChanges).toBe(1);
+      vi.setSystemTime(new Date(2026, 11, 17, 0, 0, 1));
+      expect((await callPriceChanges("days=1")).totalChanges).toBe(0);
+    } finally {
+      vi.useRealTimers();
+      bustCache("dashboard:");
+    }
   });
 
   it("aynı anda yazılmış kayıtlarda taban fiyat rastgele seçilmez", async () => {

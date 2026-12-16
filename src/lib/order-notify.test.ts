@@ -16,7 +16,7 @@ const db = vi.hoisted(() => ({
 const push = vi.hoisted(() => ({ gonderilen: [] as Array<{ title: string; body: string; tur?: string }> }));
 
 vi.mock("./prisma", () => ({
-  prisma: {
+  remotePrisma: {
     notification: {
       findMany: async ({ where }: { where: { id: { in: string[] } } }) =>
         where.id.in.filter((id) => db.bildirim.has(id)).map((id) => ({ id })),

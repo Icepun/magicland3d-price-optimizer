@@ -25,6 +25,16 @@ describe("Panel 'Bugün': yazıcılar", () => {
     expect(o.bilinmiyor).toBe(1);
   });
 
+  it("geçersiz zaman veya tanınmayan durumla boş yazıcı önermez", () => {
+    const ozet = yaziciOzeti([
+      y("A1", "idle", true, NaN),
+      y("U1", "unknown"),
+      y("U2", "idle", true, -3 * 60_000),
+    ], SIMDI);
+    expect(ozet.bosta).toEqual([]);
+    expect(ozet.bilinmiyor).toBe(3);
+  });
+
   it("çevrimdışı yazıcı boşta sayılmaz", () => {
     expect(yaziciOzeti([y("A1", "idle", false)], SIMDI).bosta).toEqual([]);
   });

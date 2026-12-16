@@ -39,7 +39,14 @@ async function computeSettings() {
 export async function POST(req: NextRequest) {
   // Değer null → anahtar SİLİNİR (ör. renge özel filament eşiğini "Sıfırla": eskiden "" yazılıyor,
   // sayfa bunu 0 eşik sanıyordu — denetim, 23 Kas 2026).
-  const body = await req.json() as Record<string, string | null>;
+  const raw: unknown = await req.json().catch(() => null);
+  if (!raw || typeof raw !== "object" || Array.isArray(raw) ||
+      Object.entries(raw).some(([key, value]) => !key.trim() ||
+        (value !== null && typeof value !== "string" && typeof value !== "boolean" &&
+          !(typeof value === "number" && Number.isFinite(value))))) {
+    return NextResponse.json({ error: "Ayarlar geçerli anahtar ve değerlerden oluşmalı." }, { status: 400 });
+  }
+  const body = Object.fromEntries(Object.entries(raw).map(([k, v]) => [k, v == null ? null : String(v)])) as Record<string, string | null>;
 
   // KDV oranı TÜM kâr hesabına giriyor: bozuk bir değer sessizce kaydedilirse hesap
   // varsayılana düşer ve rakamlar aylarca yanlış kalabilir. Kaynakta reddet.
@@ -67,7 +74,7 @@ export async function POST(req: NextRequest) {
 
   for (const [key, value] of Object.entries(body)) {
     if (!SAYISAL_MALIYET_ANAHTARLARI.has(key) || value === null) continue;
-    const n = Number(String(value).replace(",", "."));
+    const n = value.trim() ? Number(value.replace(",", ".")) : NaN;
     if (!Number.isFinite(n) || n < 0) {
       return NextResponse.json({ error: "Maliyet alanları sıfır ya da pozitif bir sayı olmalı." }, { status: 400 });
     }
@@ -131,7 +138,7 @@ export async function POST(req: NextRequest) {
     // Filament eşiği / grup susturma bu uçtan yazılıyor; zil 90 saniyelik önbellekten okuyor.
     if (Object.keys(yazilan).some((key) => key.startsWith(FILAMENT_SETTING_PREFIX))) bustInventoryAlertCaches();
     // R2 anahtarları değişmiş olabilir → yeni ayar ANINDA geçerli olsun.
-    invalidateR2Config();
+    if (Object.keys(yazilan).some((key) => key.startsWith("r2"))) invalidateR2Config();
     bustCache("settings:");
   }
   return NextResponse.json({ ok: true, degisen: degisen.length + silinen.length });

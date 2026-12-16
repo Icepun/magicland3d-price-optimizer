@@ -16,9 +16,9 @@ export async function fetchJson<T>(url: string, init?: RequestInit): Promise<T> 
         ? payload.error
         : null;
     // Sunucu açıklama vermediyse kullanıcıya adres/durum kodu değil, sade bir cümle düşer.
-    throw new Error(
+    throw Object.assign(new Error(
       detail || (response.status >= 500 ? "Sunucuda bir sorun oluştu, tekrar dene." : "İstek tamamlanamadı."),
-    );
+    ), { status: response.status });
   }
   return response.json() as Promise<T>;
 }

@@ -22,9 +22,9 @@ import { satirBagiAnahtari, satirBaglariHaritasi } from "@/core/order-line-link"
 const OKUMA_DILIMI = 400;
 
 /** Tüm elle bağlar → aranabilir harita. Tablo okunamazsa boş: eşleştirme eskisi gibi sürer. */
-export async function satirBaglariniOku(): Promise<Map<string, string>> {
+export async function satirBaglariniOku(db: Pick<typeof prisma, "orderLineLink"> = prisma): Promise<Map<string, string>> {
   try {
-    const satirlar = await prisma.orderLineLink.findMany({
+    const satirlar = await db.orderLineLink.findMany({
       select: { platform: true, lineKey: true, productId: true },
     });
     return satirBaglariHaritasi(satirlar);

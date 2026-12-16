@@ -2,14 +2,17 @@ import { NextRequest, NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
 import { ensureRuntimeSchema } from "@/lib/runtime-schema";
 import { bustProductCaches, bustProductViewCaches, bustProfitInputCaches, bustStockCaches } from "@/lib/cache-busting";
-import { bustCache } from "@/lib/route-cache";
 import { cleanupProductOrphans } from "@/lib/orphan-cleanup";
 import { shopifyVaryantlari, yoksayilanlariGuncelle } from "@/lib/shopify-katalog-sunucu";
 import { productPatchAffectsProfit } from "@/lib/pricing-inputs";
-import { detayliMaliyetOnbellegi, maliyetGovdesiniKolonlaraCevir } from "@/lib/product-cost-cache";
-import { filamentFiyatlariOku } from "@/lib/filament-fiyatlari";
+import { detayliMaliyetOnbellegi, maliyetGirdileriniOku, maliyetGovdesiniKolonlaraCevir } from "@/lib/product-cost-cache";
+import { expectedCostInput, maliyetCakisti, productCostInput } from "@/lib/product-cost-input";
+import { maliyetAlanlari, type MaliyetDurumu } from "@/core/cost-snapshot";
 import { jsonError } from "@/lib/api-error";
 import { toDbDate } from "@/lib/sqlite-date";
+import { batchWriteReturning } from "@/lib/libsql-batch";
+import { ayniStokIstegi, stokCakisti, stokYazma, type StokKaydi } from "@/core/stock-sync";
+import { takmaAdYaz } from "@/core/product-alias";
 import { z } from "zod";
 
 const UpdateProductSchema = z.object({
@@ -35,51 +38,10 @@ const UpdateProductSchema = z.object({
   madeToOrder: z.boolean().optional(),
   variantGroupId: z.string().nullable().optional(),
   variantLabel: z.string().nullable().optional(),
-  cost: z
-    .object({
-      costMode: z.enum(["manual", "template", "detailed"]).optional(),
-      filamentTypeId: z.string().nullable().optional(),
-      filamentWeight: z.number().min(0, "Ağırlık eksi olamaz").nullable().optional(),
-      // Çoklu filament: ana filamente EK türler (boş dizi = tek filament). Verilmezse dokunulmaz.
-      ekFilamentler: z
-        .array(
-          z.object({
-            filamentTypeId: z.string().min(1),
-            gram: z.number().min(0, "Ağırlık eksi olamaz"),
-          })
-        )
-        .max(8)
-        .nullable()
-        .optional(),
-      printTimeHours: z.number().min(0, "Süre eksi olamaz").nullable().optional(),
-      // Mesajlar KULLANICIYA gösteriliyor (istemci yanıttaki `error` alanını olduğu gibi basar).
-      wasteRate: z
-        .number()
-        .min(0, "Fire eksi olamaz")
-        .max(1, "Fire en fazla %100 olabilir")
-        .nullable()
-        .optional(),
-      packagingPoset: z.number().min(0).nullable().optional(),
-      packagingNaylon: z.number().min(0).nullable().optional(),
-      packagingBant: z.number().min(0).nullable().optional(),
-      packagingKart: z.number().min(0).nullable().optional(),
-      // Yeni seçim bazlı paketleme
-      packagingOptionId: z.string().nullable().optional(),
-      nylonLevel: z.enum(["none", "low", "medium", "high"]).nullable().optional(),
-      tapeUsed: z.boolean().nullable().optional(),
-      manualCost: z.number().min(0).nullable().optional(),
-      materialWeight: z.number().min(0).nullable().optional(),
-      materialCost: z.number().min(0).nullable().optional(),
-      electricityCost: z.number().min(0).nullable().optional(),
-      machineWearCost: z.number().min(0).nullable().optional(),
-      packagingCost: z.number().min(0).nullable().optional(),
-      laborCost: z.number().min(0).nullable().optional(),
-      otherCost: z.number().min(0).nullable().optional(),
-      totalCost: z.number().min(0).nullable().optional(),
-    })
-    .optional(),
+  cost: productCostInput.optional(),
+  expectedCost: expectedCostInput.optional(),
+  expectedPrice: z.number().optional(),
 });
-type ProductCostPatch = NonNullable<z.infer<typeof UpdateProductSchema>["cost"]>;
 
 export async function GET(
   _req: NextRequest,
@@ -112,7 +74,8 @@ export async function GET(
         }),
         prisma.product.findMany({
           where: { variantGroupId: product.variantGroupId },
-          select: { id: true, name: true, variantLabel: true, imageUrl: true, stock: true, currentSalePrice: true },
+          select: { id: true, name: true, variantLabel: true, imageUrl: true, stock: true, currentSalePrice: true,
+            desi: true, cost: { select: maliyetAlanlari } },
           orderBy: [{ variantLabel: "asc" }, { name: "asc" }],
         }),
       ]).then(([grup, products]) => (grup ? { ...grup, products } : null))
@@ -142,6 +105,75 @@ async function patchProduct(
   const { id } = await params;
   const body = await req.json();
 
+  // Yeni stok yazıcısı bir kullanıcı işlemi için tüm denemelerde aynı kimliği gönderir.
+  // Kimlikli istekler yalnız stok içerebilir. Genel ürün düzenleme yolunu etkilemez.
+  if (body && typeof body === "object" && "operationId" in body) {
+    const { operationId, ...istek } = z.union([
+      z.object({ operationId: z.string().uuid(), stockDelta: z.number().int().min(-1_000_000).max(1_000_000) }).strict(),
+      z.object({
+        operationId: z.string().uuid(),
+        stock: z.number().int().min(0).max(2_147_483_647),
+        expectedStock: z.number().int().min(0).max(2_147_483_647).optional(),
+      }).strict(),
+    ]).parse(body);
+    const islemler = stokYazma(id, operationId, istek);
+    let rows = await batchWriteReturning<StokKaydi>(islemler);
+    if (rows == null) {
+      const [ekle, yaz, bitir, oku] = islemler;
+      const sonuc = await prisma.$transaction([
+        prisma.$executeRawUnsafe(ekle.sql, ...ekle.args),
+        prisma.$executeRawUnsafe(yaz.sql, ...yaz.args),
+        prisma.$executeRawUnsafe(bitir.sql, ...bitir.args),
+        prisma.$queryRawUnsafe<StokKaydi[]>(oku.sql, ...oku.args),
+      ]);
+      rows = sonuc[3];
+    }
+    const kayit = rows[0];
+    if (!kayit) return NextResponse.json({ error: "Ürün bulunamadı" }, { status: 404 });
+    if (stokCakisti(kayit)) {
+      bustStockCaches();
+      return NextResponse.json({
+        id, operationId, code: "STOCK_CONFLICT", stock: Number(kayit.stock),
+        error: "Stok düzenleme sırasında değişti. Güncel adedi kontrol et.",
+      }, { status: 409 });
+    }
+    if (!ayniStokIstegi(kayit, istek)) {
+      return NextResponse.json({ error: "Bu işlem kimliği daha önce başka bir değişiklik için kullanıldı." }, { status: 409 });
+    }
+    bustStockCaches();
+    return NextResponse.json({ id, operationId, stock: Number(kayit.stock) });
+  }
+
+  if (body && typeof body === "object" && "expectedStock" in body) {
+    return NextResponse.json({ error: "Stok işlem kimliği eksik." }, { status: 400 });
+  }
+  if (body && typeof body === "object" && "expectedAlias" in body) {
+    const { alias, expectedAlias } = z.object({
+      alias: z.string().trim().max(80).nullable(),
+      expectedAlias: z.string().nullable(),
+    }).strict().parse(body);
+    const ifadeler = takmaAdYaz(id, alias, expectedAlias);
+    type Satir = { alias: string | null };
+    let rows = await batchWriteReturning<Satir>(ifadeler);
+    if (rows === null) {
+      const [yaz, oku] = ifadeler;
+      const sonuc = await prisma.$transaction([
+        prisma.$executeRawUnsafe(yaz.sql, ...yaz.args),
+        prisma.$queryRawUnsafe<Satir[]>(oku.sql, ...oku.args),
+      ]);
+      rows = sonuc[1];
+    }
+    if (!rows[0]) return NextResponse.json({ error: "Ürün bulunamadı" }, { status: 404 });
+    bustProductViewCaches();
+    const guncel = rows[0].alias || null;
+    if (guncel !== (alias || null)) {
+      return NextResponse.json({
+        code: "ALIAS_CONFLICT", alias: guncel, error: "Takma ad başka bir yerde değişti. Güncel değer gösteriliyor.",
+      }, { status: 409 });
+    }
+    return NextResponse.json({ ok: true, alias: guncel });
+  }
+
   // ATOMİK STOK FARKI (+/- düğmeleri) — telefonla AYNI yöntem: `stock = MAX(0, stock + fark)`.
   // Mutlak değer yazmak, sayfa açıkken telefonda yapılan değişikliği eziyordu (masaüstünde +1 →
   // "eski stok + 1"; telefonun −1'i kaybolur — denetim, 23 Kas 2026). Yanıt güncel stoğu döner.
@@ -162,7 +194,11 @@ async function patchProduct(
     return NextResponse.json({ id, stock: satir.stock });
   }
 
-  const { cost, ...productData } = UpdateProductSchema.parse(body);
+  const { cost, expectedCost, expectedPrice, ...productData } = UpdateProductSchema.parse(body);
+  if ((expectedCost && (!cost || expectedCost.id !== id)) ||
+      (expectedPrice !== undefined && productData.currentSalePrice === undefined)) {
+    return NextResponse.json({ error: "Başlangıç bilgisi ürünle veya işlemle eşleşmiyor." }, { status: 400 });
+  }
 
   // Boş takma ad → null (DB'de tutarlı). Barkod trim'lendi (şemada).
   if (typeof productData.alias === "string") {
@@ -178,95 +214,63 @@ async function patchProduct(
     }
   }
 
-  // Manuel fiyat değişikliğini fiyat geçmişine yaz (yalnızca fiyat gerçekten değişince).
-  let priceBefore: number | null = null;
-  if (productData.currentSalePrice !== undefined) {
-    const before = await prisma.product.findUnique({
-      where: { id },
-      select: { currentSalePrice: true },
-    });
-    priceBefore = before?.currentSalePrice ?? null;
-  }
-
-  // Varyant grubu değişiyorsa, eski grubu sonradan temizlemek için önceki grubu al.
+  const kolonlar = cost && maliyetGovdesiniKolonlaraCevir(cost);
+  const girdiler = cost?.costMode === "detailed" ? await maliyetGirdileriniOku() : null;
   let prevGroupId: string | null = null;
-  if (productData.variantGroupId !== undefined) {
-    const before = await prisma.product.findUnique({
-      where: { id },
-      select: { variantGroupId: true },
-    });
-    prevGroupId = before?.variantGroupId ?? null;
-  }
-
-  // Barkod UNIQUE — kullanıcı başka üründe kullanılan bir barkod girerse net hata dön.
-  const product = await prisma.product
-    .update({ where: { id }, data: productData })
-    .catch((e: unknown) => {
-      if ((e as { code?: string })?.code === "P2002") return null;
-      throw e;
-    });
-  if (!product) {
-    return NextResponse.json(
-      { error: "Bu barkod başka bir üründe kullanılıyor." },
-      { status: 409 }
-    );
-  }
-
-  // Üye eski gruptan ayrıldıysa ve grup boş kaldıysa grubu sil (yetim grup bırakma).
-  if (prevGroupId && prevGroupId !== productData.variantGroupId) {
-    const remaining = await prisma.product.count({ where: { variantGroupId: prevGroupId } });
-    if (remaining === 0) {
-      await prisma.variantGroup.delete({ where: { id: prevGroupId } }).catch(() => {});
+  let saved: MaliyetDurumu | undefined;
+  try {
+    if (kolonlar || productData.currentSalePrice !== undefined || productData.variantGroupId !== undefined) {
+      // Fiyatın eski değeri ve kısmi maliyet hesabının girdileri yazımla aynı işlemde okunur.
+      const result = await prisma.$transaction(async tx => {
+        const before = await tx.product.findUnique({
+          where: { id }, select: {
+            id: true, desi: true, currentSalePrice: true, variantGroupId: true,
+            cost: kolonlar ? { select: maliyetAlanlari } : false,
+          },
+        });
+        if (!before) return 404;
+        prevGroupId = before.variantGroupId;
+        const fiyat = productData.currentSalePrice;
+        if (expectedPrice !== undefined && before.currentSalePrice !== expectedPrice && before.currentSalePrice !== fiyat) return 409;
+        if (expectedCost && kolonlar && maliyetCakisti(expectedCost, before, kolonlar, productData.desi)) return 409;
+        const updated = await tx.product.update({ where: { id }, data: productData, select: { desi: true } });
+        if (fiyat !== undefined && fiyat !== before.currentSalePrice) {
+          await tx.priceHistory.create({
+            data: { productId: id, oldPrice: before.currentSalePrice, newPrice: fiyat, changeSource: "manual" },
+            select: { id: true },
+          });
+        }
+        if (kolonlar) {
+          const finalCost = girdiler
+            ? { ...kolonlar, ...detayliMaliyetOnbellegi({ ...before.cost, ...kolonlar }, girdiler.settings, girdiler.fiyatlar) }
+            : kolonlar;
+          const yazilan = await tx.productCost.upsert({
+            where: { productId: id }, create: { productId: id, ...finalCost }, update: finalCost,
+            select: maliyetAlanlari,
+          });
+          if (expectedCost) saved = { id, desi: updated.desi, cost: yazilan };
+        }
+        return 200;
+      });
+      if (result === 404) return NextResponse.json({ error: "Ürün bulunamadı." }, { status: 404 });
+      if (result === 409) {
+        bustProfitInputCaches();
+        return NextResponse.json({ error: "Maliyet, desi veya fiyat başka bir yerde değişti. Güncel ürünü kontrol et." }, { status: 409 });
+      }
+    } else {
+      await prisma.product.update({ where: { id }, data: productData, select: { id: true } });
     }
-  }
-
-  if (
-    priceBefore !== null &&
-    productData.currentSalePrice !== undefined &&
-    Math.abs(priceBefore - productData.currentSalePrice) > 0.001
-  ) {
-    await prisma.priceHistory.create({
-      data: {
-        productId: id,
-        oldPrice: priceBefore,
-        newPrice: productData.currentSalePrice,
-        changeSource: "manual",
-      },
-    });
-  }
-
-  if (cost !== undefined) {
-    // `ekFilamentler` (dizi) → `ekFilamentlerJson` kolonu; verilmediyse mevcut ekler korunur.
-    let finalCost: Omit<ProductCostPatch, "ekFilamentler"> & { ekFilamentlerJson?: string | null } =
-      maliyetGovdesiniKolonlaraCevir(cost);
-    if (cost.costMode === "detailed") {
-      const appSettings = await prisma.appSetting.findMany();
-      const settings = Object.fromEntries(appSettings.map((s) => [s.key, s.value]));
-      // Ek filament gövdede yoksa kayıttakiler hesaba girer (önbellek kolonları tutarlı kalsın).
-      const ekFilamentlerJson =
-        finalCost.ekFilamentlerJson !== undefined
-          ? finalCost.ekFilamentlerJson
-          : (
-              await prisma.productCost.findUnique({
-                where: { productId: id },
-                select: { ekFilamentlerJson: true },
-              })
-            )?.ekFilamentlerJson ?? null;
-      finalCost = {
-        ...finalCost,
-        ...detayliMaliyetOnbellegi(
-          { ...finalCost, ekFilamentlerJson },
-          settings,
-          await filamentFiyatlariOku()
-        ),
-      };
+  } catch (e) {
+    if (productData.barcode && (e as { code?: string })?.code === "P2002") {
+      return NextResponse.json({ error: "Bu barkod başka bir üründe kullanılıyor." }, { status: 409 });
     }
+    throw e;
+  }
 
-    await prisma.productCost.upsert({
-      where: { productId: id },
-      create: { productId: id, ...finalCost },
-      update: finalCost,
-    });
+  if (productData.variantGroupId !== undefined && prevGroupId && prevGroupId !== productData.variantGroupId) {
+    await prisma.variantGroup.deleteMany({
+      where: { id: prevGroupId, products: { none: {} } },
+    }).catch(() => {});
   }
 
   // Caller'lar yanıt gövdesini kullanmıyor (optimistic cache + refetch yok) → tam ürünü
@@ -275,7 +279,11 @@ async function patchProduct(
   // değişince pahalı orders önbelleğini düş. Görsel/takma ad/stok/varyant/gizli gibi alanlar
   // kâr gövdesine girmediğinden önbelleği KORUR.
   if (productPatchAffectsProfit({ ...productData, cost })) {
-    bustProfitInputCaches();
+    bustProfitInputCaches({
+      matchKeysChanged: productData.name !== undefined || productData.barcode !== undefined,
+      inventoryChanged: productData.stock !== undefined || productData.madeToOrder !== undefined ||
+        productData.hidden !== undefined || productData.isActive !== undefined || productData.name !== undefined,
+    });
   } else if (cost === undefined && Object.keys(productData).every((k) => k === "stock")) {
     // En sık yazma: Ürünler'deki stok +/-. Model kütüphanesi düşmez, Panel/Ürünler arkada dolar.
     bustStockCaches();
@@ -284,9 +292,7 @@ async function patchProduct(
     // sayaçlarında görünüyor → o iki gövde tazelenmeli, pahalı sipariş gövdesi KORUNUR.
     bustProductViewCaches();
   }
-  // Ürün adı değişti → Shopify ad-eşleştirmesinin ad indeksi bayatlamasın.
-  if (productData.name !== undefined) bustCache("order-name-index:");
-  return NextResponse.json({ ok: true });
+  return NextResponse.json({ ok: true, saved });
 }
 
 export async function DELETE(

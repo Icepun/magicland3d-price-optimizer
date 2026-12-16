@@ -62,9 +62,9 @@ export default function DashboardScreen() {
     queryFn: getDashboardData,
   });
   const [donem, setDonem] = useState<PanelDonemi>("ay");
-  const { data: rules } = useQuery({ queryKey: ["rules"], queryFn: getRules });
-  const { data: settings } = useQuery({ queryKey: ["settings"], queryFn: getSettingsMap });
-  const { data: ordersData, refetch: refetchOrders, dataUpdatedAt: ordersAt } = useQuery({
+  const { data: rules, error: kuralHatasi } = useQuery({ queryKey: ["rules"], queryFn: getRules });
+  const { data: settings, error: ayarHatasi } = useQuery({ queryKey: ["settings"], queryFn: getSettingsMap });
+  const { data: ordersData, refetch: refetchOrders, dataUpdatedAt: ordersAt, error: siparisHatasi } = useQuery({
     queryKey: ["orders"],
     queryFn: getAllOrders,
     staleTime: ORDERS_STALE_MS,
@@ -86,7 +86,7 @@ export default function DashboardScreen() {
   );
 
   // Sipariş eşleştirme haritası: görünürlük filtresiz set (masaüstü orders route ile birebir).
-  const { data: matchProducts } = useQuery({
+  const { data: matchProducts, error: eslemeHatasi } = useQuery({
     queryKey: ["match-products"],
     queryFn: getOrderMatchProducts,
   });
@@ -125,6 +125,7 @@ export default function DashboardScreen() {
   const gider = giderKurus == null ? null : giderKurus / 100;
   const net = rev && gider != null ? rev.profit - gider : null;
   const gosterilenKar = net ?? rev?.profit ?? 0;
+  const veriHatasi = error ?? kuralHatasi ?? ayarHatasi ?? siparisHatasi ?? eslemeHatasi;
 
   return (
     <Screen
@@ -132,12 +133,18 @@ export default function DashboardScreen() {
       refreshing={refreshing}
       onRefresh={onRefresh}
     >
-      {isError ? (
-        <ErrorState error={error} onRetry={() => void refetchProducts()} />
+      {((isError || veriHatasi) && (!summary || !rev)) ? (
+        <ErrorState error={veriHatasi} onRetry={() => void onRefresh()} retrying={refreshing} />
       ) : isLoading || !summary ? (
         <PanelIskeleti />
       ) : (
         <>
+          {veriHatasi || ordersData?.errors.length ? (
+            <Txt v="small" tone="warn">
+              {veriHatasi ? "Panel güncellenemedi. Son alınan veriler gösteriliyor."
+                : "Bazı kanallara ulaşılamadı. Ciro ve kâr eksik olabilir."}
+            </Txt>
+          ) : null}
           {/* CİRO — dönem seçici, büyük tutar, net kâr, günlük dalga, platform payları */}
           <FadeInView index={0}>
             <Bolum

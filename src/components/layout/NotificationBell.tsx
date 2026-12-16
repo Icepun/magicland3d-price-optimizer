@@ -3,6 +3,7 @@
 import { fetchJson } from "@/lib/fetch-json";
 import { useEffect, useMemo, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { toast } from "sonner";
 import Link from "next/link";
 import { Bell, Package, Disc3, Printer, ShoppingCart, X, Check } from "lucide-react";
 import { cn } from "@/lib/utils";
@@ -16,9 +17,16 @@ interface AppAlert {
   href: string;
   /** Kalıcı bildirimlerde oluşturulma zamanı (ISO) — OS bildirimi yaş sınırı için. */
   createdAt?: string;
+  anlik?: boolean;
+  olayId?: string;
 }
 
-const DISMISS_KEY = "mh-dismissed-alerts";
+const DISMISS_KEY = "mh-dismissed-alerts-v2";
+
+/** Bir ürün veya yazıcı için değişen durumu eski "okundu" işaretiyle gizleme. */
+export function uyariAnahtari(a: AppAlert): string {
+  return a.anlik ? JSON.stringify([a.id, a.severity, a.title, a.body]) : a.id;
+}
 const NOTIFIED_KEY = "mh-notified-alerts";
 
 /**
@@ -71,7 +79,7 @@ export function planOsToasts(
   const candidates = alerts.filter(
     (a) =>
       (a.severity === "critical" || a.severity === "success" || isNewOrderAlert(a)) &&
-      !notified.has(a.id)
+      !notified.has(uyariAnahtari(a))
   );
   if (candidates.length === 0) return { toasts: [], markNotified: [] };
 
@@ -106,7 +114,7 @@ export function planOsToasts(
     });
   }
 
-  return { toasts, markNotified: candidates.map((a) => a.id) };
+  return { toasts, markNotified: candidates.map(uyariAnahtari) };
 }
 
 function readSet(key: string): Set<string> {
@@ -118,7 +126,8 @@ function readSet(key: string): Set<string> {
 }
 function writeSet(key: string, set: Set<string>) {
   try {
-    localStorage.setItem(key, JSON.stringify([...set]));
+    const value = JSON.stringify([...set].slice(-600));
+    if (localStorage.getItem(key) !== value) localStorage.setItem(key, value);
   } catch {
     /* ignore */
   }
@@ -131,9 +140,9 @@ function isDesktopApp(): boolean {
 }
 
 export function NotificationBell() {
-  const { data } = useQuery<{ alerts: AppAlert[] }>({
+  const { data, isError, isLoading } = useQuery<{ alerts: AppAlert[] }>({
     queryKey: ["notifications"],
-    queryFn: () => fetchJson("/api/notifications"),
+    queryFn: ({ signal }) => fetchJson("/api/notifications", { signal }),
     // Bildirimin ekrana düşme süresi doğrudan buna bağlı — üretim gecikmesinin üstüne
     // bir dakika daha binmesin diye kısa tutuldu (uç tarafı bu sıklık için ucuzlatıldı).
     refetchInterval: 20_000,
@@ -150,17 +159,44 @@ export function NotificationBell() {
     typeof window === "undefined" ? new Set() : readSet(DISMISS_KEY)
   );
 
-  // Kalıcı (sipariş) bildirimlerini sunucuda da "okundu" işaretle → cihazlar-arası.
-  // Anlık (stok/filament/yazıcı) id'ler eşleşmez, zararsız. Sonra listeyi tazele.
-  function ackServer(ids: string[]) {
-    if (ids.length === 0) return;
-    fetch("/api/notifications", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ ids }),
-    })
-      .then(() => qc.invalidateQueries({ queryKey: ["notifications"] }))
-      .catch(() => {/* ignore */});
+  const [pending, setPending] = useState<Set<string>>(() => new Set());
+
+  // Başarılı yeni okumada çözülmüş uyarıları hem bellekten hem depodan çıkar.
+  const [lastAlerts, setLastAlerts] = useState<AppAlert[] | null>(null);
+  if (data && lastAlerts !== alerts) {
+    setLastAlerts(alerts);
+    if (dismissed.size) {
+      const active = new Set(alerts.map(uyariAnahtari));
+      const keep = new Set([...dismissed].filter((key) => active.has(key)));
+      if (keep.size !== dismissed.size) setDismissed(keep);
+    }
+  }
+  useEffect(() => {
+    if (lastAlerts) writeSet(DISMISS_KEY, new Set([...dismissed].filter((key) => key.startsWith("["))));
+  }, [dismissed, lastAlerts]);
+
+  async function dismiss(rows: AppAlert[]) {
+    if (!rows.length) return;
+    const keys = rows.map(uyariAnahtari);
+    setPending((prev) => new Set([...prev, ...keys]));
+    try {
+      const ids = rows.map((a) => a.olayId ?? a.id);
+      const result = await fetchJson<{ ok: boolean }>("/api/notifications", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ ids }),
+      });
+      if (!result.ok) throw new Error("Okundu kaydı doğrulanamadı.");
+      setDismissed((prev) => new Set([...prev, ...keys]));
+      await qc.invalidateQueries({ queryKey: ["notifications"] });
+    } catch {
+      toast.error("Okundu bilgisi kaydedilemedi", { description: "Bağlantını kontrol edip tekrar dene." });
+    } finally {
+      setPending((prev) => {
+        const next = new Set(prev);
+        for (const key of keys) next.delete(key);
+        return next;
+      });
+    }
   }
 
   // İşletim sistemi bildirimi — İKİNCİ yol.
@@ -170,9 +206,16 @@ export function NotificationBell() {
   useEffect(() => {
     if (typeof window === "undefined" || !("Notification" in window)) return;
     if (isDesktopApp()) return;
+    if (!data) return;
     const notified = readSet(NOTIFIED_KEY);
+    const active = new Set(alerts.map(uyariAnahtari));
+    const previousSize = notified.size;
+    for (const key of notified) if (key.startsWith("[") && !active.has(key)) notified.delete(key);
     const plan = planOsToasts(alerts, notified);
-    if (plan.markNotified.length === 0) return;
+    if (plan.markNotified.length === 0) {
+      if (notified.size !== previousSize) writeSet(NOTIFIED_KEY, notified);
+      return;
+    }
     const fire = () => {
       for (const t of plan.toasts) {
         try {
@@ -188,26 +231,11 @@ export function NotificationBell() {
     }
     plan.markNotified.forEach((id) => notified.add(id));
     writeSet(NOTIFIED_KEY, notified);
-  }, [alerts]);
+  }, [alerts, data]);
 
-  const visible = alerts.filter((a) => !dismissed.has(a.id));
+  const visible = alerts.filter((a) => !dismissed.has(uyariAnahtari(a)) && !pending.has(uyariAnahtari(a)));
   const count = visible.length;
   const hasCritical = visible.some((a) => a.severity === "critical");
-
-  function dismiss(id: string) {
-    const next = new Set(dismissed);
-    next.add(id);
-    setDismissed(next);
-    writeSet(DISMISS_KEY, next);
-    ackServer([id]);
-  }
-  function dismissAll() {
-    const next = new Set(dismissed);
-    visible.forEach((a) => next.add(a.id));
-    setDismissed(next);
-    writeSet(DISMISS_KEY, next);
-    ackServer(visible.map((a) => a.id));
-  }
 
   return (
     <div className="relative">
@@ -237,14 +265,16 @@ export function NotificationBell() {
             <div className="flex items-center justify-between px-3 py-2 border-b border-border/60">
               <span className="text-xs font-semibold">Bildirimler {count > 0 && `(${count})`}</span>
               {count > 0 && (
-                <button onClick={dismissAll} className="text-[11px] text-primary inline-flex items-center gap-1 hover:underline">
+                <button onClick={() => void dismiss(visible)} className="text-[11px] text-primary inline-flex items-center gap-1 hover:underline">
                   <Check className="h-3 w-3" /> Tümünü okundu
                 </button>
               )}
             </div>
             <div className="max-h-80 overflow-y-auto">
-              {visible.length === 0 ? (
-                <p className="text-xs text-muted-foreground text-center py-6">Yeni bildirim yok 🎉</p>
+              {isError && <p role="status" className="px-3 py-2 text-xs text-amber-500">Bildirimler güncellenemedi.</p>}
+              {isLoading ? <p className="px-3 py-2 text-xs text-muted-foreground">Yükleniyor…</p> :
+                visible.length === 0 ? (
+                !isError && <p className="text-xs text-muted-foreground text-center py-6">Yeni bildirim yok 🎉</p>
               ) : (
                 visible.map((a, i) => {
                   const Icon =
@@ -273,7 +303,7 @@ export function NotificationBell() {
                         <p className="text-[11px] text-muted-foreground truncate">{a.body}</p>
                       </Link>
                       <button
-                        onClick={() => dismiss(a.id)}
+                        onClick={() => void dismiss([a])}
                         className="shrink-0 p-0.5 rounded text-muted-foreground/50 hover:text-foreground opacity-0 group-hover:opacity-100 transition-opacity"
                         title="Okundu"
                       >

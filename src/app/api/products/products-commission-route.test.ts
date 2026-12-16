@@ -73,6 +73,36 @@ afterAll(async () => {
   rmSync(tempDir, { recursive: true, force: true });
 });
 
+it("hazırlanan tam liste sıralama ve izleme alanlarından bağımsızdır, seçili satırlar ayrı okunur", async () => {
+  const base = "http://localhost/api/products";
+  const warm = { headers: { "x-mlhub-isitma": "1" } };
+  const prepared = await listProducts(new NextRequest(base + "?filter=active", warm));
+  expect(prepared.status).toBe(204);
+  expect(prepared.body).toBeNull();
+  const normal = await listProducts(new NextRequest(base + "?trace=1&includeHidden=0"));
+  expect(normal.headers.has("x-liste-zamani")).toBe(true);
+  expect(await normal.json()).toHaveLength(3);
+  const selected = await listProducts(new NextRequest(base + "?ids=karisik", warm));
+  expect(selected.status).toBe(200);
+  expect(selected.headers.has("etag")).toBe(false);
+  expect(await selected.json()).toMatchObject([{ id: "karisik" }]);
+});
+
+it("liste değişmediğinde yalnız tazelik başlıkları döner, ısıtma yine gövdesizdir", async () => {
+  const url = "http://localhost/api/products";
+  const first = await listProducts(new NextRequest(url));
+  const tag = first.headers.get("etag");
+  expect(tag).toBeTruthy();
+  const headers = { "if-none-match": tag! };
+  const repeat = await listProducts(new NextRequest(url, { headers }));
+  expect(repeat.status).toBe(304);
+  expect(repeat.body).toBeNull();
+  expect(repeat.headers.has("x-liste-zamani")).toBe(true);
+  expect(repeat.headers.get("x-liste-bayat")).toBe("0");
+  const warm = await listProducts(new NextRequest(url, { headers: { ...headers, "x-mlhub-isitma": "1" } }));
+  expect(warm.status).toBe(204);
+});
+
 describe("komisyonu bilinmeyen ilan", () => {
   it("ilanın kârı ve marjı boş; uyarı işareti duruyor", async () => {
     const { rows } = await read(["karisik"]);

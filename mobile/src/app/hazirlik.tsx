@@ -6,7 +6,8 @@ import { SymbolView } from "expo-symbols";
 import { useMemo } from "react";
 import { Alert, StyleSheet, View } from "react-native";
 
-import type { PrepItem } from "@core/prep-list";
+import { prepProgressFor, type PrepItem } from "@core/prep-list";
+import { patchPrep, PrepWriter } from "@core/prep-writer";
 import { Pill } from "@/components/kit/Chip";
 import {
   EmptyState,
@@ -22,7 +23,7 @@ import {
 import { PressableScale } from "@/components/kit/PressableScale";
 import { getAllOrders, ORDERS_STALE_MS, visibleOrders } from "@/lib/api/orders";
 import { getOrderMatchProducts } from "@/lib/db/dashboard";
-import { clearPrepDone, getPrepDone, setPrepDone } from "@/lib/db/prep";
+import { getPrepDone, setPrepDone } from "@/lib/db/prep";
 import { formatNumber, formatPercent } from "@/lib/format";
 import { thumbUrl } from "@/lib/image";
 import { prepItemsFromOrders } from "@/lib/prep";
@@ -62,6 +63,9 @@ function PrepRow({ item, done, onToggle }: { item: PrepItem; done: boolean; onTo
         <Txt v="bodyStrong" tone={done ? "dim" : "default"} numberOfLines={2} style={done ? styles.nameDone : null}>
           {item.name}
         </Txt>
+        {!done && item.readyQuantity > 0 ? (
+          <Txt v="small" tone="dim">{item.readyQuantity} hazır · {item.quantity - item.readyQuantity} kaldı</Txt>
+        ) : null}
         <View style={styles.meta}>
           {item.madeToOrder ? <Pill color={color.manual}>Sipariş üzerine</Pill> : null}
           <Txt v="small" tone="faint" numberOfLines={1} style={{ flexShrink: 1 }}>
@@ -79,6 +83,8 @@ function PrepRow({ item, done, onToggle }: { item: PrepItem; done: boolean; onTo
   );
 }
 
+const writer = new PrepWriter();
+
 export default function HazirlikScreen() {
   const qc = useQueryClient();
   const orders = useQuery({ queryKey: ["orders"], queryFn: getAllOrders, staleTime: ORDERS_STALE_MS });
@@ -88,48 +94,40 @@ export default function HazirlikScreen() {
   const done = useQuery({
     queryKey: ["prep-done"],
     queryFn: getPrepDone,
+    enabled: !yaziliyor,
     // Masaüstünde atılan işaretler de görünsün (paketleme iki cihazda sürebiliyor). Uygulama
     // arka plandayken React Query yoklamayı kendisi durdurur.
     refetchInterval: yaziliyor ? false : 15_000,
   });
 
-  const items = useMemo(
+  const grouped = useMemo(
     () => (orders.data ? prepItemsFromOrders(visibleOrders(orders.data.orders), products.data) : []),
     [orders.data, products.data]
   );
 
-  const doneSet = useMemo(() => new Set(done.data ?? []), [done.data]);
+  const keys = useMemo(() => new Set(done.data ?? []), [done.data]);
+  const { rows: items, complete: doneSet, marked } = useMemo(() => prepProgressFor(grouped, keys), [grouped, keys]);
   const kalan = items.filter((i) => !doneSet.has(i.key));
-  const toplamAdet = kalan.reduce((t, i) => t + i.quantity, 0);
-  const ilerleme = items.length ? (items.length - kalan.length) / items.length : 0;
+  const toplamAdet = kalan.reduce((t, i) => t + i.quantity - i.readyQuantity, 0);
+  const ilerleme = items.length ? doneSet.size / items.length : 0;
 
-  const toggle = useMutation({
+  const save = useMutation({
     mutationKey: ["prep-done"],
-    mutationFn: ({ key, isaretle }: { key: string; isaretle: boolean }) => setPrepDone(key, isaretle),
-    onMutate: async ({ key, isaretle }) => {
+    mutationFn: async ({ targets, value }: { targets: string[]; value: boolean }) => {
       await qc.cancelQueries({ queryKey: ["prep-done"] });
-      const onceki = qc.getQueryData<string[]>(["prep-done"]) ?? [];
-      qc.setQueryData<string[]>(["prep-done"], isaretle ? [...onceki, key] : onceki.filter((k) => k !== key));
-      return { onceki };
+      const current = new Set(qc.getQueryData<string[]>(["prep-done"]) ?? []);
+      const ok = await writer.write(targets, value, current,
+        (patch) => qc.setQueryData<string[]>(["prep-done"], (cur) => patchPrep(cur ?? [], patch)),
+        async () => {
+          await setPrepDone(targets, value);
+          return true;
+        }
+      );
+      if (!ok) throw new Error("Kayıt başarısız");
     },
-    onError: (_e, _v, ctx) => {
-      if (ctx) qc.setQueryData(["prep-done"], ctx.onceki);
-      Alert.alert("İşaret kaydedilemedi", "Bağlantını kontrol edip tekrar dene.");
-    },
-  });
-
-  const sifirla = useMutation({
-    mutationKey: ["prep-done"],
-    mutationFn: () => clearPrepDone(done.data ?? []),
-    onMutate: async () => {
-      await qc.cancelQueries({ queryKey: ["prep-done"] });
-      const onceki = qc.getQueryData<string[]>(["prep-done"]) ?? [];
-      qc.setQueryData<string[]>(["prep-done"], []);
-      return { onceki };
-    },
-    onError: (_e, _v, ctx) => {
-      if (ctx) qc.setQueryData(["prep-done"], ctx.onceki);
-      Alert.alert("Liste sıfırlanamadı", "Bağlantını kontrol edip tekrar dene.");
+    onError: () => {
+      void qc.invalidateQueries({ queryKey: ["prep-done"] });
+      Alert.alert("İşaretler kaydedilemedi", "Bağlantını kontrol edip tekrar dene.");
     },
   });
 
@@ -153,15 +151,15 @@ export default function HazirlikScreen() {
                   : `${formatNumber(kalan.length)} ürün · ${formatNumber(toplamAdet)} adet kaldı`
             }
             right={
-              doneSet.size > 0 ? (
+              marked.length > 0 ? (
                 <IconButton
                   icon="arrow.counterclockwise"
                   haptic="orta"
                   accessibilityLabel="İşaretleri sıfırla"
                   onPress={() =>
-                    Alert.alert("İşaretleri sıfırla", "Tüm hazırlandı işaretleri kaldırılsın mı?", [
+                    Alert.alert("İşaretleri sıfırla", "Bu listedeki hazırlandı işaretleri kaldırılsın mı?", [
                       { text: "Vazgeç", style: "cancel" },
-                      { text: "Sıfırla", style: "destructive", onPress: () => sifirla.mutate() },
+                      { text: "Sıfırla", style: "destructive", onPress: () => save.mutate({ targets: marked, value: false }) },
                     ])
                   }
                 />
@@ -171,6 +169,11 @@ export default function HazirlikScreen() {
         </>
       }
     >
+      {orders.data && (hata || orders.data.errors.length > 0) ? (
+        <View style={styles.pad}>
+          <Txt v="small" tone="warn">Hazırlık listesi güncel olmayabilir. Siparişleri kontrol et.</Txt>
+        </View>
+      ) : null}
       {items.length > 0 ? (
         <View style={styles.progress}>
           <Progress value={ilerleme} color={color.good} height={6} style={{ flex: 1 }} />
@@ -208,7 +211,11 @@ export default function HazirlikScreen() {
               <PrepRow
                 item={item}
                 done={doneSet.has(item.key)}
-                onToggle={() => toggle.mutate({ key: item.key, isaretle: !doneSet.has(item.key) })}
+                onToggle={() => {
+                  const value = !doneSet.has(item.key);
+                  const targets = item.marks.map((m) => m.key).filter((key) => keys.has(key) !== value);
+                  save.mutate({ targets, value });
+                }}
               />
             </FadeInView>
           )}

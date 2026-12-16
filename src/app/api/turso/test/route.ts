@@ -1,56 +1,33 @@
 import { NextResponse } from "next/server";
 import { createClient } from "@libsql/client";
-import { getPublicTursoSettings } from "@/services/turso-settings";
-import { jsonError } from "@/lib/api-error";
-import fs from "node:fs/promises";
-import path from "node:path";
+import { getTursoConnection } from "@/services/turso-settings";
 
-function settingsPath() {
-  return (
-    process.env.TURSO_SETTINGS_FILE ||
-    path.join(process.cwd(), "data", "turso-settings.json")
-  );
+const headers = { "Cache-Control": "no-store" };
+function failure(error: string, status: number) {
+  return NextResponse.json({ ok: false, error }, { status, headers });
 }
 
-/**
- * Kaydedilmiş Turso bilgileriyle gerçek bir bağlantı testi yapar (SELECT 1).
- * Restart gerektirmeden "doğru mu" görmek için. Mevcut prisma bağlantısını
- * kullanmaz — kaydedilen url/token ile taze bir libSQL client açar.
- */
+/** Yalnız kaydedilmiş bilgilerle yeni bir istemci aç. Aktif bağlantıyı değiştirme. */
 export async function POST() {
+  const saved = await getTursoConnection().catch(() => null);
+  if (!saved?.url || !saved.authToken) {
+    return failure("Önce Turso adresini ve erişim anahtarını kaydet.", 400);
+  }
+
+  let client: ReturnType<typeof createClient> | undefined;
   try {
-    let url = "";
-    let authToken = "";
-    try {
-      const raw = await fs.readFile(settingsPath(), "utf8");
-      const parsed = JSON.parse(raw);
-      url = parsed.url ?? "";
-      authToken = parsed.authToken ?? "";
-    } catch {
-      /* dosya yok */
-    }
-
-    if (!url) {
-      return NextResponse.json(
-        { ok: false, error: "Turso URL kaydedilmemiş. Önce URL + token girip kaydet." },
-        { status: 400 }
-      );
-    }
-
-    const client = createClient({ url, authToken: authToken || undefined });
+    client = createClient(saved);
     const result = await client.execute("SELECT 1 AS ok");
-    client.close();
-
-    const ok = result.rows?.[0]?.ok === 1 || result.rows?.length > 0;
-    const pub = await getPublicTursoSettings();
+    if (Number(result.rows?.[0]?.ok) !== 1) return failure("Turso beklenen yanıtı vermedi.", 502);
     return NextResponse.json({
-      ok,
-      message: ok
-        ? "Turso bağlantısı başarılı. Uygulamayı yeniden başlatınca bulut DB aktif olur."
-        : "Bağlantı kuruldu ama beklenmedik cevap.",
-      activeMode: pub.activeMode,
-    });
-  } catch (error) {
-    return jsonError(error);
+      ok: true,
+      message: "Turso bağlantısı başarılı. Kayıtlı ayarlar yeniden başlatınca etkinleşir.",
+      activeMode: process.env.TURSO_DATABASE_URL ? "turso" : "local",
+    }, { headers });
+  } catch {
+    // Sürücü hatası URL, sorgu veya anahtar içerebilir.
+    return failure("Turso bağlantısı kurulamadı. Adresi, erişim anahtarını ve internet bağlantısını kontrol et.", 502);
+  } finally {
+    try { client?.close(); } catch { /* Bağlantı sonucunu değiştirme. */ }
   }
 }

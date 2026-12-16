@@ -12,7 +12,7 @@ import { processSingleton } from "./process-singleton";
  *
  * Panel (rota) ve relay AYRI pakette derlenir → kutu `processSingleton` (ikisi aynı çapayı görsün).
  */
-const capalar = processSingleton("bitis_capalari", () => new Map<string, { kaynak: number; bitisMs: number }>());
+const capalar = processSingleton("bitis_capalari", () => new Map<string, { kaynak: number; bitisMs: number; durdu?: number }>());
 
 /**
  * @param anahtar  yazıcı + dosya (başka bir baskıya geçince çapa sıfırlanır)
@@ -20,15 +20,25 @@ const capalar = processSingleton("bitis_capalari", () => new Map<string, { kayna
  * @param hesapSn  ekranda kullanılacak kalan süre (çoğu zaman kaynakla aynı)
  * @returns sabitlenmiş bitiş anı (ms); kalan süre bilinmiyorsa null
  */
-export function bitisCapasi(anahtar: string, kaynakSn: number | null, hesapSn: number | null, simdi: number): number | null {
+export function bitisCapasi(anahtar: string, kaynakSn: number | null, hesapSn: number | null, simdi: number, duraklatildi = false): number | null {
   if (kaynakSn == null || hesapSn == null || !Number.isFinite(hesapSn)) {
     capalar.delete(anahtar);
     return null;
   }
   const onceki = capalar.get(anahtar);
-  if (onceki && onceki.kaynak === kaynakSn && onceki.bitisMs >= simdi) return onceki.bitisMs;
+  if (onceki && onceki.kaynak === kaynakSn) {
+    // İki farklı okuyucu aynı duraklamayı tekrar tekrar eklememeli.
+    if (onceki.durdu != null) {
+      onceki.bitisMs += Math.max(0, simdi - onceki.durdu);
+      onceki.durdu = undefined;
+    }
+    if (onceki.bitisMs >= simdi) {
+      if (duraklatildi) onceki.durdu = simdi;
+      return onceki.bitisMs;
+    }
+  }
   const bitisMs = simdi + Math.max(0, hesapSn) * 1000;
-  capalar.set(anahtar, { kaynak: kaynakSn, bitisMs });
+  capalar.set(anahtar, { kaynak: kaynakSn, bitisMs, durdu: duraklatildi ? simdi : undefined });
   // Sınırsız büyümesin (yazıcı × dosya; günde birkaç düzine).
   if (capalar.size > 200) {
     const ilk = capalar.keys().next().value;

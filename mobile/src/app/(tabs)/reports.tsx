@@ -8,6 +8,7 @@ import {
   Bolum,
   Count,
   CubukSatiri,
+  ErrorState,
   FadeInView,
   Header,
   Money,
@@ -40,15 +41,15 @@ import { color, radius, space } from "@/theme/tokens";
 export default function ReportsScreen() {
   const qc = useQueryClient();
   const [snapshotError, setSnapshotError] = useState<string | null>(null);
-  const { data: orders, dataUpdatedAt: ordersUpdatedAt, isLoading } = useQuery({
+  const { data: orders, dataUpdatedAt: ordersUpdatedAt, isLoading, error: siparisHatasi } = useQuery({
     queryKey: ["orders"],
     queryFn: getAllOrders,
     staleTime: ORDERS_STALE_MS,
   });
   const { data: products } = useQuery({ queryKey: ["dashboard-data"], queryFn: getDashboardData });
-  const { data: rules } = useQuery({ queryKey: ["rules"], queryFn: getRules });
-  const { data: settings } = useQuery({ queryKey: ["settings"], queryFn: getSettingsMap });
-  const { data: matchProducts } = useQuery({ queryKey: ["match-products"], queryFn: getOrderMatchProducts });
+  const { data: rules, error: kuralHatasi } = useQuery({ queryKey: ["rules"], queryFn: getRules });
+  const { data: settings, error: ayarHatasi } = useQuery({ queryKey: ["settings"], queryFn: getSettingsMap });
+  const { data: matchProducts, error: eslemeHatasi } = useQuery({ queryKey: ["match-products"], queryFn: getOrderMatchProducts });
   const monthlyQuery = useQuery({
     queryKey: ["monthly-finance", 12],
     queryFn: () => getMonthlyFinanceSummary(12),
@@ -138,7 +139,7 @@ export default function ReportsScreen() {
     return () => {
       active = false;
     };
-  }, [qc, orders]);
+  }, [qc, orders, ordersUpdatedAt, rules, settings, matchProducts]);
 
   const topSellers = useMemo(() => {
     if (!orders) return [];
@@ -190,7 +191,19 @@ export default function ReportsScreen() {
 
   const header = <Header title="Raporlar" icon="chart.bar.fill" subtitle="Bu ay · tüm satışlar" updatedAt={ordersUpdatedAt} />;
 
-  if (isLoading) {
+  const veriHatasi = siparisHatasi ?? kuralHatasi ?? ayarHatasi ?? eslemeHatasi;
+  const hazir = orders && matchProducts && rules && settings;
+  if (veriHatasi && !hazir) {
+    return (
+      <Screen header={header}>
+        <ErrorState error={veriHatasi} onRetry={() => void qc.refetchQueries({
+          type: "active", predicate: q => q.state.status === "error" &&
+            ["orders", "match-products", "rules", "settings"].includes(String(q.queryKey[0])),
+        })} />
+      </Screen>
+    );
+  }
+  if (isLoading || !hazir) {
     return (
       <Screen header={header}>
         <View style={styles.grid}>
@@ -219,6 +232,8 @@ export default function ReportsScreen() {
 
   return (
     <Screen header={header}>
+      {veriHatasi ? <Uyari>Rapor güncellenemedi. Son alınan veriler gösteriliyor.</Uyari>
+        : orders.errors.length ? <Uyari>Bazı kanallara ulaşılamadı. Toplamlar eksik olabilir.</Uyari> : null}
       {/* ÖZET */}
       <FadeInView index={0}>
         <View style={styles.grid}>

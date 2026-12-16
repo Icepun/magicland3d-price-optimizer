@@ -11,14 +11,8 @@ const nextConfig: NextConfig = {
   images: {
     unoptimized: true,
   },
-  /**
-   * GitHub iş akışlarında tip denetimi ATLANIR (Mac'te ~47 sn): aynı denetim yayından ÖNCE yerelde
-   * `next build` ile zaten yapılıyor (rota dışa aktarım denetimi dahil). Yalnız iş akışlarının
-   * verdiği `TIP_DENETIMI_ATLA=1` ile — yerel derleme her zaman denetler.
-   */
-  typescript: {
-    ignoreBuildErrors: process.env.TIP_DENETIMI_ATLA === "1",
-  },
+  // Üst klasörlerdeki kilit dosyaları derleme kökünü kullanıcı dizinine taşımasın.
+  outputFileTracingRoot: __dirname,
   /**
    * libSQL/Turso ve Prisma native modülleri webpack tarafından BUNDLE EDİLMESİN —
    * runtime'da node_modules'tan require edilsinler (native .node + dinamik require

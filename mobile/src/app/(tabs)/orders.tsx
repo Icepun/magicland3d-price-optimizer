@@ -89,11 +89,17 @@ export default function OrdersScreen() {
     queryFn: getAllOrders,
     staleTime: ORDERS_STALE_MS,
   });
-  const { refreshing, onRefresh } = useManualRefresh(refetch);
-  // Eşleştirme haritası: görünürlük filtresiz set (masaüstü orders route ile birebir).
-  const { data: products } = useQuery({ queryKey: ["match-products"], queryFn: getOrderMatchProducts });
-  const { data: rules } = useQuery({ queryKey: ["rules"], queryFn: getRules });
-  const { data: settings } = useQuery({ queryKey: ["settings"], queryFn: getSettingsMap });
+  // Ürün veya kural okuması da kesildiyse aynı yenilemede yalnız başarısız olanları dene.
+  const urunler = useQuery({ queryKey: ["match-products"], queryFn: getOrderMatchProducts });
+  const kurallar = useQuery({ queryKey: ["rules"], queryFn: getRules });
+  const ayarlar = useQuery({ queryKey: ["settings"], queryFn: getSettingsMap });
+  const products = urunler.data;
+  const rules = kurallar.data;
+  const settings = ayarlar.data;
+  const { refreshing, onRefresh } = useManualRefresh(() => Promise.all([
+    refetch(),
+    ...[urunler, kurallar, ayarlar].filter(q => q.isError).map(q => q.refetch()),
+  ]));
   // Basılan kargo etiketleri (masaüstü ve telefon) — satırdaki yazıcı işareti.
   const { data: basilanlar } = useQuery({ queryKey: ["etiket-basilanlar"], queryFn: basilanEtiketler, staleTime: 30_000 });
 

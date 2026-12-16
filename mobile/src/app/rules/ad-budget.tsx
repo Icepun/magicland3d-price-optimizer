@@ -1,5 +1,5 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { Alert, StyleSheet, View } from "react-native";
 
 import { Chip, Pill } from "@/components/kit/Chip";
@@ -14,6 +14,7 @@ import {
   type AdPlatform,
 } from "@/lib/db/ad-budgets";
 import { getRules } from "@/lib/db/rules";
+import { reklamDonemDurumu } from "@core/ad-cost";
 import { trTutarOku } from "@core/tr-sayi";
 import { syncFinanceFromCache } from "@/lib/finance-sync";
 import { color, space } from "@/theme/tokens";
@@ -26,7 +27,7 @@ import { color, space } from "@/theme/tokens";
 
 function tarihYaz(ms: number | null): string {
   if (ms == null) return "—";
-  return new Date(ms).toLocaleDateString("tr-TR", { day: "2-digit", month: "short", year: "numeric" });
+  return new Date(ms).toLocaleDateString("tr-TR", { timeZone: "Europe/Istanbul", day: "2-digit", month: "short", year: "numeric" });
 }
 
 export default function AdBudgetScreen() {
@@ -37,7 +38,14 @@ export default function AdBudgetScreen() {
   const [platform, setPlatform] = useState<AdPlatform>("all");
   const [tutar, setTutar] = useState("");
 
-  const oranlar = new Map((rules.data?.adBudgets ?? []).map((b) => [b.platform, b.oran]));
+  const [saat, setSaat] = useState(() => Date.now());
+  useEffect(() => {
+    const timer = setInterval(() => setSaat(Date.now()), 60_000);
+    return () => clearInterval(timer);
+  }, []);
+  const simdi = Math.max(saat, butceler.dataUpdatedAt);
+  // Tek bir platforma ait geçmiş oran son dönemin oranını ezmemeli.
+  const oranlar = new Map((rules.data?.adBudgets ?? []).map(b => [`${b.platform}:${b.validFrom}`, b.oran]));
 
   const kaydet = useMutation({
     mutationFn: async () => {
@@ -65,14 +73,14 @@ export default function AdBudgetScreen() {
       await qc.invalidateQueries({ queryKey: ["rules"] });
       if (etki) void syncFinanceFromCache(qc, { zorlaKarYaz: etki });
     },
-    onError: () => Alert.alert("Durdurulamadı", "Bağlantını kontrol edip tekrar dene."),
+    onError: (e) => Alert.alert("Durdurulamadı", e instanceof AdBudgetOverlapError ? e.message : "Bağlantını kontrol edip tekrar dene."),
   });
 
   const liste = butceler.data ?? [];
   // "1.500" = bin beş yüz (eskiden 1,5 ₺ okunuyordu); geçersiz giriş kaydedilmez.
   const tutarSayi = trTutarOku(tutar);
   const gecerliTutar = tutarSayi != null && tutarSayi >= 0;
-  const yururlukteSayisi = liste.filter((b) => b.isActive === 1 && b.validTo == null).length;
+  const yururlukteSayisi = liste.filter((b) => reklamDonemDurumu(b, simdi) === "aktif").length;
 
   return (
     <Screen header={<SubHeader title="Reklam bütçesi" subtitle={liste.length ? `${yururlukteSayisi} yürürlükte · ${liste.length} dönem` : undefined} />}>
@@ -116,14 +124,15 @@ export default function AdBudgetScreen() {
             <EmptyState icon="megaphone" title="Henüz reklam bütçesi yok" hint="Yukarıdan platform seçip günlük tutarı gir." />
           ) : (
             liste.map((b, i) => {
-              const yururlukte = b.isActive === 1 && b.validTo == null;
-              const oran = oranlar.get(b.platform);
+              const durum = reklamDonemDurumu(b, simdi);
+              const yururlukte = durum === "aktif";
+              const oran = oranlar.get(`${b.platform}:${b.validFrom}`);
               return (
                 <FadeInView key={b.id} index={i + 1}>
                   <Tint strong style={[styles.row, yururlukte ? styles.rowActive : null]}>
                     <View style={styles.rowTop}>
                       <Txt v="heading">{AD_PLATFORM_LABEL[b.platform as AdPlatform] ?? b.platform}</Txt>
-                      {yururlukte ? <Pill color={color.good}>Yürürlükte</Pill> : <Pill color={color.textFaint}>Kapandı</Pill>}
+                      {yururlukte ? <Pill color={color.good}>Yürürlükte</Pill> : <Pill color={color.textFaint}>{durum === "planli" ? "Planlandı" : "Kapandı"}</Pill>}
                     </View>
                     <View style={{ flexDirection: "row", alignItems: "baseline", gap: 6 }}>
                       <Money value={b.dailyAmount} v="title" tone={yururlukte ? "accent" : "dim"} animate={false} />
@@ -132,7 +141,7 @@ export default function AdBudgetScreen() {
                       </Txt>
                     </View>
                     <Txt v="small" tone="dim" num>
-                      {tarihYaz(b.validFrom)} → {b.validTo == null ? "devam ediyor" : tarihYaz(b.validTo)}
+                      {tarihYaz(b.validFrom)} → {b.validTo == null ? (durum === "planli" ? "bitiş yok" : "devam ediyor") : tarihYaz(b.validTo)}
                     </Txt>
                     {yururlukte && oran != null ? (
                       <Txt v="smallStrong" tone="caution" num>

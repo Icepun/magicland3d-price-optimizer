@@ -19,13 +19,14 @@ interface BackupsResponse {
   enabled: boolean;
   lastBackupAt: string | null;
   keep: number;
+  maxBytes: number;
   totalBytes: number;
   backups: BackupFile[];
 }
 
 function formatSize(bytes: number): string {
-  if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
-  if (bytes >= 1024) return `${Math.round(bytes / 1024)} KB`;
+  if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MiB`;
+  if (bytes >= 1024) return `${Math.round(bytes / 1024)} KiB`;
   return `${bytes} B`;
 }
 
@@ -38,7 +39,7 @@ function formatSize(bytes: number): string {
  */
 export function BackupCard() {
   const queryClient = useQueryClient();
-  const { data, isLoading, dataUpdatedAt } = useQuery<BackupsResponse>({
+  const { data, isLoading, isError, refetch, dataUpdatedAt } = useQuery<BackupsResponse>({
     queryKey: ["backups"],
     queryFn: () => fetchJson<BackupsResponse>("/api/backups"),
     staleTime: 60_000,
@@ -60,7 +61,7 @@ export function BackupCard() {
   const stale =
     !!data?.lastBackupAt &&
     dataUpdatedAt - new Date(data.lastBackupAt).getTime() > 48 * 60 * 60 * 1000;
-  const healthy = !!data?.enabled && !!data?.lastBackupAt && !stale;
+  const healthy = !isError && !!data?.enabled && !!data?.lastBackupAt && !stale;
 
   return (
     <Card>
@@ -77,9 +78,14 @@ export function BackupCard() {
       <CardContent className="space-y-4">
         {isLoading ? (
           <Skeleton className="h-16 w-full rounded-lg" />
+        ) : isError ? (
+          <div className="flex items-center justify-between gap-3 text-sm">
+            <span>Bu bilgisayardaki yedekler okunamadı.</span>
+            <Button variant="outline" onClick={() => void refetch()}>Tekrar dene</Button>
+          </div>
         ) : !data?.enabled ? (
           <p className="text-sm text-[#C9D2F2]">
-            Bu bilgisayarda otomatik yedek kapalı. Aşağıdan elle yedek alabilirsin.
+            Bu bilgisayarda otomatik yedekleme kapalı. Elle yedek almak için aşağıdaki Veri Yönetimi bölümünde Yedeği İndir’i kullan.
           </p>
         ) : (
           <div
@@ -94,12 +100,13 @@ export function BackupCard() {
               {data.lastBackupAt ? (
                 <>Son yedek {formatRelativeTime(data.lastBackupAt)}</>
               ) : (
-                <>Henüz yedek alınmadı</>
+                <>Bu bilgisayarda henüz yedek yok</>
               )}
             </p>
             {data.lastBackupAt && (
               <p className="text-xs text-muted-foreground mt-0.5 tabular-nums">
-                {formatDateTime(data.lastBackupAt)} · günde bir alınır, son {data.keep} yedek saklanır
+                {formatDateTime(data.lastBackupAt)} · Günlük yedekler en fazla {data.keep} dosya
+                ve {formatSize(data.maxBytes)} ile sınırlı. En yeni dosya her zaman korunur.
               </p>
             )}
             {stale && (
@@ -110,31 +117,33 @@ export function BackupCard() {
           </div>
         )}
 
-        <Button
-          variant="outline"
-          className="w-full"
-          disabled={backupNow.isPending}
-          onClick={() => backupNow.mutate()}
-        >
-          {backupNow.isPending ? (
-            <>
-              <HardDriveDownload className="h-4 w-4 mr-2 animate-pulse" />
-              Yedek alınıyor...
-            </>
-          ) : backupNow.isSuccess ? (
-            <>
-              <Check className="h-4 w-4 mr-2 text-emerald-500" />
-              Yedek alındı
-            </>
-          ) : (
-            <>
-              <HardDriveDownload className="h-4 w-4 mr-2" />
-              Şimdi yedekle
-            </>
-          )}
-        </Button>
+        {data?.enabled && !isError && (
+          <Button
+            variant="outline"
+            className="w-full"
+            disabled={backupNow.isPending}
+            onClick={() => backupNow.mutate()}
+          >
+            {backupNow.isPending ? (
+              <>
+                <HardDriveDownload className="h-4 w-4 mr-2 animate-pulse" />
+                Yedek alınıyor...
+              </>
+            ) : backupNow.isSuccess ? (
+              <>
+                <Check className="h-4 w-4 mr-2 text-emerald-500" />
+                Yedek alındı
+              </>
+            ) : (
+              <>
+                <HardDriveDownload className="h-4 w-4 mr-2" />
+                Şimdi yedekle
+              </>
+            )}
+          </Button>
+        )}
 
-        {!!data?.backups?.length && (
+        {!isError && !!data?.backups?.length && (
           <div className="space-y-1 border-t border-border/50 pt-3">
             <div className="flex items-baseline justify-between gap-2">
               <p className="text-[11px] uppercase tracking-wider text-muted-foreground font-semibold">

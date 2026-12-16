@@ -5,6 +5,7 @@ import type { KargoDurumu } from "@/core/kargo-gonderisi";
  * ayırt edilsin). Turuncu yok (Trendyol'a ayrılmış).
  */
 export const KARGO_DURUM_STILI: Record<KargoDurumu, { nokta: string; rozet: string; canli: boolean }> = {
+  dogrulama: { nokta: "bg-yellow-400", rozet: "bg-yellow-500/12 text-yellow-300 ring-yellow-500/25", canli: true },
   olusturuldu: { nokta: "bg-sky-400", rozet: "bg-sky-500/12 text-sky-400 ring-sky-500/25", canli: true },
   yolda: { nokta: "bg-indigo-400", rozet: "bg-indigo-500/12 text-indigo-300 ring-indigo-500/25", canli: true },
   dagitimda: { nokta: "bg-violet-400", rozet: "bg-violet-500/14 text-violet-300 ring-violet-500/30", canli: true },

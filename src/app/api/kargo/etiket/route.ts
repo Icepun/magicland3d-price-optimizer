@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { EtiketBasilamadi, hepsijetEtiketiBas } from "@/lib/etiket/bas";
 import { takipNoTemizle } from "@/lib/etiket/kayit";
 import { basildiBulutaYaz } from "@/lib/etiket/telefon-istekleri";
+import { barkodKullanilabilir } from "@/core/kargo-gonderisi";
 import { barkodlaGonderi } from "@/lib/kargo/kargo-gonderileri";
 
 export const dynamic = "force-dynamic";
@@ -13,7 +14,9 @@ export async function POST(req: NextRequest) {
   if (!barkod) return NextResponse.json({ error: "Bu siparişin kargosu oluşturulmamış." }, { status: 400 });
   const gonderi = await barkodlaGonderi(barkod).catch(() => null);
   if (!gonderi) return NextResponse.json({ error: "Bu siparişin kargosu oluşturulmamış." }, { status: 404 });
-  if (gonderi.status === "iptal") return NextResponse.json({ error: "Bu gönderi iptal edildi." }, { status: 409 });
+  if (!barkodKullanilabilir(gonderi.status)) {
+    return NextResponse.json({ error: gonderi.status === "iptal" ? "Bu gönderi iptal edildi." : "Önce barkodu doğrula." }, { status: 409 });
+  }
   try {
     const b = await hepsijetEtiketiBas(barkod);
     void basildiBulutaYaz({

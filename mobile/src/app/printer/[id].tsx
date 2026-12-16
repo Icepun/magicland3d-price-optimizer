@@ -25,8 +25,8 @@ import {
 import { ParcaIptalKarti } from "@/components/ParcaIptalKarti";
 import { Yazici3B } from "@/components/Yazici3B";
 import { YaziciKamerasi } from "@/components/YaziciKamerasi";
-import { YAZICI_BAYAT_MS, satirYasiMs } from "@/lib/yazici-tazelik";
-import type { YaziciDetay, YaziciUyarisi } from "@core/printer-detail";
+import { kalanBaskiSn, satirBayatMi, satirYasiMs } from "@/lib/yazici-tazelik";
+import { parcaKomutu, type YaziciDetay, type YaziciUyarisi } from "@core/printer-detail";
 import { uyariParcala } from "@core/yazici-uyari";
 import { getPrinterSnapshots, type PrinterSnapshot } from "@/lib/db/printers";
 import { thumbUrl } from "@/lib/image";
@@ -49,9 +49,6 @@ const UYARI_RENGI: Record<YaziciUyarisi["level"], string> = {
   common: color.warn,
   info: color.info,
 };
-
-/** Relay bu kadar sessiz kalırsa veri "canlı değil" sayılır (masaüstü kapalı/uyuyor). */
-const BAYAT_MS = YAZICI_BAYAT_MS;
 
 type Gorunum = "baski" | "3b" | "kamera";
 
@@ -82,10 +79,13 @@ export default function YaziciEkrani() {
   // Parmak 3B sahnedeyken sayfa kaymasın (sahne dokunmayı bildiriyor).
   const [kaydirmaKilidi, setKaydirmaKilidi] = useState(false);
   const navigation = useNavigation();
-  const { gonder, mesgul, bant } = useYaziciKomutu(simdi);
+  const { gonder, mesgul: islemVar, kontrolMesgul: kontrolVar, bantlar } = useYaziciKomutu(id);
+  const mesgul = islemVar(id);
+  const kontrolMesgul = kontrolVar(id);
 
   const d = s?.detay ?? null;
-  const cevrimdisi = !s?.online || s.status === "offline";
+  const bayat = satirBayatMi(s?.updatedAt, simdi);
+  const cevrimdisi = bayat || !s?.online || s.status === "offline";
   const aktif = !cevrimdisi && (s?.status === "printing" || s?.status === "paused");
   const isVar = !cevrimdisi && (aktif || s?.status === "finished" || s?.status === "error");
   const ucBoyutVar = isVar && !!d?.viz;
@@ -113,8 +113,8 @@ export default function YaziciEkrani() {
     );
   }
 
-  const info = durumBilgisi(s.status, Boolean(s.online));
-  const bitti = s.status === "finished";
+  const info = bayat ? { label: "Canlı değil", color: color.warn } : durumBilgisi(s.status, Boolean(s.online));
+  const bitti = !cevrimdisi && s.status === "finished";
   const oran = bitti ? 1 : Math.max(0, Math.min(1, s.progress || 0));
   // Plaka görseli KATMAN oranıyla açılır (masaüstü kartıyla aynı): bayt/zaman ilerlemesi
   // katmandan 20+ puan sapabiliyor, görsel ise yüksekliği temsil ediyor.
@@ -123,12 +123,7 @@ export default function YaziciEkrani() {
 
   const satirYasi = satirYasiMs(s.updatedAt, simdi);
   const guncellendi = satirYasi == null ? 0 : simdi - satirYasi;
-  const yas = satirYasi ?? 0;
-  const bayat = guncellendi > 0 && yas > BAYAT_MS;
-
-  // Kalan süre satırın yazıldığı ana göre; bitiş anı ondan sabit → saniyeler akarken zıplamaz.
-  const bitisAni = aktif && s.etaSec != null && guncellendi > 0 ? guncellendi + s.etaSec * 1000 : null;
-  const kalanSn = bitisAni != null && s.status === "printing" ? (bitisAni - simdi) / 1000 : aktif ? s.etaSec : null;
+  const kalanSn = kalanBaskiSn(s, simdi);
   const gecenSn = aktif && d?.startedAt ? (simdi - d.startedAt) / 1000 : null;
 
   const marka = MARKA_ADI[s.brand?.toLowerCase?.() ?? ""] ?? s.brand;
@@ -147,17 +142,17 @@ export default function YaziciEkrani() {
       <View style={styles.canliSatir}>
         <View style={[styles.canliNokta, { backgroundColor: bayat ? color.warn : color.good }]} />
         <Txt v="small" tone={bayat ? "warn" : "dim"} numberOfLines={1}>
-          {bayat ? `Canlı değil · ${yasMetni(yas)} — masaüstü açık mı?` : `Canlı · ${yasMetni(yas)} güncellendi`}
+          {satirYasi == null ? "Güncelleme zamanı bilinmiyor" : bayat ? `Canlı değil · ${yasMetni(satirYasi)}` : `Canlı · ${yasMetni(satirYasi)} güncellendi`}
         </Txt>
       </View>
 
-      {bant ? (
-        <Tint strong style={[styles.bant, { borderColor: bant.renk + "66" }]}>
+      {bantlar.map(bant => (
+        <Tint key={bant.id} strong style={[styles.bant, { borderColor: bant.renk + "66" }]}>
           <Txt v="smallStrong" style={{ color: bant.renk }}>
             {bant.metin}
           </Txt>
         </Tint>
-      ) : null}
+      ))}
 
       {/* ── Görsel: baskı ya da kamera ─────────────────────────────────────────── */}
       <Glass style={{ gap: space.md }}>
@@ -223,7 +218,7 @@ export default function YaziciEkrani() {
             <Istatistik etiket="KALAN" deger={aktif ? (kalanSure(kalanSn) ?? "—") : bitti ? "Bitti" : "—"} />
             <Istatistik
               etiket="BİTİŞ"
-              deger={s.status === "printing" && bitisAni ? (bitisSaati((bitisAni - simdi) / 1000, simdi) ?? "—") : "—"}
+              deger={s.status === "printing" ? (bitisSaati(kalanSn, simdi) ?? "—") : "—"}
             />
             <Istatistik etiket="GEÇEN" deger={kalanSure(gecenSn) ?? "—"} />
           </View>
@@ -233,26 +228,28 @@ export default function YaziciEkrani() {
 
       {/* ── Komutlar ─────────────────────────────────────────────────────────── */}
       {aktif && !bayat ? (
-        <View style={[styles.komutlar, mesgul ? { opacity: 0.45 } : null]}>
+        <View style={[styles.komutlar, kontrolMesgul ? { opacity: 0.45 } : null]}>
           {s.status === "printing" ? (
-            <Button label="Duraklat" icon="pause.fill" variant="secondary" disabled={mesgul} onPress={() => gonder(s, "pause")} style={{ flex: 1 }} />
+            <Button label="Duraklat" icon="pause.fill" variant="secondary" disabled={kontrolMesgul} onPress={() => gonder(s, "pause")} style={{ flex: 1 }} />
           ) : (
-            <Button label="Devam" icon="play.fill" disabled={mesgul} onPress={() => gonder(s, "resume")} style={{ flex: 1 }} />
+            <Button label="Devam" icon="play.fill" disabled={kontrolMesgul} onPress={() => gonder(s, "resume")} style={{ flex: 1 }} />
           )}
-          <Button label="İptal" icon="stop.fill" variant="danger" disabled={mesgul} onPress={() => gonder(s, "cancel")} style={{ flex: 1 }} />
+          <Button label="İptal" icon="stop.fill" variant="danger" disabled={kontrolMesgul} onPress={() => gonder(s, "cancel")} style={{ flex: 1 }} />
         </View>
       ) : null}
 
       {/* ── Bozulan parçayı iptal et (dosya parçaları işaretlediyse) ─────────── */}
       {aktif && !bayat && d && d.parcalar.length >= 2 ? (
         <ParcaIptalKarti
+          key={d.partJobKey ?? s.printerConfigId}
+          bambu={s.brand?.toLowerCase() === "bambu"}
           parcalar={d.parcalar}
           iptaller={d.iptalParcalar}
           bekleyenler={d.bekleyenParcalar}
           atlanmayanlar={d.atlanmayanParcalar}
           basilan={d.currentObject}
           mesgul={mesgul}
-          onIptal={(p) => gonder(s, "exclude", p.ad)}
+          onIptal={(p) => gonder(s, "exclude", parcaKomutu(p.ad, d.partJobKey))}
         />
       ) : null}
 

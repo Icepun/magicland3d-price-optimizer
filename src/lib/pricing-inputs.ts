@@ -11,16 +11,8 @@
  * product-cost.ts + packaging.ts (cost + paketleme anahtarları), orders/route.ts (eşleşme alanları).
  */
 
-/**
- * Kâr hesabına giren AppSetting anahtarları. parsePackagingSettings (packaging.ts) +
- * product-cost.ts + order-profit.ts okumalarından BİREBİR türetildi.
- */
-export const FINANCIAL_SETTING_KEYS: ReadonlySet<string> = new Set([
-  "vatRate",
-  "shopifyCommissionRate",
-  // dönemli ayarların geçmişi (core/donemli-oran) — sipariş kendi tarihindeki oranı kullanır
-  "vatRateGecmisi",
-  "shopifyCommissionRateGecmisi",
+/** Ürün ve sipariş satırı maliyeti için gereken paketleme ve üretim ayarları. */
+export const COST_SETTING_KEYS = [
   // maliyet (detailed mod saatlik oranları)
   "costElectricityIncluded",
   "costElectricityPerHour",
@@ -42,6 +34,24 @@ export const FINANCIAL_SETTING_KEYS: ReadonlySet<string> = new Set([
   "stickerPrice",
   "sakizQty",
   "sakizPrice",
+] as const;
+
+/** Aylık yeniden hesaplamada cezalar zaten siparişe kayıtlıdır. */
+export const PROFIT_SETTING_KEYS = [
+  ...COST_SETTING_KEYS,
+  "vatRate",
+  "shopifyCommissionRate",
+  // dönemli ayarların geçmişi (core/donemli-oran) — sipariş kendi tarihindeki oranı kullanır
+  "vatRateGecmisi",
+  "shopifyCommissionRateGecmisi",
+  "hbServiceFee",
+] as const;
+
+/** Canlı hesapta haftalık faturalarla doğrulanan kesintiler de kârı etkiler. */
+export const FINANCIAL_SETTING_KEYS: ReadonlySet<string> = new Set([
+  ...PROFIT_SETTING_KEYS,
+  "tyGecikmeFaturalari",
+  "tyKusurluFaturalari",
 ]);
 
 /** POST /api/settings gövdesi kâr-etkileyen bir anahtar içeriyor mu? */

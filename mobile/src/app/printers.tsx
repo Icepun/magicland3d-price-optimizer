@@ -25,7 +25,7 @@ import { getPrinterSnapshots, type PrintAction, type PrinterSnapshot } from "@/l
 import { thumbUrl } from "@/lib/image";
 import { useYaziciKomutu } from "@/lib/use-yazici-komut";
 import { YAZICI_DURUM, kalanSure } from "@/lib/yazici-durum";
-import { YAZICI_BAYAT_MS, satirYasiMs } from "@/lib/yazici-tazelik";
+import { kalanBaskiSn, satirBayatMi, satirYasiMs, yaziciCanli } from "@/lib/yazici-tazelik";
 import { color, radius, space } from "@/theme/tokens";
 
 function brandColor(brand: string): string {
@@ -37,7 +37,6 @@ function brandColor(brand: string): string {
 
 /** Durum tablosu ve kalan süre ORTAK (`lib/yazici-durum`) — Atölye ile aynı renk ve ad. */
 const STATUS = YAZICI_DURUM;
-const fmtRemaining = (sec: number | null) => kalanSure(sec) ?? "—";
 
 /**
  * YAZICILAR — masaüstü aktarıcısının yazdığı anlık durum + duraklat/devam/iptal. Karta dokununca
@@ -58,8 +57,9 @@ export default function PrintersScreen() {
     return () => clearInterval(id);
   }, []);
 
-  const printing = snapshots.filter((s) => s.status === "printing").length;
-  const online = snapshots.filter((s) => s.online).length;
+  const canli = snapshots.filter((s) => yaziciCanli(s, now));
+  const printing = canli.filter((s) => s.status === "printing").length;
+  const online = canli.length;
 
   // En taze satırın yaşı — tarih okuyucu yazıcı ekranı ve Atölye ile ORTAK.
   const ageMs = useMemo(() => {
@@ -70,10 +70,11 @@ export default function PrintersScreen() {
     }
     return enKucuk;
   }, [snapshots, now]);
-  const stale = ageMs != null && ageMs > YAZICI_BAYAT_MS;
+  const eski = snapshots.filter(s => satirBayatMi(s.updatedAt, now)).length;
+  const stale = eski > 0;
 
   // Çift gönderim kilidi: komut beklerken düğmeler pasif (`mesgul`).
-  const { gonder, mesgul: cmdBusy, bant } = useYaziciKomutu(now);
+  const { gonder, kontrolMesgul, bantlar } = useYaziciKomutu();
 
   return (
     <Screen
@@ -91,18 +92,19 @@ export default function PrintersScreen() {
         <View style={styles.liveBar}>
           <View style={[styles.liveDot, { backgroundColor: stale ? color.warn : color.good }]} />
           <Txt v="small" tone={stale ? "warn" : "dim"} numberOfLines={1}>
-            {stale ? `Canlı değil · ${fmtAge(ageMs ?? 0)} güncellendi — masaüstü açık mı?` : `Canlı · ${fmtAge(ageMs ?? 0)} güncellendi`}
+            {eski === snapshots.length ? "Canlı veri yok · Masaüstü açık mı?"
+              : stale ? `${eski} yazıcının durumu güncel değil` : `Canlı · ${fmtAge(ageMs ?? 0)} güncellendi`}
           </Txt>
         </View>
       ) : null}
 
-      {bant ? (
-        <Tint strong style={[styles.banner, { borderColor: bant.renk + "66" }]}>
+      {bantlar.map(bant => (
+        <Tint key={bant.id} strong style={[styles.banner, { borderColor: bant.renk + "66" }]}>
           <Txt v="smallStrong" style={{ color: bant.renk }}>
             {bant.metin}
           </Txt>
         </Tint>
-      ) : null}
+      ))}
 
       {isLoading ? (
         <ShimmerList count={3} height={150} />
@@ -118,7 +120,7 @@ export default function PrintersScreen() {
       ) : (
         snapshots.map((s, i) => (
           <FadeInView key={s.printerConfigId} index={i}>
-            <PrinterCard s={s} stale={stale} disabled={cmdBusy} onCommand={(a) => gonder(s, a)} />
+            <PrinterCard s={s} now={now} disabled={kontrolMesgul(s.printerConfigId)} onCommand={(a) => gonder(s, a)} />
           </FadeInView>
         ))
       )}
@@ -128,21 +130,24 @@ export default function PrintersScreen() {
 
 function PrinterCard({
   s,
-  stale,
+  now,
   disabled,
   onCommand,
 }: {
   s: PrinterSnapshot;
-  stale: boolean;
+  now: number;
   disabled: boolean;
   onCommand: (a: PrintAction) => void;
 }) {
   const marka = brandColor(s.brand);
-  const info = STATUS[s.status] ?? STATUS.idle;
-  const offline = !s.online || s.status === "offline";
+  const stale = satirBayatMi(s.updatedAt, now);
+  const offline = !yaziciCanli(s, now);
+  const info = stale ? { color: color.warn, label: "Canlı değil" }
+    : offline ? STATUS.offline : STATUS[s.status] ?? STATUS.idle;
+  const kalan = kalanSure(kalanBaskiSn(s, now));
   const oran = Math.max(0, Math.min(1, s.progress || 0));
   const active = s.status === "printing" || s.status === "paused";
-  const showControls = active && !stale && s.online;
+  const showControls = active && !offline;
   const busy = !offline && (s.status === "printing" || s.status === "paused" || s.status === "finished");
   // Müdahale bekleyen yazıcı (duraklatıldı / durdu) ilk bakışta ayrılsın — masaüstü kartıyla aynı.
   const dikkat = !offline && !stale && (s.status === "paused" || s.status === "error");
@@ -163,7 +168,7 @@ function PrinterCard({
       </View>
 
       {/* Hata/duraklama NEDENİ — atölyede telefona bakmanın asıl sebebi "neden durdu". */}
-      {s.statusMessage && (s.status === "error" || s.status === "paused") ? (
+      {!offline && s.statusMessage && (s.status === "error" || s.status === "paused") ? (
         <Txt v="small" style={{ color: info.color }} numberOfLines={2}>
           {s.statusMessage}
         </Txt>
@@ -186,19 +191,19 @@ function PrinterCard({
         )}
         <View style={{ flex: 1, gap: 3, minWidth: 0 }}>
           <Txt v="bodyStrong" numberOfLines={2}>
-            {busy ? (s.productName ?? s.currentFilename ?? "Baskı") : offline ? "Bağlantı yok" : "Hazır"}
+            {busy ? (s.productName ?? s.currentFilename ?? "Baskı") : stale ? "Yeni veri bekleniyor" : offline ? "Bağlantı yok" : info.label}
           </Txt>
-          <View style={styles.rowGap}>
+          {!offline && <View style={styles.rowGap}>
             <SymbolView name="thermometer.medium" tintColor={color.textFaint} style={{ width: 12, height: 14 }} />
             <Count value={s.nozzle} v="small" tone="faint" format={(n) => `${Math.round(n)}°`} />
             <Txt v="small" tone="faint">
               /
             </Txt>
             <Count value={s.bed} v="small" tone="faint" format={(n) => `${Math.round(n)}°`} />
-          </View>
+          </View>}
           {busy ? (
             <Txt v="smallStrong" tone="dim" num>
-              {s.status === "finished" ? "Tamamlandı 🎉" : `~${fmtRemaining(s.etaSec)} kaldı`}
+              {s.status === "finished" ? "Tamamlandı 🎉" : kalan ? `~${kalan} kaldı` : "Süre bekleniyor"}
             </Txt>
           ) : null}
         </View>

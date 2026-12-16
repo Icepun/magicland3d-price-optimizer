@@ -1,5 +1,5 @@
-import { useQuery } from "@tanstack/react-query";
-import { router } from "expo-router";
+import { useIsMutating, useQuery } from "@tanstack/react-query";
+import { router, useIsFocused } from "expo-router";
 import { SymbolView, type SymbolViewProps } from "expo-symbols";
 import type { BottomSheetModal } from "@gorhom/bottom-sheet";
 import { useRef, type ReactNode } from "react";
@@ -79,10 +79,13 @@ export function Header({
 
 /** Zil + okunmamış rozeti — masaüstü ziliyle AYNI kaynaktan (Notification tablosu + anlık kurallar). */
 export function Bell() {
+  const focused = useIsFocused();
+  const saving = useIsMutating({ mutationKey: ["notifications"] }) > 0;
   const { data } = useQuery({
     queryKey: ["notifications"],
     queryFn: getNotifications,
-    refetchInterval: 60_000,
+    enabled: focused && !saving,
+    refetchInterval: focused && !saving ? 60_000 : false,
   });
   const toplam = data?.counts.total ?? 0;
   const kritik = (data?.counts.critical ?? 0) > 0;

@@ -7,6 +7,11 @@
  * bloğunun içindeydi. Listedeki parçayı yeniden göndermek de işe yaramadı (yanıt "success").
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { NextRequest } from "next/server";
+import { GET as parcalar } from "@/app/api/printers/[id]/parts/route";
+import { POST as komut } from "@/app/api/printers/[id]/action/route";
+import { rememberBambuSelection } from "@/lib/bambu-parts";
+import { bambuTelefonParcalari } from "./telefon-parcalar";
 import {
   AZAMI_DENEME, GONDERME_BEKLEME_MS, YENIDEN_DENEME_MS,
   atlamaBeklet, atlamaGonderildi, atlamaGorunumu, atlamaRaporuIsle, atlamaYaniti, dizinGerekli, parcaBlogunda,
@@ -23,6 +28,13 @@ interface FakeClient {
   end(): void;
 }
 const h = vi.hoisted(() => ({ clients: [] as unknown[] }));
+const cfg = vi.hoisted(() => ({
+  id: "live", enabled: true, type: "bambu", host: "10.0.0.9", accessCode: "12345678", serial: "SER123",
+}));
+vi.mock("@/core/printers/config-cache", () => ({ printerCfgCached: async () => cfg }));
+vi.mock("@/lib/prisma", () => ({ prisma: { printerConfig: { findUnique: async () => cfg } } }));
+vi.mock("@/lib/runtime-schema", () => ({ ensureRuntimeSchema: async () => {} }));
+vi.mock("./status-cache", () => ({ bumpBambuStatus: vi.fn() }));
 vi.mock("mqtt", () => ({
   default: {
     connect: () => {
@@ -41,8 +53,8 @@ vi.mock("mqtt", () => ({
 }));
 
 import {
-  ATLANMADI_UYARISI, bambuAtlamaDiziniGerekli, bambuAtlamaDiziniVer, bambuAtlamaGorunumu,
-  bambuAtlanmayanBildirimleri, bambuBaslangictaAtla, bambuSkipObjects, bambuStartExisting, dropBambuConns, getBambuStatus,
+  ATLANMADI_UYARISI, bambuAyniBaski, bambuAtlamaDiziniGerekli, bambuAtlamaDiziniVer, bambuAtlamaGorunumu,
+  bambuAtlanmayanBildirimleri, bambuBaslangictaAtla, bambuControl, bambuIptalTeyidi, bambuSkipObjects, bambuStartExisting, dropBambuConns, getBambuStatus,
 } from "./bambu";
 
 /** Bambu biçiminde küçük bir plaka gcode'u: her katmanda her parça için bir blok. */
@@ -313,10 +325,219 @@ describe("bambuSkipObjects + rapor akışı", () => {
     vi.setSystemTime(new Date("2026-12-06T12:00:00Z"));
   });
   afterEach(() => {
+    vi.unstubAllGlobals();
     // Atlama durumu yazıcı başına süreç genelinde tutulur; iş bitince sıfırlanır.
     if (h.clients.length) push({ gcode_state: "FINISH" });
     vi.useRealTimers();
     dropBambuConns(HOST, SERIAL);
+  });
+
+  const api = "http://localhost/api/printers/live/";
+  const params = Promise.resolve({ id: cfg.id });
+  const iste = (jobKey: string | undefined, objectNames: string[]) => komut(new NextRequest(api + "action", {
+    method: "POST", body: JSON.stringify({ action: "excludeObject", jobKey, objectNames }),
+  }), { params });
+  const hazirla = async (state = "RUNNING") => {
+    await setup({ gcode_state: state, layer_num: 8, stg_cur: 0, gcode_start_time: 1_790_000_000, s_obj: [] });
+    const ids = [101, 102, 103];
+    rememberBambuSelection(cfg.id, "kutu.3mf", {
+      etiketli: true, plaka: 1, nesneler: ids.map(id => ({ id, ad: "Far", bbox: [id, 10, id + 1, 12] })),
+    }, satirDiziniCikar(enc(gcode(12, ids))));
+    const cevap = await parcalar(new NextRequest(api + "parts"), { params });
+    const { jobKey, parts } = await cevap.json();
+    expect(parts).toHaveLength(3);
+    expect(jobKey).toBeTruthy();
+    return jobKey as string;
+  };
+
+  it("eski baskının telefon komutunu aynı dosyanın yeni baskısına göndermez", async () => {
+    const key = await hazirla();
+    const hedef = "job-v1:" + JSON.stringify([key + "eski", "kutu.3mf"]);
+    await expect(bambuControl(HOST, CODE, SERIAL, "cancel", hedef)).rejects.toThrow("Baskı değişti");
+    expect(client().published.some(p => JSON.parse(p.payload).print?.command === "stop")).toBe(false);
+  });
+
+  it("MQTT yanıtı kaybolunca duraklatmayı bir kez yollar ve taze rapordan doğrular", async () => {
+    const key = await hazirla();
+    const hedef = "job-v1:" + JSON.stringify([key, "kutu.3mf"]);
+    const c = client();
+    c.publish = (topic, payload) => { c.published.push({ topic, payload }); };
+    const sonuc = bambuControl(HOST, CODE, SERIAL, "pause", hedef);
+    await vi.advanceTimersByTimeAsync(1000);
+    push({ gcode_state: "PAUSE" });
+    await vi.advanceTimersByTimeAsync(4000);
+    await expect(sonuc).resolves.toMatchObject({ verified: true });
+    expect(c.published.filter(p => JSON.parse(p.payload).print?.command === "pause")).toHaveLength(1);
+  });
+
+  it("iki seçim tek MQTT yayınıdır, başarının ölçüsü aynı işin s_obj raporudur", async () => {
+    const key = await hazirla();
+    const r = await iste(key, ["101", "102", "101"]);
+    expect(r.status).toBe(202);
+    expect((await r.json()).results).toEqual([{ name: "101", durum: "sirada" }, { name: "102", durum: "sirada" }]);
+    const tel = await bambuTelefonParcalari(cfg.id, HOST, CODE, SERIAL, "kutu.3mf", key);
+    expect(tel.bekleyenParcalar).toEqual([key + ":101", key + ":102"]);
+    expect(tel.parcalar.map(p => p.ad)).toContain(key + ":101");
+    const teyit = bambuIptalTeyidi(HOST, CODE, SERIAL, key, 101);
+    const no = JSON.parse(client().published[0].payload).print.sequence_id;
+    push({ command: "skip_objects", sequence_id: no, result: "success" });
+    expect((await iste(key, ["101"])).status).toBe(202);
+    expect((await iste(key, ["103"])).status).toBe(409);
+    push({ s_obj: [101] });
+    await vi.advanceTimersByTimeAsync(1000);
+    await expect(teyit).resolves.toBe("atlandi");
+    expect((await iste(key, ["101"])).status).toBe(200);
+    expect((await iste(key, ["102"])).status).toBe(202);
+    expect(skipKomutlari()).toEqual([[101, 102]]);
+  });
+
+  it("eksik kimlik, uydurma parça ve tüm grubu seçmek komut göndermez", async () => {
+    const key = await hazirla();
+    expect((await iste(undefined, ["101"])).status).toBe(409);
+    for (const grup of [["101", "999"], ["101", "1e2"], ["101", "102", "103"]]) {
+      expect((await iste(key, grup)).status).toBe(409);
+    }
+    expect(skipKomutlari()).toEqual([]);
+    expect(bambuAtlamaGorunumu(HOST, CODE, SERIAL).bekleyen).toEqual([]);
+  });
+
+  it.each([
+    { gcode_start_time: 1_790_000_030 },
+    { gcode_state: "PREPARE" },
+    { gcode_state: "FINISH" },
+    { layer_num: 1 },
+    { subtask_name: "yeni" },
+  ])("bekleyen iptal ve eski onay yeni baskıya geçmez (%j)", async fark => {
+    const key = await hazirla("PAUSE");
+    push({ s_obj: [102] });
+    expect((await iste(key, ["101"])).status).toBe(202);
+    const teyit = bambuIptalTeyidi(HOST, CODE, SERIAL, key, 101);
+    push(fark);
+    push({ gcode_state: "RUNNING", layer_num: 2, stg_cur: 0 });
+    await vi.advanceTimersByTimeAsync(5000);
+    push({ mc_percent: 10 });
+    expect((await iste(key, ["101"])).status).toBe(409);
+    expect(bambuAtlamaGorunumu(HOST, CODE, SERIAL)).toEqual({ atlanan: [], bekleyen: [], atlanmayan: [] });
+    expect(skipKomutlari()).toEqual([]);
+    await expect(teyit).resolves.toBe("belirsiz");
+  });
+
+  it("72 saat ve 12 MQTT kesintisi boyunca son raporu okur, eski komutu tekrarlamaz", async () => {
+    const baslangic = Math.floor(Date.now() / 1000);
+    const rapor = { gcode_state: "RUNNING", stg_cur: 0, layer_num: 1, s_obj: [],
+      subtask_name: "kutu.3mf", gcode_start_time: baslangic };
+    await setup(rapor);
+    const is = (await getBambuStatus(HOST, CODE, SERIAL)).jobKey;
+    expect(is).toBeTruthy();
+    let tur = 0;
+    for (let donem = 0; donem < 12; donem++) {
+      for (let i = 0; i < 720; i++) {
+        vi.advanceTimersByTime(30_000);
+        push({ layer_num: ++tur, mc_percent: Math.floor(tur / 90), nozzle_temper: 205 + tur % 3 });
+        const st = await getBambuStatus(HOST, CODE, SERIAL);
+        if (!st.online || st.jobKey !== is || st.layerNum !== tur) throw new Error("Eski rapor " + tur);
+      }
+      client().handlers.close.forEach(f => f());
+      expect(bambuAyniBaski(HOST, CODE, SERIAL, is!)).toBe(false);
+      client().handlers.connect.forEach(f => f());
+      push({ ...rapor, layer_num: tur });
+      expect((await getBambuStatus(HOST, CODE, SERIAL)).jobKey).toBe(is);
+      expect(h.clients).toHaveLength(1);
+    }
+    expect(tur).toBe(8640);
+    expect(skipKomutlari()).toEqual([]);
+  });
+
+  it("bağlantı kesilince eski komutu ilk artımlı raporda göndermez", async () => {
+    const key = await hazirla("PAUSE");
+    await iste(key, ["101"]);
+    client().handlers.close.forEach(f => f());
+    client().handlers.connect.forEach(f => f());
+    push({ nozzle_temper: 207 });
+    push({ gcode_state: "RUNNING", layer_num: 3, subtask_name: "kutu.3mf" });
+    await vi.advanceTimersByTimeAsync(5000);
+    push({ mc_percent: 10 });
+    expect((await iste(key, ["101"])).status).toBe(409);
+    expect(skipKomutlari()).toEqual([]);
+  });
+
+  it.each([true, false])("uykudan sonra parçalar yalnız aynı baskı tekrar doğrulanırsa sürer (aynı iş %s)", async ayni => {
+    const key = await hazirla("PAUSE");
+    await iste(key, ["101", "102"]);
+    const teyit = bambuIptalTeyidi(HOST, CODE, SERIAL, key, 101);
+    vi.stubGlobal("__MLHUB_POWER_GEN__", 2);
+    expect(bambuAyniBaski(HOST, CODE, SERIAL, key)).toBe(false);
+    expect(bambuAtlamaGorunumu(HOST, CODE, SERIAL).bekleyen).toEqual([]);
+    expect(bambuAtlamaDiziniGerekli(HOST, CODE, SERIAL)).toBeNull();
+    const oku = getBambuStatus(HOST, CODE, SERIAL);
+    client().handlers.connect.forEach(f => f());
+    push({ nozzle_temper: 208 });
+    await vi.advanceTimersByTimeAsync(1500);
+    await oku;
+    expect(skipKomutlari()).toEqual([]);
+    push({
+      gcode_state: "RUNNING", layer_num: 8, stg_cur: 0, subtask_name: "kutu.3mf",
+      gcode_start_time: ayni ? 1_790_000_000 : 1_790_000_030, s_obj: [],
+    });
+    await vi.advanceTimersByTimeAsync(GONDERME_BEKLEME_MS);
+    push({ mc_percent: 10 });
+    push({ s_obj: ayni ? [101, 102] : [] });
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(skipKomutlari()).toEqual(ayni ? [[101, 102]] : []);
+    await expect(teyit).resolves.toBe(ayni ? "atlandi" : "belirsiz");
+  });
+
+  it("kısa kopma sonrası aynı iş tüm alanlarıyla doğrulanırsa sırayı bir kez sürdürür", async () => {
+    const key = await hazirla("PAUSE");
+    await iste(key, ["101", "102"]);
+    const teyit = bambuIptalTeyidi(HOST, CODE, SERIAL, key, 101);
+    client().handlers.close.forEach(f => f());
+    await vi.advanceTimersByTimeAsync(3000);
+    client().handlers.connect.forEach(f => f());
+    push({ nozzle_temper: 208 });
+    await vi.advanceTimersByTimeAsync(1500);
+    expect(skipKomutlari()).toEqual([]);
+    push({ gcode_state: "RUNNING", layer_num: 8, stg_cur: 0, subtask_name: "kutu.3mf", gcode_start_time: "1790000000", s_obj: [] });
+    expect(skipKomutlari()).toEqual([]);
+    await vi.advanceTimersByTimeAsync(GONDERME_BEKLEME_MS);
+    push({ mc_percent: 10 });
+    push({ s_obj: [101, 102] });
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(skipKomutlari()).toEqual([[101, 102]]);
+    await expect(teyit).resolves.toBe("atlandi");
+  });
+
+  it("uzun rapor kesintisi sonrasında tek başına sıcaklık eski iptali tetiklemez", async () => {
+    const key = await hazirla("PAUSE");
+    await iste(key, ["101"]);
+    push({ gcode_state: "RUNNING" });
+    await vi.advanceTimersByTimeAsync(80_000);
+    push({ nozzle_temper: 209 });
+    expect(skipKomutlari()).toEqual([]);
+    push({ gcode_state: "RUNNING", layer_num: 1, subtask_name: "kutu.3mf", gcode_start_time: 1_790_000_300, s_obj: [] });
+    await vi.advanceTimersByTimeAsync(5000);
+    push({ mc_percent: 2 });
+    expect(skipKomutlari()).toEqual([]);
+  });
+
+  it("diğer ekrandan dışlanan son parça sıradaki grubun gönderimini durdurur", async () => {
+    const key = await hazirla("PAUSE");
+    await iste(key, ["101", "102"]);
+    push({ s_obj: [103], gcode_state: "RUNNING" });
+    await vi.advanceTimersByTimeAsync(5000);
+    push({ mc_percent: 10 });
+    expect(bambuAtlamaGorunumu(HOST, CODE, SERIAL).atlanmayan).toEqual([101, 102]);
+    expect(skipKomutlari()).toEqual([]);
+  });
+
+  it("geç gelen ret önceki denemenin ya da kesinleşen parçanın sonucunu ezmez", () => {
+    const d = yeniAtlamaDurumu();
+    atlamaBeklet(d, "is.3mf", [7, 8, 9]);
+    atlamaGonderildi(d, "1", [7, 8, 9]);
+    atlamaRaporuIsle(d, { is: "is.3mf", sObj: [7], durum: "RUNNING", yazdiriyor: true, satir: 42 }, Date.now());
+    atlamaGonderildi(d, "2", [8]);
+    atlamaYaniti(d, "1", false);
+    expect(atlamaGorunumu(d, [7])).toEqual({ atlanan: [7], bekleyen: [8], atlanmayan: [9] });
   });
 
   it("DURAKLATILMIŞKEN komut yazıcıya gitmez; devam edince gider ve 'atlandı' olur", async () => {
@@ -369,6 +590,27 @@ describe("bambuSkipObjects + rapor akışı", () => {
     await expect(p).resolves.toEqual({ ok: true });
     expect(bambuAtlamaGorunumu(HOST, CODE, SERIAL).bekleyen).toEqual([487]);
     expect(skipKomutlari()).toEqual([]);
+  });
+
+  it("MQTT geri çağrısı kaybolsa da tek QoS 0 komutundan sonra teyide döner", async () => {
+    await setup({ gcode_state: "IDLE" });
+    const spy = vi.spyOn(client(), "publish").mockImplementation(() => {});
+    const p = bambuStartExisting(HOST, CODE, SERIAL, "E30-ab.3mf", { md5: "ab" });
+    await vi.advanceTimersByTimeAsync(4200);
+    expect((await p).onceki.yayinBelirsiz).toBe(true);
+    const jobs = spy.mock.calls.filter(([, payload]) => JSON.parse(payload).print);
+    expect(jobs).toHaveLength(1);
+    expect(jobs[0][2]).toEqual({ qos: 0 });
+  });
+
+  it("bayat rapora veya tek başına komut makbuzuna güvenerek başlatmaz", async () => {
+    await setup({ gcode_state: "IDLE" });
+    await vi.advanceTimersByTimeAsync(21_000);
+    push({ command: "project_file", result: "success", subtask_name: "E30-ab" });
+    const p = expect(bambuStartExisting(HOST, CODE, SERIAL, "E30-ab.3mf", { md5: "ab" })).rejects.toThrow(/güncel/);
+    await vi.advanceTimersByTimeAsync(4200);
+    await p;
+    expect(client().published.some(m => JSON.parse(m.payload).print)).toBe(false);
   });
 
   describe("önceki baskı DURDURULMUŞKEN başlatma (yazıcı FAILED'da bekliyor)", () => {
@@ -436,10 +678,10 @@ describe("bambuSkipObjects + rapor akışı", () => {
       expect(bambuAtlamaGorunumu(HOST, CODE, SERIAL).bekleyen).toEqual([]);
     });
 
-    it("kesinAd: başka adla çalışan işe sıra kurulmaz", async () => {
+    it.each([true, false])("bekleme süresi geçse de farklı işe sıra kurulmaz (kesinAd=%s)", async kesinAd => {
       await setup({ gcode_state: "IDLE", subtask_name: "Gumus", s_obj: [] });
       const p = bambuBaslangictaAtla(HOST, CODE, SERIAL, [487], {
-        isAdi: "Gumus", onceki: { gcodeState: "IDLE", printError: 0 }, kesinAd: true, azamiMs: 30_000,
+        isAdi: "Gumus", onceki: { gcodeState: "IDLE", printError: 0 }, kesinAd, azamiMs: 30_000,
       });
       push({ gcode_state: "RUNNING", subtask_name: "baska", stg_cur: 0, layer_num: 3 });
       await vi.advanceTimersByTimeAsync(32_000);

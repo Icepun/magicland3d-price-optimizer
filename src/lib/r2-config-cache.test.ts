@@ -10,52 +10,110 @@
  *     "bulut kapalı" görürdü.
  *  2) Ayarlar kaydedilince önbellek DÜŞMELİ — yeni anahtarlar anında geçerli olsun.
  */
-import { readFileSync } from "node:fs";
-import { join } from "node:path";
-import { describe, expect, it } from "vitest";
+import { beforeEach, afterEach, describe, expect, it, vi } from "vitest";
 
-const R2 = readFileSync(join(process.cwd(), "src/lib/r2.ts"), "utf8");
-const AYARLAR = readFileSync(join(process.cwd(), "src/app/api/settings/route.ts"), "utf8");
+const h = vi.hoisted(() => ({ read: vi.fn(), client: vi.fn(), send: vi.fn(), signed: vi.fn() }));
+vi.mock("./prisma", () => ({ remotePrisma: { appSetting: { findMany: h.read } } }));
+vi.mock("./runtime-schema", () => ({ ensureRuntimeSchema: vi.fn() }));
+vi.mock("@aws-sdk/client-s3", () => ({
+  S3Client: class { constructor(v: unknown) { h.client(v); } send = h.send; },
+  HeadBucketCommand: class {}, PutObjectCommand: class {},
+}));
+vi.mock("@aws-sdk/s3-request-presigner", () => ({ getSignedUrl: h.signed }));
 
-describe("R2 ayarı önbelleklendi", () => {
-  it("dolu sonuç önbelleğe yazılıyor", () => {
-    expect(R2).toContain("r2Onbellek = { at: Date.now(), cfg }");
-  });
+import { getR2Config, headBucket, invalidateR2Config, testIcinR2 } from "./r2";
+import { POST } from "@/app/api/storage/r2-test/route";
 
-  it("önbellek okunuyor (TTL ile)", () => {
-    expect(R2).toMatch(/if \(r2Onbellek && Date\.now\(\) - r2Onbellek\.at < R2_TTL_MS\) return r2Onbellek\.cfg;/);
-  });
+const cfg = { accountId: "ornek", bucket: "deneme", accessKeyId: "bir", secretAccessKey: "iki" };
+const body = { r2AccountId: "ornek", r2Bucket: "deneme", r2AccessKeyId: "bir", r2SecretKey: "iki" };
+const rows = Object.entries(body).map(([key, value]) => ({ key, value }));
+const post = (data: unknown) => POST(new Request("http://localhost/api/storage/r2-test",
+  { method: "POST", body: JSON.stringify(data) }));
 
-  it("BOŞ sonuç önbelleklenmiyor — ilk kurulum anında geçerli olsun", () => {
-    /**
-     * `return null` satırı önbelleğe yazmadan ÖNCE gelmeli. Yazsaydı, R2'yi yeni kuran
-     * kullanıcı bir dakika boyunca yükleme yapamazdı.
-     */
-    const nullDonus = R2.indexOf("if (!accountId || !bucket || !accessKeyId || !secretAccessKey) return null;");
-    const yazma = R2.indexOf("r2Onbellek = { at: Date.now(), cfg }");
-    expect(nullDonus).toBeGreaterThan(0);
-    expect(yazma).toBeGreaterThan(nullDonus);
-  });
+beforeEach(() => {
+  vi.resetAllMocks();
+  h.read.mockResolvedValue(rows);
+  h.signed.mockResolvedValue("https://ornek.invalid/yukle");
+  invalidateR2Config();
+});
+afterEach(() => {
+  vi.useRealTimers();
+  vi.unstubAllEnvs();
 });
 
-describe("S3 istemcisi yeniden kullanılıyor", () => {
-  it("aynı ayar için istemci yeniden kurulmuyor", () => {
-    expect(R2).toContain("if (s3Onbellek && s3Onbellek.anahtar === anahtar) return s3Onbellek.istemci;");
+describe("R2 ayarları", () => {
+  it("eşzamanlı okumalar tek sorguyu paylaşır, bir dakika sonra yeni sorgu gider", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const an = Date.now();
+    const all = await Promise.all(Array.from({ length: 12 }, () => getR2Config()));
+    expect(all.every(x => x?.bucket === "deneme")).toBe(true);
+    await getR2Config();
+    expect(h.read).toHaveBeenCalledTimes(1);
+    vi.setSystemTime(an + 60_001);
+    await getR2Config();
+    expect(h.read).toHaveBeenCalledTimes(2);
   });
 
-  it("anahtar ayarlardan türetiliyor — ayar değişince istemci de değişir", () => {
-    expect(R2).toMatch(/const anahtar = `\$\{cfg\.accountId\}\|\$\{cfg\.bucket\}\|\$\{cfg\.accessKeyId\}`/);
-  });
-});
-
-describe("ayar kaydedilince önbellek düşüyor", () => {
-  it("settings rotası invalidateR2Config çağırıyor", () => {
-    expect(AYARLAR).toContain("invalidateR2Config()");
+  it("boş sonuç ve başarısız okuma sonraki kurulumu gizlemez", async () => {
+    h.read.mockResolvedValueOnce([]).mockRejectedValueOnce(new Error("örnek hata"));
+    expect(await getR2Config()).toBeNull();
+    await expect(getR2Config()).rejects.toThrow("örnek hata");
+    expect(await getR2Config()).toEqual(cfg);
   });
 
-  it("invalidate hem ayarı hem istemciyi düşürüyor", () => {
-    const govde = R2.slice(R2.indexOf("export function invalidateR2Config"), R2.indexOf("export async function getR2Config"));
-    expect(govde).toContain("r2Onbellek = null");
-    expect(govde).toContain("s3Onbellek = null");
+  it("kaynak değiştiğinde önceki hesaba ait değer dönmez", async () => {
+    vi.stubEnv("TURSO_DATABASE_URL", "");
+    vi.stubEnv("DATABASE_URL", "file:ornek1.db");
+    await getR2Config();
+    vi.stubEnv("DATABASE_URL", "file:ornek2.db");
+    h.read.mockResolvedValue([]);
+    expect(await getR2Config()).toBeNull();
+  });
+
+  it("ayar kaydından önce başlayan eski okuma yeni ayarı ezmez", async () => {
+    let done!: (v: typeof rows) => void;
+    h.read.mockReturnValueOnce(new Promise(r => { done = r; }));
+    const first = getR2Config();
+    invalidateR2Config();
+    expect(await getR2Config()).toEqual(cfg);
+    done([]);
+    await expect(first).rejects.toThrow("değişti");
+    expect(await getR2Config()).toEqual(cfg);
+    expect(h.read).toHaveBeenCalledTimes(2);
+  });
+
+  it("istemci tekrar kullanılır, yalnız gizli anahtar değişince de yenilenir", async () => {
+    await headBucket(cfg);
+    await headBucket({ ...cfg });
+    expect(h.client).toHaveBeenCalledTimes(1);
+    await headBucket({ ...cfg, secretAccessKey: "yeni" });
+    expect(h.client).toHaveBeenCalledTimes(2);
+    invalidateR2Config();
+    await headBucket(cfg);
+    expect(h.client).toHaveBeenCalledTimes(3);
+  });
+
+  it("başka hesaba veya erişim kimliğine eski anahtarı taşımaz", async () => {
+    expect(await testIcinR2({ ...cfg, accountId: "baska", secretAccessKey: "" })).toBeNull();
+    expect(await testIcinR2({ ...cfg, accessKeyId: "diger", secretAccessKey: "" })).toBeNull();
+    expect(await testIcinR2({ ...cfg, bucket: "yedek", accessKeyId: "", secretAccessKey: "" })).toEqual({ ...cfg, bucket: "yedek" });
+  });
+
+  it("bozuk ve eksik testte depolamaya istek gitmez", async () => {
+    expect((await post({})).status).toBe(400);
+    expect((await post({ ...body, r2AccountId: "diger", r2SecretKey: "" })).status).toBe(400);
+    expect(h.send).not.toHaveBeenCalled();
+  });
+
+  it("taslağın testi etkin hesabı değiştirmez, hata halinde yükleme bağlantısı üretilmez", async () => {
+    await getR2Config();
+    const draft = { ...body, r2Bucket: "ikinci" };
+    h.send.mockRejectedValueOnce(new Error("örnek"));
+    expect((await post(draft)).ok).toBe(false);
+    expect(h.signed).not.toHaveBeenCalled();
+    const res = await post(draft);
+    expect(await res.json()).toEqual({ ok: true, corsTestUrl: "https://ornek.invalid/yukle" });
+    expect(await getR2Config()).toEqual(cfg);
+    expect(h.read).toHaveBeenCalledTimes(1);
   });
 });

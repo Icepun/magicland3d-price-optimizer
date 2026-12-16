@@ -6,7 +6,8 @@ import { fetchJson } from "@/lib/fetch-json";
 import { useMemo, useState } from "react";
 import { toast } from "sonner";
 import { listeZamani, urunListesiGetir } from "@/lib/products-cache";
-import { pencereGizliMi } from "@/lib/pencere-gorunur";
+import { useDakika, usePageHidden } from "@/lib/client-state";
+import { yaziciDurumuGuncel } from "@/lib/panel-bugun";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import Link from "next/link";
 import {
@@ -104,6 +105,7 @@ interface QueuePrinter {
   online: boolean;
   busy: boolean;
   currentEtaSec: number | null;
+  snapshotAtMs: number | null;
   currentProductName: string | null;
   jobs: QueueJob[];
   queueHours: number;
@@ -252,12 +254,15 @@ const PRINTER_STATUS: Record<string, { label: string; cls: string }> = {
 };
 
 function printerStatusLabel(printer: QueuePrinter): { label: string; cls: string } {
+  if (printer.status === "unknown") return { label: "Durum bilinmiyor", cls: "bg-muted text-muted-foreground border-border" };
   if (!printer.online) return { label: "Bağlı değil", cls: "bg-muted text-muted-foreground border-border" };
   return PRINTER_STATUS[printer.status] ?? { label: "Durum bilinmiyor", cls: "bg-muted text-muted-foreground border-border" };
 }
 
 export default function PlannerPage() {
   const qc = useQueryClient();
+  const gizli = usePageHidden();
+  const dakika = useDakika();
   const LISTE_ANAHTARI = ["products", "active"] as const;
   const {
     data,
@@ -270,7 +275,9 @@ export default function PlannerPage() {
     // Ürünler sayfasıyla AYNI anahtar ve AYNI okuma: gövdenin hesaplandığı an kaydedilir, sunucu
     // diskten bayat gövde verdiyse liste kendiliğinden bir kez daha çekilir (denetim, 23 Kas 2026).
     queryKey: LISTE_ANAHTARI,
-    queryFn: ({ signal }) => urunListesiGetir<ProductRow[]>(qc, LISTE_ANAHTARI, "/api/products?filter=active", signal),
+    queryFn: ({ signal, queryKey }) => urunListesiGetir<ProductRow[]>(
+      qc, LISTE_ANAHTARI, "/api/products?filter=active" + (qc.getQueryState(queryKey)?.isInvalidated ? "&fresh=1" : ""), signal
+    ),
     staleTime: Infinity,
     // Başka ekranda gizlenen / maliyeti değişen ürün dönüşte görünsün (yalnız bayatsa çekilir).
     refetchOnMount: true,
@@ -291,8 +298,10 @@ export default function PlannerPage() {
     refetch: hiziYenidenCek,
   } = useQuery<SalesInsights>({
     queryKey: ["planner-insights"],
-    queryFn: () => fetchJson("/api/planner/insights"),
-    staleTime: 5 * 60_000,
+    queryFn: ({ queryKey, signal }) =>
+      fetchJson(qc.getQueryState(queryKey)?.isInvalidated ? "/api/planner/insights?fresh=1" : "/api/planner/insights", { signal }),
+    staleTime: 2 * 60_000,
+    refetchInterval: gizli ? false : 2 * 60_000,
     refetchOnMount: true,
   });
   const insightById = useMemo(() => {
@@ -352,8 +361,7 @@ export default function PlannerPage() {
   const hideDeadStock = gizleSecimi === "1";
   const [view, setView] = useState<ViewMode>("list");
 
-  // Yazıcı kuyruğu yalnız o görünüm açılınca çekilir — her sorgu süreç genelinde sıraya
-  // girdiği için listeye bakan kullanıcıya ek yük bindirmeyelim.
+  // Boş yazıcı önerisi liste görünümünde de kullanılır.
   const {
     data: queue,
     isLoading: queueLoading,
@@ -364,12 +372,13 @@ export default function PlannerPage() {
     // Anahtar hedef kuralının TAMAMINI taşır: mod ya da kapsam değişince kuyruk yeniden
     // çekilmeli, yoksa ekranda eski kuralla hesaplanmış iş listesi kalır.
     queryKey: ["planner-queue", target, mod, kapsamGun],
-    queryFn: () =>
-      fetchJson(`/api/planner/queue?target=${target}&mod=${mod}&kapsam=${kapsamGun}`),
-    staleTime: 60_000,
+    queryFn: ({ queryKey, signal }) => {
+      const fresh = qc.getQueryState(queryKey)?.isInvalidated ? "&fresh=1" : "";
+      return fetchJson<QueuePayload>(`/api/planner/queue?target=${target}&mod=${mod}&kapsam=${kapsamGun}${fresh}`, { signal });
+    },
+    staleTime: 20_000,
     refetchOnMount: true,
-    // Yazıcı durumu ve "boşta bekleyen" önerisi taze kalsın: pencere görünürken dakikada bir.
-    refetchInterval: () => (pencereGizliMi() ? false : 60_000),
+    refetchInterval: gizli ? false : 60_000,
     // Kayıtlı hedef/mod gelmeden ÇEKME: önce varsayılan ayarla (5 · sabit) bir kez boşuna
     // hesaplanıp (~1,1 sn) sonra asıl ayarla yeniden hesaplanıyordu (9 Eki 2026 ölçümü).
     enabled: settings !== undefined,
@@ -505,10 +514,13 @@ export default function PlannerPage() {
     if (!queue) return null;
     const allowed = hideDeadStock ? new Set(plan.map((p) => p.id)) : null;
     const keep = (job: QueueJob) => allowed == null || allowed.has(job.productId);
-    const printers = queue.printers.map((printer) => ({
-      ...printer,
-      jobs: sortJobs(printer.jobs.filter(keep)),
-    }));
+    const printers = queue.printers.map((printer) => {
+      const jobs = sortJobs(printer.jobs.filter(keep));
+      if (kuyrukHatasi || (dakika && !yaziciDurumuGuncel(printer.snapshotAtMs, dakika))) {
+        return { ...printer, jobs, online: false, status: "unknown", busy: false, currentEtaSec: null, currentProductName: null };
+      }
+      return { ...printer, jobs };
+    });
     const unassigned = sortJobs(queue.unassigned.filter(keep));
     let hours = 0;
     let grams = 0;
@@ -525,7 +537,7 @@ export default function PlannerPage() {
       enough: queue.filament.remainingGrams >= grams,
       generatedAtMs: Date.parse(queue.generatedAt),
     };
-  }, [queue, hideDeadStock, plan, sortJobs]);
+  }, [queue, hideDeadStock, plan, sortJobs, dakika, kuyrukHatasi]);
 
   /**
    * BOŞTA BEKLEYEN YAZICILAR — sayfanın asıl günlük sorusu.
@@ -1264,7 +1276,7 @@ function PrinterQueueCard({
     queueGrams += job.totalGrams ?? 0;
   }
   const finishAtMs =
-    queueHours > 0
+    queueHours > 0 && printer.online && (printer.status === "idle" || printer.currentEtaSec != null)
       ? generatedAtMs + (printer.currentEtaSec ?? 0) * 1000 + queueHours * 3_600_000
       : null;
   return (

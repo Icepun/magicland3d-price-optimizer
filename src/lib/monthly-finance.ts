@@ -160,16 +160,30 @@ export interface MonthlyFinanceItem {
   >;
 }
 
-function dateParts(value: Date, timeZone: string): { year: number; month: number } {
-  const parts = new Intl.DateTimeFormat("en-US", {
-    timeZone,
-    year: "numeric",
-    month: "2-digit",
-  }).formatToParts(value);
-  return {
-    year: Number(parts.find((part) => part.type === "year")?.value),
-    month: Number(parts.find((part) => part.type === "month")?.value),
-  };
+// Aylık ve haftalık toplamlarda her satır için ayrı Intl nesnesi kurmak pahalı.
+// Son kullanılan saat dilimi yeterli. Raporlar çoğunlukla aynı dilimde çalışır.
+let takvim: { timeZone: string; formatter: Intl.DateTimeFormat } | undefined;
+
+// Aynı sipariş tarihi özet, hafta, ürün ve hesap durumu için tekrar kullanılır.
+// Rapor bırakılınca tarihleri tutma. Tarih yerinde değiştirilmişse yeniden hesapla.
+const tarihler = new WeakMap<Date, { ms: number; timeZone: string; year: number; month: number; day: number }>();
+function dateParts(value: Date, timeZone: string) {
+  const ms = value.getTime();
+  const kayit = tarihler.get(value);
+  if (kayit?.ms === ms && kayit.timeZone === timeZone) return kayit;
+  if (takvim?.timeZone !== timeZone) {
+    takvim = {
+      timeZone,
+      formatter: new Intl.DateTimeFormat("en-US", {
+        timeZone, year: "numeric", month: "2-digit", day: "2-digit",
+      }),
+    };
+  }
+  const parts = takvim.formatter.formatToParts(value);
+  const pick = (type: string) => Number(parts.find((part) => part.type === type)?.value);
+  const tarih = { ms, timeZone, year: pick("year"), month: pick("month"), day: pick("day") };
+  tarihler.set(value, tarih);
+  return tarih;
 }
 
 export function monthKey(value: Date, timeZone = FINANCE_TIME_ZONE): string {
@@ -393,6 +407,7 @@ export function aggregateMonthlyFinance({
   }
 
   for (const expense of expenses) {
+    if (!(expense.paidAt.getTime() <= now.getTime())) continue;
     const bucket = months.get(monthKey(expense.paidAt, timeZone));
     if (!bucket) continue;
     // KDV oranı girilmiş giderde net kârdan KDV HARİÇ tutar düşer, KDV indirilecek KDV'ye girer
@@ -502,10 +517,12 @@ export function previousMonthToDate({
 }): { item: MonthlyFinanceItem; until: Date } | null {
   const until = previousMonthSameMoment(now, timeZone);
   const key = monthKey(until, timeZone);
+  const baslangic = monthlyFinanceWindowStart(2, now, timeZone).getTime();
+  const dahil = (tarih: Date) => tarih.getTime() >= baslangic && tarih.getTime() < until.getTime();
   const months = aggregateMonthlyFinance({
-    snapshots: snapshots.filter((row) => row.orderedAt.getTime() < until.getTime()),
-    manualOrders: manualOrders.filter((row) => row.orderedAt.getTime() < until.getTime()),
-    expenses: expenses.filter((row) => row.paidAt.getTime() < until.getTime()),
+    snapshots: snapshots.filter(row => dahil(row.orderedAt)),
+    manualOrders: manualOrders.filter(row => dahil(row.orderedAt)),
+    expenses: expenses.filter(row => dahil(row.paidAt)),
     monthCount: 2,
     now,
     timeZone,
@@ -530,14 +547,8 @@ export interface WeeklyFinanceItem {
 const GUN_MS = 86_400_000;
 
 function localDayNaive(value: Date, timeZone: string): number {
-  const parts = new Intl.DateTimeFormat("en-US", {
-    timeZone,
-    year: "numeric",
-    month: "2-digit",
-    day: "2-digit",
-  }).formatToParts(value);
-  const pick = (type: string) => Number(parts.find((part) => part.type === type)?.value);
-  return Date.UTC(pick("year"), pick("month") - 1, pick("day"));
+  const { year, month, day } = dateParts(value, timeZone);
+  return Date.UTC(year, month - 1, day);
 }
 
 /** Yerel takvimde o günün bulunduğu haftanın pazartesisi (UTC-naive gün, ms). */
@@ -599,6 +610,7 @@ export function aggregateWeeklyFinance({
   }
   for (const order of manualOrders) addOrder(order);
   for (const expense of expenses) {
+    if (!(expense.paidAt.getTime() <= now.getTime())) continue;
     const bucket = buckets.get(weekStartNaive(expense.paidAt, timeZone));
     // Aylık özetle aynı kural: KDV oranı girilmiş giderden net kârdan KDV hariç tutar düşer.
     if (bucket) bucket.expensesKurus += giderKdvAyir(expense.amountKurus, expense.vatRate).netKurus;

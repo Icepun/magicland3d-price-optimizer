@@ -1,4 +1,5 @@
 import { isSealed, materialFamily, spoolGroupKey } from "@core/filament-groups";
+import { makaraTuketimYazilari } from "@core/makara-tuketim";
 import { execute, query, writeBatch } from "@/lib/turso";
 
 export interface Spool {
@@ -32,11 +33,11 @@ export function spoolStatus(s: Spool): SpoolStatus {
 }
 
 /** İzleme kaydı (`filamentWatch:<grup>`) — son makara silinse de zil "bitti" diyebilsin (masaüstüyle aynı). */
-function izlemeIfadesi(s: SpoolInput): { sql: string; args: (string | number | null)[] } {
+function izlemeIfadesi(s: SpoolInput, degisti = false): { sql: string; args: (string | number | null)[] } {
   const key = `filamentWatch:${spoolGroupKey({ id: "", ...s })}`;
   const etiket = `${(s.colorName ?? "").trim()} ${materialFamily(s.material)}`.trim() || key;
   return {
-    sql: `INSERT INTO AppSetting (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+    sql: `INSERT INTO AppSetting (key, value) ${degisti ? "SELECT ?, ? WHERE changes() > 0" : "VALUES (?, ?)"} ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
     args: [key, etiket],
   };
 }
@@ -65,26 +66,13 @@ export async function consumeSpool(
   opts?: { productId?: string | null; productName?: string | null; note?: string | null }
 ): Promise<number> {
   const now = new Date().toISOString();
-  const [, , , after] = await writeBatch([
-    {
-      sql: `UPDATE FilamentSpool SET remainingGrams = MAX(0, remainingGrams - ?), updatedAt = ? WHERE id = ?`,
-      args: [grams, now, id],
-    },
-    // v37: gram düşülen makara artık AÇIKTIR. Yalnız henüz damgalanmamışsa yaz → ilk açılış
-    // tarihi korunur ve masaüstündeki kapalı sayımı ile birebir aynı sonucu verir.
-    {
-      sql: `UPDATE FilamentSpool SET openedAt = ? WHERE id = ? AND openedAt IS NULL`,
-      args: [now, id],
-    },
-    {
-      sql: `INSERT INTO FilamentUsage (id, spoolId, productId, productName, grams, note, createdAt)
-            VALUES (?, ?, ?, ?, ?, ?, ?)`,
-      args: [genId(), id, opts?.productId ?? null, opts?.productName ?? null, grams, opts?.note ?? null, now],
-    },
-    { sql: `SELECT remainingGrams FROM FilamentSpool WHERE id = ?`, args: [id] },
+  const [kayit, , after] = await writeBatch([
+    ...makaraTuketimYazilari(id, grams, genId(), now, opts),
+    { sql: `SELECT remainingGrams FROM FilamentSpool WHERE id = ? AND isActive = 1`, args: [id] },
   ]);
   const row = after.rows[0] as unknown as { remainingGrams: number } | undefined;
   if (!row) throw new Error("Makara bulunamadı");
+  if (!kayit.rowsAffected) throw new Error("Makarada filament kalmadı.");
   return row.remainingGrams;
 }
 
@@ -116,21 +104,29 @@ export async function createSpool(s: SpoolInput): Promise<void> {
   ]);
 }
 
-export async function updateSpool(id: string, s: SpoolInput): Promise<void> {
+export class MakaraDegisti extends Error {}
+
+export async function updateSpool(
+  id: string,
+  s: SpoolInput,
+  onceki?: Pick<Spool, "totalGrams" | "remainingGrams">
+): Promise<void> {
   const now = new Date().toISOString();
-  await writeBatch([
+  const gramAyni = onceki?.remainingGrams === s.remainingGrams && onceki.totalGrams === s.totalGrams;
+  const sonuc = await writeBatch([
     {
-      // Açık/kapalı damgası gramla tutarlı kalır (masaüstü PATCH ile aynı kural, 1 g tolerans):
-      // kalan toplama eşitlenince KAPALI, eksilince AÇIK (ilk açılış tarihi korunur).
       sql: `UPDATE FilamentSpool SET name=?, material=?, colorName=?, colorHex=?, brand=?,
-              totalGrams=?, remainingGrams=?, spoolCost=?, reorderGrams=?, colorKey=?, updatedAt=?,
-              openedAt = CASE WHEN ? >= ? - 1 THEN NULL ELSE COALESCE(openedAt, ?) END
-            WHERE id=?`,
+              totalGrams=?, remainingGrams=?, spoolCost=?, reorderGrams=?, colorKey=?, updatedAt=?
+              ${gramAyni ? "" : ", openedAt = CASE WHEN ? >= ? - 1 THEN NULL ELSE COALESCE(openedAt, ?) END"}
+            WHERE id=? AND isActive=1${onceki ? " AND remainingGrams=? AND totalGrams=?" : ""}`,
       args: [s.name, s.material, s.colorName, s.colorHex, s.brand, s.totalGrams, s.remainingGrams, s.spoolCost, s.reorderGrams, s.colorKey ?? null, now,
-        s.remainingGrams, s.totalGrams, now, id],
+        ...(gramAyni ? [] : [s.remainingGrams, s.totalGrams, now]), id,
+        ...(onceki ? [onceki.remainingGrams, onceki.totalGrams] : [])],
     },
-    izlemeIfadesi(s),
+    // Miktar değiştiyse güncelleme başarısız. Yeni renk için izleme kaydı da açma.
+    izlemeIfadesi(s, true),
   ]);
+  if (sonuc[0].rowsAffected === 0) throw new MakaraDegisti();
 }
 
 /** Makara + tüketim kayıtları TEK istekte (tabloda yabancı anahtar yok, kendiliğinden silinmez). */

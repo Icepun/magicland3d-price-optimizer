@@ -1,5 +1,6 @@
 import { ekFilamentleriYaz, type EkFilament } from "@core/filament-karisimi";
 import { execute, query, writeBatch } from "@/lib/turso";
+import { maliyetAlanlari, type MaliyetDurumu } from "@core/cost-snapshot";
 
 export interface FilamentType {
   id: string;
@@ -83,24 +84,54 @@ export async function setProductDesi(productId: string, desi: number | null): Pr
   ]);
 }
 
-/** Maliyet + desi + (opsiyonel) varyant kopyalarını TEK round-trip'te yaz.
- *  edit-cost otomatik kaydetmesi eskiden 2..(2+N) ARDIŞIK çağrı yapıyordu
- *  (5 üyeli grupta her form değişikliği ~6 round-trip). */
+export class MaliyetCakismasi extends Error {
+  constructor() { super("Maliyet, desi veya varyant grubu değişti. Güncel bilgileri kontrol edin."); }
+}
+
+/** Tek yazma işleminde önce tüm üyeler doğrulanır. Yalnız kaynak ürünün desisi yazılır.
+ * SQLite changes() bir önceki UPDATE'in sonucudur. Koşul tutmazsa hiçbir maliyet yazılmaz. */
 export async function saveProductCostBatch(
   productId: string,
   c: CostInput,
   desi: number | null,
-  alsoProductIds: string[] = []
-): Promise<void> {
+  alsoProductIds: string[],
+  expected: MaliyetDurumu[],
+): Promise<MaliyetDurumu[]> {
+  const ids = new Set([productId, ...alsoProductIds]);
+  if (expected.length !== ids.size || expected.some(e => !ids.delete(e.id)) || !expected.length) {
+    throw new MaliyetCakismasi();
+  }
   const now = new Date().toISOString();
   const mode = c.mode ?? "detailed";
-  // Ek filament yalnız verildiyse yazılır; verilmezse (eski ekran) kayıttakiler korunur.
-  const ekYaz = (ekKolonu: boolean) => ekKolonu && c.ekFilamentler !== undefined;
-  const upsert = (pid: string, ekKolonu: boolean) => ({
-    sql: `INSERT INTO ProductCost
+  const grup = alsoProductIds.length > 0;
+  const yaz = async (ekKolonu: boolean) => {
+    const ekYaz = ekKolonu && c.ekFilamentler !== undefined;
+    const alanlar = Object.keys(maliyetAlanlari).filter(k => ekKolonu || k !== "ekFilamentlerJson");
+    const ayni = alanlar.map(k => `pc."${k}" IS json_extract(e.value, '$.cost.${k}')`).join(" AND ");
+    const kosul = grup ? `AND variantGroupId IS NOT NULL
+      AND (SELECT COUNT(*) FROM Product m WHERE m.variantGroupId = Product.variantGroupId) = ?
+      AND NOT EXISTS (SELECT 1 FROM json_each(?) e JOIN Product m ON m.id = json_extract(e.value, '$.id')
+                      WHERE m.variantGroupId IS NOT Product.variantGroupId)` : "";
+    const json = JSON.stringify(expected);
+    const kayitlar = expected.map(e => ({ pid: e.id, id: newId() }));
+    const [kontrol] = await writeBatch([{
+      sql: `UPDATE Product SET desi = ?, updatedAt = ? WHERE id = ? AND desi IS ?
+        ${kosul}
+        AND NOT EXISTS (
+          SELECT 1 FROM json_each(?) e
+          LEFT JOIN Product p ON p.id = json_extract(e.value, '$.id')
+          LEFT JOIN ProductCost pc ON pc.productId = p.id
+          WHERE p.id IS NULL OR (pc.productId IS NULL) <> (json_type(e.value, '$.cost') = 'null')
+            OR (pc.productId IS NOT NULL AND NOT (${ayni}))
+        ) RETURNING id`,
+      args: [desi, now, productId, expected.find(e => e.id === productId)!.desi,
+        ...(grup ? [expected.length, json] : []), json],
+    }, {
+      sql: `INSERT INTO ProductCost
             (id, productId, costMode, manualCost, filamentTypeId, filamentWeight, printTimeHours,
-             wasteRate, packagingOptionId, nylonLevel, tapeUsed, updatedAt${ekYaz(ekKolonu) ? ", ekFilamentlerJson" : ""})
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?${ekYaz(ekKolonu) ? ", ?" : ""})
+             wasteRate, packagingOptionId, nylonLevel, tapeUsed, updatedAt${ekYaz ? ", ekFilamentlerJson" : ""})
+          SELECT json_extract(value, '$.id'), json_extract(value, '$.pid'), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?${ekYaz ? ", ?" : ""}
+            FROM json_each(?) WHERE changes() = 1
           ON CONFLICT(productId) DO UPDATE SET
             costMode      = excluded.costMode,
             manualCost    = excluded.manualCost,
@@ -110,37 +141,29 @@ export async function saveProductCostBatch(
             wasteRate      = excluded.wasteRate,
             packagingOptionId = excluded.packagingOptionId,
             nylonLevel     = excluded.nylonLevel,
-            tapeUsed       = excluded.tapeUsed,${ekYaz(ekKolonu) ? "\n            ekFilamentlerJson = excluded.ekFilamentlerJson," : ""}
+            tapeUsed       = excluded.tapeUsed,${ekYaz ? "\n            ekFilamentlerJson = excluded.ekFilamentlerJson," : ""}
             totalCost      = NULL,
             updatedAt      = excluded.updatedAt`,
-    args: [
-      newId(),
-      pid,
-      mode,
-      c.manualCost ?? null,
-      c.filamentTypeId,
-      c.filamentWeight,
-      c.printTimeHours,
-      c.wasteRate,
-      c.packagingOptionId,
-      c.nylonLevel,
-      c.tapeUsed ? 1 : 0,
-      now,
-      ...(ekYaz(ekKolonu) ? [ekFilamentleriYaz(c.ekFilamentler ?? [])] : []),
-    ],
-  });
-  // TEK PARÇA: maliyet, desi ve varyant kopyaları birlikte yazılır ya da hiçbiri.
-  const yaz = (ekKolonu: boolean) =>
-    writeBatch([
-      upsert(productId, ekKolonu),
-      { sql: `UPDATE Product SET desi = ?, updatedAt = ? WHERE id = ?`, args: [desi, now, productId] },
-      ...alsoProductIds.filter((pid) => pid !== productId).map((pid) => upsert(pid, ekKolonu)),
-    ]);
+      args: [mode, c.manualCost ?? null, c.filamentTypeId, c.filamentWeight, c.printTimeHours,
+        c.wasteRate, c.packagingOptionId, c.nylonLevel, c.tapeUsed ? 1 : 0, now,
+        ...(ekYaz ? [ekFilamentleriYaz(c.ekFilamentler ?? [])] : []), JSON.stringify(kayitlar)],
+    }]);
+    if (kontrol.rows[0]?.id !== productId) throw new MaliyetCakismasi();
+    return expected.map(e => ({
+      id: e.id, desi: e.id === productId ? desi : e.desi,
+      cost: {
+        costMode: mode, manualCost: c.manualCost ?? null, filamentTypeId: c.filamentTypeId,
+        filamentWeight: c.filamentWeight, printTimeHours: c.printTimeHours, wasteRate: c.wasteRate,
+        packagingOptionId: c.packagingOptionId, nylonLevel: c.nylonLevel, tapeUsed: c.tapeUsed,
+        ekFilamentlerJson: ekYaz ? ekFilamentleriYaz(c.ekFilamentler ?? []) : e.cost?.ekFilamentlerJson ?? null,
+      },
+    }));
+  };
   try {
-    await yaz(true);
+    return await yaz(true);
   } catch (e) {
     // Masaüstü henüz çoklu filament sürümüne geçmediyse kolon yok → eski biçimle kaydet.
     if (!/no such column/i.test(e instanceof Error ? e.message : String(e))) throw e;
-    await yaz(false);
+    return yaz(false);
   }
 }

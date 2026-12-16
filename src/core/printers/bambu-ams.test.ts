@@ -113,7 +113,8 @@ describe("kararın bağlandığı yerler", () => {
   it("renk ekranı AMS yoksa yuva seçtirmez ve kutuyu gizler", () => {
     const ekran = oku("src/components/printers/print-flow.tsx");
     expect(ekran).toMatch(/const amsYok = isBambu && slotsQ\.data\?\.amsVar === false/);
-    expect(ekran).toMatch(/amsKarari\(slotsQ\.data\?\.amsVar, useAms, printColors\.length\)/);
+    expect(ekran).toMatch(/const colorCount = preview\?\.after\.tools\.length \?\? printColors\.length/);
+    expect(ekran).toMatch(/amsKarari\(slotsQ\.data\?\.amsVar, useAms, colorCount\)/);
     expect(ekran).toMatch(/isBambu && !amsYok && \(/);
   });
 

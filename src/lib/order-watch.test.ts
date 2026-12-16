@@ -23,9 +23,7 @@ import { buildNewOrderNotification } from "./order-notify";
 const urun = (over: Partial<ScanProduct> & { id: string; name: string }): ScanProduct => ({
   stock: 5,
   madeToOrder: false,
-  barcodes: [],
-  externalIds: [],
-  skus: [],
+  listings: [],
   ...over,
 });
 
@@ -45,7 +43,7 @@ describe("matchScanOrders + yeni sipariş bildirimi", () => {
   it("stoğu biten ürüne gelen aktif sipariş ACİL bildirim olur", () => {
     const rows = bildir(
       [siparis({ id: "ty-1", lines: [{ name: "Ejderha", quantity: 2, barcodes: ["BRK-1"], externalIds: [], skus: [] }] })],
-      [urun({ id: "p1", name: "Ejderha", stock: 0, barcodes: ["BRK-1"] })]
+      [urun({ id: "p1", name: "Ejderha", stock: 0, barcode: "BRK-1" })]
     );
     expect(rows).toHaveLength(1);
     expect(rows[0].id).toBe("order-new:trendyol:1001");
@@ -58,7 +56,7 @@ describe("matchScanOrders + yeni sipariş bildirimi", () => {
   it("sipariş üzerine üretilen ürün 'üretilecek' uyarısı olur (stok bakılmaz)", () => {
     const rows = bildir(
       [siparis({ id: "ty-2", lines: [{ name: "Lamba", quantity: 1, barcodes: ["BRK-2"], externalIds: [], skus: [] }] })],
-      [urun({ id: "p2", name: "Lamba", stock: 0, madeToOrder: true, barcodes: ["BRK-2"] })]
+      [urun({ id: "p2", name: "Lamba", stock: 0, madeToOrder: true, barcode: "BRK-2" })]
     );
     expect(rows[0].severity).toBe("warning");
     expect(rows[0].title).toContain("üretilecek");
@@ -68,7 +66,7 @@ describe("matchScanOrders + yeni sipariş bildirimi", () => {
   it("stoğu olan ürüne gelen sipariş de bildirilir, kalan stokla", () => {
     const rows = bildir(
       [siparis({ id: "ty-4", lines: [{ name: "Ejderha", quantity: 1, barcodes: ["BRK-1"], externalIds: [], skus: [] }] })],
-      [urun({ id: "p1", name: "Ejderha", stock: 7, barcodes: ["BRK-1"] })]
+      [urun({ id: "p1", name: "Ejderha", stock: 7, barcode: "BRK-1" })]
     );
     expect(rows).toHaveLength(1);
     expect(rows[0].severity).toBe("success");
@@ -78,7 +76,7 @@ describe("matchScanOrders + yeni sipariş bildirimi", () => {
   it("aksiyon beklemeyen (kapanmış) sipariş aday bile olmaz", () => {
     const rows = bildir(
       [siparis({ id: "ty-3", actionable: false, lines: [{ name: "Ejderha", quantity: 1, barcodes: ["BRK-1"], externalIds: [], skus: [] }] })],
-      [urun({ id: "p1", name: "Ejderha", stock: 0, barcodes: ["BRK-1"] })]
+      [urun({ id: "p1", name: "Ejderha", stock: 0, barcode: "BRK-1" })]
     );
     expect(rows).toEqual([]);
   });
@@ -86,7 +84,7 @@ describe("matchScanOrders + yeni sipariş bildirimi", () => {
   it("aynı barkod iki ürüne düşerse eşleştirmez (yanlış ürünün stoğunu söylemez)", () => {
     const [o] = matchScanOrders(
       [siparis({ id: "ty-5", lines: [{ name: "Ejderha", quantity: 1, barcodes: ["ORTAK"], externalIds: [], skus: [] }] })],
-      [urun({ id: "p1", name: "Ejderha", stock: 0, barcodes: ["ORTAK"] }), urun({ id: "p2", name: "Kartal", stock: 0, barcodes: ["ORTAK"] })]
+      [urun({ id: "p1", name: "Ejderha", stock: 0, barcode: "ORTAK" }), urun({ id: "p2", name: "Kartal", stock: 0, barcode: "ORTAK" })]
     );
     expect(o.lines[0].product).toBeNull();
     expect(buildNewOrderNotification(o).body).toContain("ürün eşleşmedi");
@@ -95,7 +93,7 @@ describe("matchScanOrders + yeni sipariş bildirimi", () => {
   it("boşluk ve harf düzeni farkına takılmaz", () => {
     const [o] = matchScanOrders(
       [siparis({ id: "ty-6", lines: [{ name: "x", quantity: 1, barcodes: [" brk-9 "], externalIds: [], skus: [] }] })],
-      [urun({ id: "p9", name: "Işık", stock: 0, barcodes: ["BRK-9"] })]
+      [urun({ id: "p9", name: "Işık", stock: 0, barcode: "BRK-9" })]
     );
     expect(o.lines[0].product?.id).toBe("p9");
   });
@@ -121,7 +119,7 @@ describe("matchScanOrders + yeni sipariş bildirimi", () => {
           ],
         }),
       ],
-      [urun({ id: "p1", name: "Ejderha", stock: 5, barcodes: ["BRK-1"] })]
+      [urun({ id: "p1", name: "Ejderha", stock: 5, barcode: "BRK-1" })]
     );
     expect(rows).toHaveLength(1);
     expect(rows[0].body).toContain("Ejderha ×2");

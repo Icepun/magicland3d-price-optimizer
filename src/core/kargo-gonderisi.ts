@@ -12,9 +12,10 @@
  * kendi Türkçe metni gösterilir; yanlış bir sözcük uydurulmaz.
  */
 
-export type KargoDurumu = "olusturuldu" | "yolda" | "dagitimda" | "teslim" | "sorun" | "iade" | "iptal";
+export type KargoDurumu = "dogrulama" | "olusturuldu" | "yolda" | "dagitimda" | "teslim" | "sorun" | "iade" | "iptal";
 
 export const KARGO_DURUM_ETIKETI: Record<KargoDurumu, string> = {
+  dogrulama: "Gönderi doğrulanıyor",
   olusturuldu: "Kurye bekleniyor",
   yolda: "Yolda",
   dagitimda: "Dağıtımda",
@@ -151,6 +152,11 @@ export interface KargoGonderiOzeti {
   shopifyTeslim: number | null;
   /** Shopify'a yazılamadıysa kısa neden. */
   shopifyHata: string | null;
+}
+
+/** Doğrulanmamış barkoddan etiket ve takip bağlantısı üretme. */
+export function barkodKullanilabilir(durum: string): boolean {
+  return durum === "olusturuldu" || kuryeAldiMi(durum);
 }
 
 /** Kurye almadan önce gönderi silinebilir (HepsiJet kuralı). */

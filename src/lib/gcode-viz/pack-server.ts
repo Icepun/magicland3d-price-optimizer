@@ -1,4 +1,7 @@
 import fs from "node:fs";
+import os from "node:os";
+import { randomUUID } from "node:crypto";
+import { getR2Config, openObjectStream } from "@/lib/r2";
 import path from "node:path";
 import zlib from "node:zlib";
 import { prisma } from "@/lib/prisma";
@@ -7,7 +10,7 @@ import { getUserDataDir } from "@/lib/storage";
 import { resolveModelFileLocal } from "@/lib/model-files";
 import { zipDizini } from "@/lib/slicer-preview";
 import { GcodeScanner, ModelCokBuyukHatasi, encodeVizPack } from "./parse-gcode";
-import { PACK_ANAHTAR_ETIKETI } from "./viz-pack";
+import { decodeVizPack, PACK_ANAHTAR_ETIKETI } from "./viz-pack";
 
 /**
  * Sunucu tarafı "viz-pack" üreticisi.
@@ -26,7 +29,7 @@ import { PACK_ANAHTAR_ETIKETI } from "./viz-pack";
  */
 
 const CACHE_DIR_NAME = "viz-packs";
-const CHUNK = 4 * 1024 * 1024;
+const CHUNK = 256 * 1024;
 /**
  * Paket önbelleği BOYUTLA sınırlanır (eskiden 40 dosya). 19 Kas 2026 ölçümü: klasörde tam 40 paket
  * vardı ve hepsi son 2,2 günde kullanılmıştı; son 3 günde 67 farklı dosya basıldı → yeniden basılan
@@ -40,7 +43,7 @@ const ONBELLEK_ASGARI_DOSYA = 40;
 export const AZAMI_PAKET_BAYT = 40 * 1024 * 1024;
 
 export interface PackResult {
-  bytes: Uint8Array;
+  bytes: Uint8Array<ArrayBuffer>;
   /** Diskteki paketten mi geldi (yeniden taranmadı)? */
   fromCache: boolean;
   cacheKey: string;
@@ -91,7 +94,7 @@ function breathe(): Promise<void> {
  * hem o kadar bellek hem de olay döngüsünü saniyelerce kilitleyen tek bir eşzamanlı çağrı
  * demekti. Artık yalnız zip dizini okunur, plaka verisi diskten parça parça çözülür.
  */
-async function scan3mfToPack(file: string, fileSize: number): Promise<Uint8Array> {
+async function scan3mfToPack(file: string, fileSize: number): Promise<Uint8Array<ArrayBuffer>> {
   const fd = await fs.promises.open(file, "r");
   let plaka: { veriBas: number; sikisik: number; yontem: number; acik: number } | null = null;
   try {
@@ -123,9 +126,10 @@ async function scan3mfToPack(file: string, fileSize: number): Promise<Uint8Array
   const kaynak = fs.createReadStream(file, {
     start: plaka.veriBas,
     end: plaka.veriBas + plaka.sikisik - 1,
-    highWaterMark: 1024 * 1024,
+    highWaterMark: CHUNK,
   });
-  const cozucu = plaka.yontem === 8 ? zlib.createInflateRaw({ chunkSize: 1024 * 1024 }) : null;
+  const cozucu = plaka.yontem === 8 ? zlib.createInflateRaw({ chunkSize: CHUNK }) : null;
+  if (cozucu) kaynak.on("error", (err) => cozucu.destroy(err));
   const akis = cozucu ? kaynak.pipe(cozucu) : kaynak;
   const scanner = new GcodeScanner({ fileSize: plaka.acik });
   try {
@@ -137,14 +141,77 @@ async function scan3mfToPack(file: string, fileSize: number): Promise<Uint8Array
     kaynak.destroy();
     cozucu?.destroy();
   }
+  if (scanner.bytesScanned !== plaka.acik) throw new Error("3MF plaka verisi eksik");
   return new Uint8Array(encodeVizPack(scanner.finish()));
+}
+
+/**
+ * Düz G-code'u R2'den gelirken tara. Yalnız rastgele erişim gerektiren ZIP için
+ * geçici dosya açılır. Türü uzantı yerine ilk iki bayttan belirle.
+ */
+async function scanCloudToPack(key: string, declaredSize: number): Promise<Uint8Array<ArrayBuffer>> {
+  const cfg = await getR2Config();
+  if (!cfg) throw new Error("Bulut depolama (R2) ayarlı değil — Ayarlar → Cloud Depolama'dan gir.");
+  const { body, size } = await openObjectStream(key, cfg);
+  const beklenen = size || declaredSize;
+  let scanner: GcodeScanner | undefined;
+  let zip: fs.promises.FileHandle | undefined;
+  let tmp: string | undefined;
+  let ilkBayt: number | undefined;
+  let okunan = 0;
+  let tur = 0;
+  try {
+    for await (const chunk of body) {
+      if (!chunk.length) continue;
+      okunan += chunk.length;
+      if (!scanner && !zip) {
+        if (ilkBayt === undefined && chunk.length === 1) {
+          ilkBayt = chunk[0];
+          continue;
+        }
+        const pk = ilkBayt === undefined
+          ? chunk[0] === 0x50 && chunk[1] === 0x4b
+          : ilkBayt === 0x50 && chunk[0] === 0x4b;
+        if (pk) {
+          const hedef = path.join(os.tmpdir(), `mlviz-${randomUUID()}.3mf`);
+          zip = await fs.promises.open(hedef, "wx");
+          tmp = hedef;
+          if (ilkBayt !== undefined) await zip.writeFile(Uint8Array.of(ilkBayt));
+        } else {
+          scanner = new GcodeScanner({ fileSize: beklenen });
+          if (ilkBayt !== undefined) scanner.push(Uint8Array.of(ilkBayt));
+        }
+      }
+      if (zip) {
+        await zip.writeFile(chunk);
+      } else if (scanner) {
+        for (let i = 0; i < chunk.length; i += CHUNK) {
+          const parca = chunk.subarray(i, i + CHUNK);
+          scanner.push(parca);
+          tur += parca.length;
+          if (tur >= CHUNK) { tur = 0; await breathe(); }
+        }
+      }
+    }
+    if (beklenen > 0 && okunan !== beklenen) throw new Error("Bulut dosyasının indirilmesi tamamlanamadı");
+    if (zip && tmp) {
+      await zip.close();
+      zip = undefined;
+      return await scan3mfToPack(tmp, okunan);
+    }
+    if (!scanner) throw new Error("G-code dosyası boş veya eksik");
+    return new Uint8Array(encodeVizPack(scanner.finish()));
+  } finally {
+    await zip?.close().catch(() => {});
+    if (tmp) await fs.promises.unlink(tmp).catch(() => {});
+  }
 }
 
 /**
  * Yerel dosyayı akışla tara → paket baytları.
  * gcode ASLA tamamen belleğe alınmaz (178 MB dosya var).
  */
-async function scanFileToPack(file: string, declaredSize: number): Promise<Uint8Array> {
+async function scanFileToPack(file: string, declaredSize: number): Promise<Uint8Array<ArrayBuffer>> {
   const fd = await fs.promises.open(file, "r");
   let isZip = false;
   try {
@@ -188,20 +255,52 @@ export function silinecekPaketler(
   return sil;
 }
 
-/** En eski paketleri sil (disk şişmesin). */
-function pruneCache(dir: string): void {
+/** Paket listesi yüzlerce dosya olabilir. Durum sorgularını eşzamanlı disk işleriyle bekletme. */
+async function pruneCache(dir: string): Promise<void> {
+  const adlar = (await fs.promises.readdir(dir)).filter(ad => ad.endsWith(".mlvz"));
+  if (adlar.length <= ONBELLEK_ASGARI_DOSYA) return;
+  const paketler: { ad: string; boyut: number; zaman: number }[] = [];
+  for (let i = 0; i < adlar.length; i += 16) {
+    await Promise.all(adlar.slice(i, i + 16).map(async ad => {
+      const st = await fs.promises.stat(path.join(dir, ad)).catch(() => null);
+      if (st?.isFile()) paketler.push({ ad, boyut: st.size, zaman: st.mtimeMs });
+    }));
+  }
+  for (const ad of silinecekPaketler(paketler, ONBELLEK_AZAMI_BAYT, ONBELLEK_ASGARI_DOSYA)) {
+    await fs.promises.unlink(path.join(dir, ad)).catch(() => {});
+  }
+}
+
+/** Son adına yalnız tamamı yazılmış paket geçebilir. Kota hatasında üretim sonucu yine kullanılır. */
+async function paketiSakla(out: string, bytes: Uint8Array): Promise<void> {
+  const taslak = `${out}.${randomUUID()}.tmp`;
   try {
-    const paketler = fs
-      .readdirSync(dir)
-      .filter((f) => f.endsWith(".mlvz"))
-      .map((f) => {
-        const st = fs.statSync(path.join(dir, f));
-        return { ad: f, boyut: st.size, zaman: st.mtimeMs };
-      });
-    for (const ad of silinecekPaketler(paketler, ONBELLEK_AZAMI_BAYT, ONBELLEK_ASGARI_DOSYA)) {
-      try { fs.unlinkSync(path.join(dir, ad)); } catch { /* önemsiz */ }
-    }
-  } catch { /* budama kritik değil */ }
+    await fs.promises.writeFile(taslak, bytes);
+    await fs.promises.rename(taslak, out);
+  } catch {
+    await fs.promises.unlink(taslak).catch(() => {});
+    return;
+  }
+  await pruneCache(path.dirname(out)).catch(() => {});
+}
+
+/** Yarım kalmış veya eski biçimdeki kaydı tekrar tekrar istemciye göndermek yerine yenile. */
+async function paketiOku(out: string): Promise<Uint8Array<ArrayBuffer> | null> {
+  try {
+    const st = await fs.promises.stat(out);
+    if (st.size < 8 || st.size > AZAMI_PAKET_BAYT) return null;
+    const buf = await fs.promises.readFile(out);
+    // Küçük dosya ortak Node tamponuna denk gelirse yalnız kendi baytlarını al.
+    const bytes = buf.byteLength === buf.buffer.byteLength
+      ? new Uint8Array(buf.buffer as ArrayBuffer) : new Uint8Array(buf);
+    const p = decodeVizPack(bytes.buffer);
+    if (p.segmentCount !== p.points.length / 2 - p.pathLen.length) return null;
+    const now = new Date();
+    void fs.promises.utimes(out, now, now).catch(() => {});
+    return bytes;
+  } catch {
+    return null;
+  }
 }
 
 // Aynı dosya için eşzamanlı istekler tek taramada birleşir (aynı anda iki 178 MB taraması olmasın).
@@ -210,58 +309,73 @@ function pruneCache(dir: string): void {
 // indirilip taranıyordu (19 Kas 2026 denetimi: derleme çıktısında iki ayrı modül).
 const inflight = processSingleton("viz_paket_ucusta", () => new Map<string, Promise<PackResult>>());
 
+// Birden çok ürün kaydı aynı içeriğe işaret edebilir. Aynı paketi iki kez tarayıp yazma.
+const paketIsleri = processSingleton("viz_icerik_ucusta", () => new Map<string, Promise<PackResult>>());
+
+type PaketDosyasi = {
+  id: string; contentMd5: string | null; sizeBytes: number;
+  fileType: string; r2Key: string | null; storedPath: string;
+};
+
+async function paketHazirla(mf: PaketDosyasi, key: string): Promise<PackResult> {
+  const dir = cacheDir();
+  const out = path.join(dir, `${key}.mlvz`);
+  const isaret = buyukIsaretYolu(dir, key);
+  // İlk baskıda içerik özeti kaydedilince eski paketi ve boyut kararını yeniden kullan.
+  if (mf.contentMd5 && !fs.existsSync(out) && !fs.existsSync(isaret)) {
+    const eski = packCacheKey({ id: mf.id, sizeBytes: mf.sizeBytes });
+    if (eski !== key) {
+      const eskiIsaret = buyukIsaretYolu(dir, eski);
+      if (fs.existsSync(eskiIsaret)) await fs.promises.rename(eskiIsaret, isaret).catch(() => {});
+      else await fs.promises.rename(path.join(dir, `${eski}.mlvz`), out).catch(() => {});
+    }
+  }
+  if (fs.existsSync(isaret)) {
+    await fs.promises.unlink(out).catch(() => {});
+    throw new ModelCokBuyukHatasi(0);
+  }
+  const hazir = await paketiOku(out);
+  if (hazir) return { bytes: hazir, fromCache: true, cacheKey: key };
+
+  let bytes: Uint8Array<ArrayBuffer>;
+  try {
+    if (mf.r2Key) {
+      bytes = await scanCloudToPack(mf.r2Key, mf.sizeBytes);
+    } else {
+      const local = await resolveModelFileLocal(mf);
+      try {
+        bytes = await scanFileToPack(local.path, mf.sizeBytes);
+      } finally {
+        local.cleanup();
+      }
+    }
+    if (bytes.byteLength > AZAMI_PAKET_BAYT) throw new ModelCokBuyukHatasi(0);
+  } catch (e) {
+    if (e instanceof ModelCokBuyukHatasi) {
+      await fs.promises.writeFile(isaret, `${e.yolSayisi || "?"} yol`).catch(() => {});
+    }
+    throw e;
+  }
+  await paketiSakla(out, bytes);
+  return { bytes, fromCache: false, cacheKey: key };
+}
+
 /** Model dosyasının görselleştirme paketini getir (diskte varsa oradan, yoksa üretip yazar). */
 export function getVizPack(modelFileId: string): Promise<PackResult> {
   const existing = inflight.get(modelFileId);
   if (existing) return existing;
   const job = (async (): Promise<PackResult> => {
-    // Önizleme görseli (ortalama 38 KB) burada kullanılmıyor — satırla birlikte çekilmesin.
-    const mf = await prisma.productModelFile.findUnique({ where: { id: modelFileId } });
+    const mf = await prisma.productModelFile.findUnique({
+      where: { id: modelFileId },
+      select: { id: true, contentMd5: true, sizeBytes: true, fileType: true, r2Key: true, storedPath: true },
+    });
     if (!mf) throw new Error("Model dosyası bulunamadı");
-
     const key = packCacheKey(mf);
-    const dir = cacheDir();
-    const out = path.join(dir, `${key}.mlvz`);
-    // İLK BASKIDA ANAHTAR DEĞİŞİYOR: dosyanın içerik özeti ilk baskıda kaydediliyor ve anahtar
-    // "file-<kimlik>-<boyut>"tan "md5-…"a dönüyor. Aynı dosyanın paketi eski anahtarla zaten
-    // üretildiyse yeniden taranmaz, yeni ada taşınır (kayıt kimliği aynı = içerik aynı).
-    if (mf.contentMd5 && !fs.existsSync(out)) {
-      const eski = path.join(dir, `${packCacheKey({ id: mf.id, sizeBytes: mf.sizeBytes })}.mlvz`);
-      if (eski !== out && fs.existsSync(eski)) await fs.promises.rename(eski, out).catch(() => {});
-    }
-    // Önce "çok büyük" işareti: dosya indirilmez, taranmaz. (Aynı ada konmuş yer tutucu paket
-    // de temizlenir — işaret varken paket asla doğru değildir.)
-    if (fs.existsSync(buyukIsaretYolu(dir, key))) {
-      fs.promises.unlink(out).catch(() => {});
-      throw new ModelCokBuyukHatasi(0);
-    }
-    if (fs.existsSync(out)) {
-      const bytes = new Uint8Array(await fs.promises.readFile(out));
-      fs.promises.utimes(out, new Date(), new Date()).catch(() => {}); // LRU damgası
-      return { bytes, fromCache: true, cacheKey: key };
-    }
-
-    const local = await resolveModelFileLocal(mf);
-    try {
-      let bytes: Uint8Array;
-      try {
-        bytes = await scanFileToPack(local.path, mf.sizeBytes || 0);
-        if (bytes.byteLength > AZAMI_PAKET_BAYT) throw new ModelCokBuyukHatasi(0);
-      } catch (e) {
-        if (e instanceof ModelCokBuyukHatasi) {
-          // Bir daha taranmasın: işaret diske yazılır (dosya içeriği değişmedikçe sonuç aynı).
-          await fs.promises
-            .writeFile(buyukIsaretYolu(dir, key), `${e.yolSayisi || "?"} yol`)
-            .catch(() => {});
-        }
-        throw e;
-      }
-      await fs.promises.writeFile(out, bytes).catch(() => {}); // önbellek yazılamazsa da devam
-      pruneCache(dir);
-      return { bytes, fromCache: false, cacheKey: key };
-    } finally {
-      local.cleanup();
-    }
+    const bekleyen = paketIsleri.get(key);
+    if (bekleyen) return bekleyen;
+    const is = paketHazirla(mf, key).finally(() => paketIsleri.delete(key));
+    paketIsleri.set(key, is);
+    return is;
   })().finally(() => inflight.delete(modelFileId));
   inflight.set(modelFileId, job);
   return job;

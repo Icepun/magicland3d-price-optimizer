@@ -2,10 +2,11 @@ import { NextRequest, NextResponse } from "next/server";
 import { printerCfgCached } from "@/core/printers/config-cache";
 import { ensureRuntimeSchema } from "@/lib/runtime-schema";
 import { jsonError } from "@/lib/api-error";
-import { fetchMoonrakerObjects } from "@/core/printers/moonraker";
-import { bambuAtlamaGorunumu, getBambuStatus, mapBambuState } from "@/core/printers/bambu";
+import { fetchMoonrakerParts } from "@/core/printers/moonraker";
+import { bambuAtlamaGorunumu, bambuAyniBaski, getBambuStatus, mapBambuState } from "@/core/printers/bambu";
 import { bambuNesnePoligonlari } from "@/core/printers/bambu-objects";
 import { bambuAtlamaDenetiminiHazirla, bambuParcaBilgisi } from "@/lib/bambu-parts";
+import { bambuSecimAdi } from "@/lib/bambu-selection-store";
 
 export const dynamic = "force-dynamic";
 
@@ -41,8 +42,14 @@ export async function GET(_req: NextRequest, { params }: { params: Promise<{ id:
         return NextResponse.json({ parts: [], neden: "Baskı sürerken kullanılabilir." });
       }
       const bilgi = await bambuParcaBilgisi(id, s.filename);
+      if (!s.jobKey || !bambuAyniBaski(cfg.host, cfg.accessCode, cfg.serial, s.jobKey)) {
+        return NextResponse.json({ parts: [], neden: "Baskı değişti veya doğrulanamadı. Parça listesini yeniden aç." });
+      }
       if (!bilgi) {
-        return NextResponse.json({ parts: [], neden: "Bu baskının dosyası kütüphanede yok, parçalar okunamadı." });
+        const neden = bambuSecimAdi(s.filename)
+          ? "Gönderilen parça seçimi bu bilgisayarda doğrulanamadı. Yanlış parçayı atlamamak için iptal kapalı."
+          : "Bu baskının dosyası kütüphanede yok, parçalar okunamadı.";
+        return NextResponse.json({ parts: [], neden });
       }
       if (!bilgi.etiketli) {
         return NextResponse.json({
@@ -54,13 +61,14 @@ export async function GET(_req: NextRequest, { params }: { params: Promise<{ id:
       const g = bambuAtlamaGorunumu(cfg.host, cfg.accessCode, cfg.serial);
       return NextResponse.json({
         parts: bambuNesnePoligonlari(bilgi.nesneler),
+        jobKey: s.jobKey,
         excluded: g.atlanan.map(String),
         pending: g.bekleyen.map(String),
         failed: g.atlanmayan.map(String),
       });
     }
 
-    return NextResponse.json({ parts: await fetchMoonrakerObjects(cfg.host, cfg.port ?? 7125) });
+    return NextResponse.json(await fetchMoonrakerParts(cfg.host, cfg.port ?? 7125));
   } catch (error) {
     return jsonError(error);
   }

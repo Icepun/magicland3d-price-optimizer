@@ -111,3 +111,43 @@ describe("actual expenses routes", () => {
     expect(hatali.status).toBe(400);
   });
 });
+
+describe("Gider ödeme girişi", () => {
+  const body = { name: "Teslimat", amount: 12.345, paidAt: "2026-12-01", requestId: "gider_denemesi_01" };
+
+  it("aynı formun iki gönderimi tek ödeme, yeni form aynı tutarda ayrı ödeme olur", async () => {
+    const send = (values = body) => createExpense(request("POST", values));
+    const responses = await Promise.all([send(), send()]);
+    expect(responses.map(r => r.status).sort()).toEqual([200, 201]);
+    const [a, b] = await Promise.all(responses.map(r => r.json()));
+    expect(a).toEqual(b);
+    expect(a).toMatchObject({ paidAt: "2026-11-30T21:00:00.000Z", amount: 12.35 });
+    expect((await send({ ...body, amount: 15 })).status).toBe(409);
+    expect((await send({ ...body, requestId: "gider_denemesi_02" })).status).toBe(201);
+    const rows = await db.actualExpense.findMany({ where: { name: body.name } });
+    expect(rows.map(r => r.amountKurus)).toEqual([1235, 1235]);
+  });
+
+  it.each([{ paidAt: null }, { paidAt: "2026-02-30" }, { paidAt: "2026-04-31T00:00:00+03:00" },
+    { amount: 0.001 }, { requestId: " " }])("geçersiz ödemeyi reddeder %o", async invalid => {
+    expect((await createExpense(request("POST", { ...body, ...invalid }))).status).toBe(400);
+  });
+});
+
+it("rapor ISO ve epoch-ms ödemelerinde aynı aralığı ve KDV'yi okur", async () => {
+  const { readFinanceExpenses } = await import("@/lib/actual-expenses");
+  const from = new Date("2022-11-30T21:00:00Z");
+  const now = new Date("2022-12-01T05:00:00Z");
+  const dates = [from.getTime() - 1, from.getTime(), now.toISOString(), now.getTime() + 1];
+  for (const [i, paidAt] of dates.entries()) {
+    await db.$executeRawUnsafe(
+      `INSERT INTO "ActualExpense" (id,name,paidAt,amountKurus,category,vatRate,createdAt,updatedAt)
+       VALUES (?, 'Gider', ?, ?, 'Servis', 20, ?, ?)`, "mixed-" + i, paidAt, 1200 + i, paidAt, paidAt
+    );
+  }
+  const rows = await readFinanceExpenses(from, now);
+  expect(rows.sort((a, b) => a.amountKurus - b.amountKurus)).toEqual([
+    { paidAt: from, amountKurus: 1201, category: "Servis", vatRate: 20 },
+    { paidAt: now, amountKurus: 1202, category: "Servis", vatRate: 20 },
+  ]);
+});

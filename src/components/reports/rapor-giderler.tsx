@@ -6,7 +6,7 @@ import { ArrowRight, PackageX, Receipt, ShieldCheck, Timer, Undo2 } from "lucide
 import { cn } from "@/lib/utils";
 import { formatCurrency, formatNumber, formatPercent } from "@/lib/format";
 import type { GiderSatiri } from "@/app/reports/rapor-gorunum";
-import { BosDurum, Para, RaporKart } from "./rapor-ortak";
+import { BosDurum, RaporKart } from "./rapor-ortak";
 
 /** Ödeme ayına göre giderler — kategori payları. */
 export function RaporGiderler({
@@ -41,7 +41,7 @@ export function RaporGiderler({
       ) : (
         <>
           <div className="flex items-baseline justify-between">
-            <Para deger={toplam} className="text-2xl font-semibold tracking-tight" />
+            <span className="text-2xl font-semibold tabular-nums tracking-tight">{formatCurrency(toplam, { decimals: 0 })}</span>
             <span className="text-xs text-muted-foreground">{formatNumber(satirlar.reduce((t, s) => t + s.adet, 0))} ödeme</span>
           </div>
           {/* Kategori payları tek şeritte */}
@@ -157,7 +157,7 @@ function Kalem({
       </p>
       <p className={cn("mt-2 text-lg font-semibold tabular-nums", var_ ? "text-rose-200" : "text-muted-foreground")}>
         {var_ ? "−" : ""}
-        <Para deger={tutar} />
+        {formatCurrency(tutar, { decimals: 0 })}
       </p>
       <p className="text-[11px] text-muted-foreground">{var_ ? `${formatNumber(adet)} ${birim}` : "Yok"}</p>
     </div>

@@ -1,7 +1,9 @@
 "use client";
 /* eslint-disable @next/next/no-img-element */
 
+import { PanelSaati, useBayatVeriYasi, usePanelSaati } from "./panel-saati";
 import { TimelapseStrip } from "@/components/printers/TimelapseGallery";
+import { samePrinterEndpoint } from "@/lib/printer-public";
 import { ViewerLoadingShell } from "@/components/printers/ViewerLoadingShell";
 import { DolulukSeridi } from "@/components/printers/DolulukSeridi";
 import { memo, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
@@ -52,7 +54,7 @@ import { thumbUrl } from "@/lib/image";
 // test edilebilir tek yerde. Tipler API sözleşmesinin aynası — sapma testte tsc ile yakalanır.
 import {
   bedFrameFor, buildSlotChips, connectionNotice, formatRemaining, intraLayerFraction,
-  baskiYeniBittiMi,
+  baskiYeniBittiMi, panelYoklamaMs,
   cardWarnings, jobImageCandidates, layerBadgeText, nozzleDot, pauseReasonText, pickBuildFrame, pickImage,
   CANCELLED_VISUAL, resolvePackLayerIndex, resolveRemaining, resolveStage, resolveStatusVisual, slotLabel,
   type NozzleDot, type PanelPrinter, type PrinterJob, type PrinterStatus, type SlotChip,
@@ -97,6 +99,7 @@ const PartCancelDialog = dynamic(
 
 interface PrintersResponse {
   printers: PanelPrinter[];
+  refreshing?: boolean;
   simulated: boolean;
   configured: boolean;
 }
@@ -109,8 +112,8 @@ interface PrinterConfig {
   host: string;
   port: number;
   enabled: boolean;
-  accessCode?: string | null;
-  serial?: string | null;
+  hasAccessCode: boolean;
+  serial: string | null;
 }
 
 const EMPTY_LAST_JOBS = new Map<string, PrinterJob>();
@@ -311,25 +314,15 @@ export default function PrintersPage() {
   const [iyimserYamalar, setIyimserYamalar] = useState<Record<string, (p: PanelPrinter) => Partial<PanelPrinter>>>({});
   /** Bu mount'taki İLK çekim mi? Yalnız o istek sunucu önbelleğini atlar. */
   const ilkCekimRef = useRef(true);
-  const { data, dataUpdatedAt, isLoading, isError, error, isFetching, refetch } = useQuery<PrintersResponse>({
+  const panel = useQuery<PrintersResponse>({
     queryKey: ["printers"],
-    // İlk çekimde `?fresh=1`: sunucudaki 4 saniyelik önbelleği ve çevrimdışı geri çekilmesini
-    // atlar. Düzenli 5 saniyelik yoklama önbelleği kullanmaya devam eder — yazıcıları boşuna
-    // yormamak için sadece MOUNT'ta taze isteniyor.
-    queryFn: ({ signal }) =>
-      fetchJson<PrintersResponse>(ilkCekimRef.current ? "/api/printers?fresh=1" : "/api/printers", { signal })
-        .finally(() => { ilkCekimRef.current = false; }),
-    /**
-     * Aktif baskı varken daha SIK, boştayken daha SEYREK.
-     *
-     * Isınmış istek 6-32 ms (ölçüldü) — basarken 2 saniye ucuz ve tazelik doğrudan
-     * hissediliyor. Boştaki yazıcıda gösterilecek bir değişiklik yok, 15 saniye yeter:
-     * her tur yazıcıya sorgu, ürün eşleştirmesi ve panel işi demek.
-     */
-    refetchInterval: (q) => {
-      const basan = (q.state.data?.printers ?? []).some((p) => p.status === "printing" || p.status === "paused");
-      return basan ? 2000 : 15000;
+    // Yalnız açılışta ve elle yenilerken cihaz önbelleğini atla.
+    queryFn: ({ signal }) => {
+      const fresh = ilkCekimRef.current;
+      ilkCekimRef.current = false;
+      return fetchJson<PrintersResponse>(fresh ? "/api/printers?fresh=1" : "/api/printers", { signal });
     },
+    refetchInterval: q => panelYoklamaMs(q.state.data?.printers, q.state.data?.refreshing),
     staleTime: 0,
     // ⚠️ Uygulamanın GENEL ayarı `refetchOnMount: false` (ekranlar arası geçiş önbellekten
     // anında gelsin diye). Bu sayfa için YANLIŞ: sayfayı açtığında son önbellek gösteriliyor
@@ -340,35 +333,10 @@ export default function PrintersPage() {
     refetchOnWindowFocus: true,
   });
 
-  // Canlı geri sayım (now) saniyede bir güncellenir → tüm yazıcı kartları o sıklıkta render olur.
-  // Yazıcılar ÇOĞU zaman boştadır; boştayken saniyelik tik = sürekli boşa arka-plan render (jank).
-  // Bu yüzden tik YALNIZCA aktif iş varken çalışır. Boştayken now=0 (SSR ile de uyumlu, geri sayım yok).
-  // (SSR/prerender ile ilk client render'ı now=0 kalarak eşleşir → hydration mismatch olmaz.)
-  // Duraklatılmış baskı da "aktif": üstteki hatırlatma sayacı onunla ilerliyor.
-  const anyActive = (data?.printers ?? []).some((p) => p.status === "printing" || p.status === "paused");
-  const [now, setNow] = useState(0);
-  const pencereGizli = usePageHidden();
-  useEffect(() => {
-    if (!anyActive || pencereGizli) return;
-    const t = setInterval(() => setNow(Date.now()), 1000);
-    return () => clearInterval(t);
-  }, [anyActive, pencereGizli]);
-  /**
-   * BAYAT VERİ — yoklama düştüyse ya da duraksadıysa kartlar son haliyle DONUYORDU ve geri sayım
-   * "Tamamlanıyor…"ya kadar akmaya devam ediyordu (denetim, 23 Kas 2026). Veri yaşı yoklama
-   * aralığının birkaç katını geçerse üstte şerit çıkar, sayım son veride durur, kartlar soluklaşır.
-   */
-  const [yasTik, setYasTik] = useState(0);
-  useEffect(() => {
-    if (!data || pencereGizli) return;
-    const t = setInterval(() => setYasTik(Date.now()), 5000);
-    return () => clearInterval(t);
-  }, [data, pencereGizli]);
-  const veriYasiMs = dataUpdatedAt > 0 ? Math.max(now, yasTik) - dataUpdatedAt : 0;
-  const bayat = !!data && dataUpdatedAt > 0 && (isError || veriYasiMs > (anyActive ? 12_000 : 45_000));
-  // Yeni baskı uzun bir boşluktan sonra başlarsa önceki baskıdan kalmış saati bir kare bile
-  // kullanma; son veri zamanını alt sınır yap, 1 sn'lik sayaç oradan devam etsin.
-  const clockNow = anyActive && !bayat ? Math.max(now, dataUpdatedAt) : dataUpdatedAt;
+  const { data, dataUpdatedAt, isLoading, isError, error, refetch } = panel;
+  const anyActive = data?.printers.some(p => p.status === "printing" || p.status === "paused") ?? false;
+  const veriYasiMs = useBayatVeriYasi(data ? dataUpdatedAt : 0, anyActive, isError);
+  const bayat = veriYasiMs !== null;
 
   /**
    * BASKI BİTİNCE TIMELAPSE LİSTESİNİ TAZELE.
@@ -396,6 +364,8 @@ export default function PrintersPage() {
   useEffect(() => {
     const liste = data?.printers ?? [];
     for (const p of liste) {
+      // Henüz yanıt gelmemesi işi bitirmez. Son gerçek durumla karşılaştır.
+      if (!p.online) continue;
       const onceki = oncekiDurum.current.get(p.id);
       oncekiDurum.current.set(p.id, p.status);
       // Depolama şeridi baskı BAŞLAYINCA (dosya yazıcıya yüklendi) ve BİTİNCE (kamera kaydı)
@@ -444,6 +414,7 @@ export default function PrintersPage() {
   const printers = useMemo(() => {
     const liste = data?.printers ?? [];
     return liste.map((p) => {
+      if (p.connection === "pending") return p;
       let q = p;
       const yama = iyimserYamalar[p.id];
       if (yama) q = { ...q, ...yama(q) };
@@ -455,7 +426,8 @@ export default function PrintersPage() {
     });
   }, [data, iyimserYamalar, kaliciParcalar]);
   const simulated = data?.simulated ?? false;
-  const onlineCount = printers.filter((p) => p.online).length;
+  const waitingCount = printers.filter(p => p.connection === "pending").length;
+  const offlineCount = printers.filter(p => !p.online && p.connection !== "pending").length;
   const printingCount = printers.filter((p) => p.status === "printing").length;
   const idleCount = printers.filter((p) => p.online && p.status === "idle").length;
   const pausedCount = printers.filter((p) => p.status === "paused").length;
@@ -514,7 +486,6 @@ export default function PrintersPage() {
   });
 
   const cancelTarget = cancelId ? printers.find((p) => p.id === cancelId) ?? null : null;
-  const nextFinish = nextFinishing(printers, clockNow);
   const troubles = troubleList(printers);
   const focusCard = (id: string) => {
     if (typeof document === "undefined") return;
@@ -538,6 +509,7 @@ export default function PrintersPage() {
   );
 
   return (
+    <PanelSaati veriAni={dataUpdatedAt} ilerle={anyActive && !bayat}>
     <div className="p-4 sm:p-6 space-y-5 mx-auto w-full max-w-[1600px]">
       {/* Dar pencerede düğmeler EKRAN DIŞINA taşmasın: hem satır hem düğme grubu sarar,
           böylece yazıcı eklemenin tek yolu olan “Yönet” her genişlikte görünür kalır. */}
@@ -636,12 +608,11 @@ export default function PrintersPage() {
                 <AnimatedNumber value={printers.length} />{" "}
                 <span className="text-base font-medium text-muted-foreground">yazıcı</span>
               </p>
-              <p className={cn("mt-0.5 text-xs", !simulated && onlineCount < printers.length ? "text-rose-300" : "text-muted-foreground")}>
-                {simulated
-                  ? "örnek görünüm"
-                  : onlineCount < printers.length
-                    ? `${printers.length - onlineCount} yazıcıya ulaşılamıyor`
-                    : "hepsi çevrimiçi"}
+              <p className={cn("mt-0.5 text-xs", !simulated && offlineCount ? "text-rose-300" : "text-muted-foreground")}>
+                {simulated ? "örnek görünüm" : [
+                  offlineCount ? `${offlineCount} yazıcıya ulaşılamıyor` : null,
+                  waitingCount ? `${waitingCount} yanıt bekleniyor` : null,
+                ].filter(Boolean).join(" · ") || "hepsi çevrimiçi"}
               </p>
             </OzetKutusu>
             <OzetKutusu
@@ -669,17 +640,7 @@ export default function PrintersPage() {
               <p className="mt-0.5 text-xs text-muted-foreground">{idleCount > 0 ? "yeni baskıya hazır" : "boşta yazıcı yok"}</p>
             </OzetKutusu>
             {/* MADDE 18: hangi yazıcı önce boşalacak — kartları okumadan, geri sayarak. Tıkla → o kart. */}
-            <OzetKutusu
-              sira={3}
-              ikon={<Hourglass className="size-3.5" />}
-              baslik="Sıradaki bitiş"
-              onClick={nextFinish ? () => focusCard(nextFinish.id) : undefined}
-            >
-              <p className="truncate text-2xl font-semibold tracking-tight tabular-nums">
-                {nextFinish ? formatRemaining(nextFinish.remainingSec) : "—"}
-              </p>
-              <p className="mt-0.5 truncate text-xs text-muted-foreground">{nextFinish ? nextFinish.name : "süren baskı yok"}</p>
-            </OzetKutusu>
+            <SiradakiBitis printers={printers} focusCard={focusCard} />
           </div>
           {/* Sorun varsa tıklanınca ilgili karta götürür. */}
           {troubles.length > 0 && (
@@ -737,8 +698,8 @@ export default function PrintersPage() {
               : "Uygulamanın sunucusuna bağlanılamadı."}{" "}
             Yazıcıların kayıtlı, yalnızca şu an okunamıyor.
           </p>
-          <Button size="sm" variant="outline" className="mt-4 gap-2" disabled={isFetching} onClick={() => void refetch()}>
-            <RefreshCw className={cn("h-4 w-4", isFetching && "animate-spin")} /> Tekrar dene
+          <Button size="sm" variant="outline" className="mt-4 gap-2" disabled={panel.isFetching} onClick={() => void refetch()}>
+            <RefreshCw className={cn("h-4 w-4", panel.isFetching && "animate-spin")} /> Tekrar dene
           </Button>
         </div>
       ) : printers.length === 0 ? (
@@ -756,11 +717,10 @@ export default function PrintersPage() {
             <PrinterCard
               key={p.id}
               printer={p}
-              now={clockNow}
               veriAni={dataUpdatedAt}
               index={i}
               pending={pendingFor(pendingMap, p.id)}
-              pausedReminderText={pausedReminder(pausedSince[p.id] ?? null, clockNow)}
+              pausedSince={pausedSince[p.id]}
               lastKnownJob={!p.online ? lastJobs.get(p.id) : undefined}
               onCommand={(v) => action.mutate(v)}
               onCancel={() => setCancelId(p.id)}
@@ -788,14 +748,32 @@ export default function PrintersPage() {
 
       {cancelTarget && (
         <CancelDialog
+          key={JSON.stringify([cancelTarget.id, cancelTarget.connection, cancelTarget.currentFilename, cancelTarget.parts?.jobKey])}
           printer={cancelTarget}
-          nowMs={clockNow}
           busy={pendingFor(pendingMap, cancelTarget.id) != null}
           onClose={() => setCancelId(null)}
           onConfirm={() => { action.mutate({ id: cancelTarget.id, action: "cancel" }); setCancelId(null); }}
         />
       )}
     </div>
+    </PanelSaati>
+  );
+}
+
+function SiradakiBitis({ printers, focusCard }: { printers: PanelPrinter[]; focusCard: (id: string) => void }) {
+  const nextFinish = nextFinishing(printers, usePanelSaati());
+  return (
+    <OzetKutusu
+      sira={3}
+      ikon={<Hourglass className="size-3.5" />}
+      baslik="Sıradaki bitiş"
+      onClick={nextFinish ? () => focusCard(nextFinish.id) : undefined}
+    >
+      <p className="truncate text-2xl font-semibold tracking-tight tabular-nums">
+        {nextFinish ? formatRemaining(nextFinish.remainingSec) : "—"}
+      </p>
+      <p className="mt-0.5 truncate text-xs text-muted-foreground">{nextFinish ? nextFinish.name : "süren baskı yok"}</p>
+    </OzetKutusu>
   );
 }
 
@@ -825,17 +803,19 @@ function TroubleChip({ item, onClick }: { item: TroubleItem; onClick: () => void
 const HOLD_MS = 1400;
 
 function CancelDialog({
-  printer, nowMs, busy, onClose, onConfirm,
+  printer, busy, onClose, onConfirm,
 }: {
-  printer: PanelPrinter; nowMs: number; busy: boolean; onClose: () => void; onConfirm: () => void;
+  printer: PanelPrinter; busy: boolean; onClose: () => void; onConfirm: () => void;
 }) {
+  const nowMs = usePanelSaati();
   const reduceMotion = usePrefersReducedMotion();
   const job = printer.job;
   const s: CancelSummary = cancelSummary({ job, nowMs, paused: printer.status === "paused" });
   const images = jobImageCandidates(job);
   const [armed, setArmed] = useState(false); // reduced-motion yolu: ikinci onay
   // Pencere açıkken baskı bitebilir: boş bir kutuya dönüp yine de "iptal et" kabul etmesin.
-  const gone = !job || !transportControls(printer).canCancel;
+  const bilinmiyor = !printer.online || printer.connection === "pending";
+  const gone = bilinmiyor || !job || !transportControls(printer).canCancel;
 
   return (
     // Kapatmak yıkıcı değil → HİÇBİR koşulda kilitlenmez (ESC ve dışa tıklama dahil).
@@ -843,7 +823,9 @@ function CancelDialog({
       <DialogContent className="max-w-md">
         <DialogHeader>
           <DialogTitle className="flex items-center gap-2 text-base">
-            {gone
+            {bilinmiyor
+              ? <><Clock className="h-4 w-4" /> Baskı durumu doğrulanamadı</>
+              : gone
               ? <><CheckCircle2 className="h-4 w-4" style={{ color: "var(--status-done)" }} /> Baskı bitti</>
               : <><Ban className="h-4 w-4 text-destructive" /> Baskıyı iptal et?</>}
           </DialogTitle>
@@ -893,7 +875,9 @@ function CancelDialog({
         )}
 
         <p className="text-xs text-muted-foreground">
-          {gone ? "Bu baskı artık sürmüyor — iptal edilecek bir şey yok." : "Durdurulan baskı geri alınamaz; harcanan filament çöpe gider."}
+          {bilinmiyor ? "Yazıcıdan güncel durum gelene kadar iptal işlemi kullanılamaz."
+            : gone ? "Bu baskı artık sürmüyor."
+            : "Bu işlem geri alınamaz. Kullanılan filament boşa gider."}
         </p>
 
         <DialogFooter className="gap-2">
@@ -1044,6 +1028,7 @@ const TONE_ICON: Record<StatusTone, React.ElementType> = {
   finished: Sparkles,
   error: AlertTriangle,
   idle: Power,
+  pending: Clock,
   offline: WifiOff,
   unconfigured: Settings2,
   unsupported: Ban,
@@ -1081,31 +1066,77 @@ const Confetti = memo(function Confetti({ accent }: { accent: string }) {
   );
 });
 
-/**
- * Kart memo'su: 5sn poll'da React Query yapısal paylaşımı değişmeyen yazıcı objesinin REFERANSINI
- * korur → içerik aynıysa kart hiç render olmaz (eskiden her poll TÜM grid'i yeniden çiziyordu).
- * Handler kimlikleri karşılaştırma DIŞI (her render'da taze arrow ama davranışları sabit);
- * `now` yalnız aktif işi olan kartta önemli — boştaki kartlar saniyelik tikten etkilenmez.
- */
+function DuraklamaMetni({ baslangic, urun }: { baslangic?: number; urun?: string | null }) {
+  const simdi = usePanelSaati();
+  return pausedReminder(baslangic, simdi) ?? (urun || "Yazıcıyı kontrol et");
+}
+
+function GecenSure({ baslangic, hazirlik = false }: { baslangic: string; hazirlik?: boolean }) {
+  const saniye = (usePanelSaati() - Date.parse(baslangic)) / 1000;
+  if (!Number.isFinite(saniye) || saniye <= (hazirlik ? 2 : 0)) return null;
+  if (hazirlik) return ` · ${formatRemaining(saniye)}`;
+  return <span className="inline-flex items-center gap-1"><Clock className="h-3.5 w-3.5" /> {formatRemaining(saniye)} geçti</span>;
+}
+
+function KalanSure({ job, status, pauseReason }: { job: PrinterJob; status: PrinterStatus; pauseReason: string | null }) {
+  const now = usePanelSaati();
+  const isPaused = status === "paused";
+  const isFinished = status === "finished";
+  const endMs = Date.parse(job.endsAt);
+  // Duraklatılmışken bitiş saati ileri kayar. Kart yalnız son yazıcı ölçümünü gösterir.
+  const remainingSec = isPaused || now <= 0 || !Number.isFinite(endMs)
+    ? Math.max(0, job.remainingSec) : Math.max(0, (endMs - now) / 1000);
+  const remainingView = resolveRemaining({
+    remainingSec, remainingKnown: job.remainingKnown, nowMs: now,
+    finished: isFinished, showClock: !isPaused,
+  });
+  const finishingNow = status === "printing" && remainingView.known && remainingSec <= 0.5;
+  return (
+    <span className="text-muted-foreground inline-flex items-center gap-1 min-w-0">
+      {isFinished ? (<><CheckCircle2 className="h-3.5 w-3.5 shrink-0" style={{ color: "var(--status-done)" }} /> Baskı bitti</>)
+        : isPaused ? (
+          <>
+            <Pause className="h-3.5 w-3.5 shrink-0" style={{ color: "var(--status-paused)" }} />
+            <span className="truncate" title={pauseReason ?? undefined}>
+              Duraklatıldı{pauseReason ? ` · ${pauseReason}` : remainingView.known ? ` · ${remainingView.text} kaldı` : ""}
+            </span>
+          </>
+        )
+          : finishingNow ? (<><Loader2 className={"h-3.5 w-3.5 shrink-0 animate-spin"} /> Tamamlanıyor…</>)
+            : (
+              <>
+                <Clock className="h-3.5 w-3.5 shrink-0" />
+                <span className="truncate">
+                  {remainingView.known ? `${remainingView.text} kaldı` : "kalan süre —"}
+                  {remainingView.clock ? ` · ~${remainingView.clock}` : ""}
+                </span>
+              </>
+            )}
+    </span>
+  );
+}
+
+// Saniyelik değişiklik yalnız süre metinlerine gider. Kart, yazıcı raporu ya da
+// kullanıcı işlemi değiştiğinde çizilir. Canlı 3B ölçümün zamanını da güncel tut.
 const PrinterCard = memo(PrinterCardInner, (a, b) =>
   a.printer === b.printer &&
   a.pending === b.pending &&
   a.index === b.index &&
   a.retrying === b.retrying &&
-  a.pausedReminderText === b.pausedReminderText &&
+  a.pausedSince === b.pausedSince &&
   a.lastKnownJob === b.lastKnownJob &&
-  (!a.printer.job || a.now === b.now)
+  (!a.printer.job || a.veriAni === b.veriAni)
 );
 
 function PrinterCardInner({
-  printer, now, veriAni, index, pending, retrying, pausedReminderText, lastKnownJob,
+  printer, veriAni, index, pending, retrying, pausedSince, lastKnownJob,
   onCommand, onCancel, onStart, onMatch, onManage, onRetry,
 }: {
-  printer: PanelPrinter; now: number;
+  printer: PanelPrinter;
   /** Yazıcı durumunun alındığı an (ms) — canlı ölçüm bununla damgalanır. */
   veriAni: number;
   index: number; pending: ActionKind | null; retrying: boolean;
-  pausedReminderText: string | null; lastKnownJob?: PrinterJob;
+  pausedSince?: number; lastKnownJob?: PrinterJob;
   onCommand: (v: ActionVars) => void; onCancel: () => void; onStart: () => void; onMatch: () => void;
   onManage: () => void; onRetry: () => void;
 }) {
@@ -1117,21 +1148,9 @@ function PrinterCardInner({
   const isPrinting = status === "printing";
   const isPaused = status === "paused";
 
-  // Gerçek snapshot değerleri (zaman-interpolasyonu DEĞİL). remainingSec endsAt'a
-  // sabitlenmiş canlı geri sayım; progress/layer doğrudan yazıcıdan gelir.
-  let progress = 0, remainingSec = 0, endMs = 0;
-  let layerCurrent: number | null = null;
-  if (job) {
-    endMs = new Date(job.endsAt).getTime();
-    progress = clamp(job.progress, 0, 1);
-    // DURAKLATILMIŞTA canlı sayım YOK: printDuration donar ama endsAt her poll'da ileri kayar →
-    // canlı sayım iner, poll'da geri zıplar (testere-dişi) ve tek başına paused'dayken tik hiç
-    // çalışmadığından "0sn kaldı · 1970 saati" görünüyordu. Snapshot remainingSec statik gösterilir.
-    // now=0 (ilk kare, tik henüz kurulmadı) durumunda da snapshot'a düş → sahte "Tamamlanıyor…" flaşı yok.
-    remainingSec = isPaused || now <= 0 ? Math.max(0, job.remainingSec) : Math.max(0, (endMs - now) / 1000);
-    layerCurrent = job.layerCurrent;
-    if (isFinished) { progress = 1; remainingSec = 0; }
-  }
+  const endMs = job ? Date.parse(job.endsAt) : 0;
+  const progress = isFinished ? 1 : clamp(job?.progress ?? 0, 0, 1);
+  const layerCurrent = job?.layerCurrent ?? null;
   const pct = Math.round(progress * 100);
   // Isınma evresi: hedef var ama sıcaklık henüz uzak → "yazdırıyor ama %0 ve soğuk" kafa karışıklığını
   // "ısınıyor" rozetiyle açıkla.
@@ -1139,7 +1158,6 @@ function PrinterCardInner({
     !isFinished && online &&
     ((printer.temps.nozzleTarget > 0 && printer.temps.nozzle < printer.temps.nozzleTarget - 3) ||
       (printer.temps.bedTarget > 0 && printer.temps.bed < printer.temps.bedTarget - 2));
-  const elapsedSec = job && isPrinting ? Math.max(0, (now - new Date(job.startedAt).getTime()) / 1000) : 0;
   const notice = isReal ? connectionNotice(printer.connection, online, printer.note) : null;
   const offline = !!notice;
   const isError = status === "error" && !offline;
@@ -1150,14 +1168,7 @@ function PrinterCardInner({
   // KALIR, ısınma yalnız küçük bir çip olur.
   const stage = resolveStage({ status, heating, progress, layerCurrent });
   const preparing = stage.preparing;
-  const remainingView = resolveRemaining({
-    remainingSec,
-    remainingKnown: job?.remainingKnown ?? false,
-    nowMs: now,
-    finished: isFinished,
-    showClock: !isPaused && !preparing,
-  });
-  const finishingNow = isPrinting && remainingView.known && remainingSec <= 0.5;
+
 
   // İptal edilen baskı bir arıza değil: başlık bunu söyler, aynı cümle altta ikinci kez yazılmaz.
   const iptalEdildi = status === "error" && !offline && kisaNeden(printer.statusMessage) === "Baskı iptal edildi";
@@ -1276,10 +1287,10 @@ function PrinterCardInner({
   const fetchParts = useCallback(async () => {
     const r = await fetch(`/api/printers/${yaziciId}/parts`);
     if (!r.ok) throw new Error("Parça listesi alınamadı.");
-    const j = (await r.json()) as { parts?: PartPolygon[]; neden?: string };
+    const j = (await r.json()) as { parts?: PartPolygon[]; neden?: string; jobKey?: string };
     // Parça yoksa sunucu NEDENİNİ söyler (etiketsiz dosya, kütüphanede olmayan dosya…).
     if (!j.parts?.length && j.neden) throw new Error(j.neden);
-    return j.parts ?? [];
+    return { parts: j.parts ?? [], jobKey: j.jobKey };
   }, [yaziciId]);
 
   return (
@@ -1323,7 +1334,7 @@ function PrinterCardInner({
           : <div className="h-full w-full" style={{ background: alpha(accent, offline ? 22 : 55) }} />}
       </div>
       {/* Konfeti yalnız YENİ biten baskıda (≤5dk) — eskiden finished kaldıkça saatlerce yağıyordu. */}
-      {isFinished && online && !reduceMotion && endMs > 0 && now - endMs < 5 * 60_000 && <Confetti accent={accent} />}
+      {isFinished && online && !reduceMotion && endMs > 0 && veriAni - endMs < 5 * 60_000 && <Confetti accent={accent} />}
 
       <CardContent className="p-4 space-y-3.5">
         {/* ARKA PLAN BASKI ilerlemesi/hatası — modal kapansa da kullanıcı süreci burada görür */}
@@ -1362,13 +1373,13 @@ function PrinterCardInner({
                 Baskı duraklatıldı{pauseReason && warnings.length === 0 ? ` — ${pauseReason}` : ""}
               </p>
               <p className="text-[11px] truncate text-foreground/70">
-                {pausedReminderText ?? (job?.productName || "Yazıcıyı kontrol et")}
+                <DuraklamaMetni baslangic={pausedSince} urun={job?.productName} />
               </p>
               {/* Duraklatılmışken istenen parça iptali devam edince uygulanır (Bambu). */}
               {(printer.parts?.pending?.length ?? 0) > 0 && (
                 <p className="mt-0.5 flex items-center gap-1 text-[11px] text-foreground/80 motion-safe:animate-in motion-safe:fade-in motion-safe:slide-in-from-top-1 duration-300">
                   <Clock className="h-3 w-3 shrink-0" style={{ color: "var(--status-paused)" }} />
-                  Devam edince {printer.parts!.pending!.length} parça iptal edilecek
+                  {printer.parts!.pending!.length} parça için iptal onayı bekleniyor
                 </p>
               )}
             </div>
@@ -1418,7 +1429,9 @@ function PrinterCardInner({
         {notice ? (
           <div className="flex items-center gap-3.5 py-3">
             <div className="flex items-center justify-center h-20 w-20 shrink-0 rounded-xl border border-dashed bg-muted/30">
-              {notice.action === "manage"
+              {printer.connection === "pending"
+                ? <Loader2 className={cn("h-7 w-7 text-muted-foreground/60", !reduceMotion && "animate-spin")} />
+                : notice.action === "manage"
                 ? <Settings2 className="h-7 w-7 text-muted-foreground/35" />
                 : <WifiOff className="h-7 w-7 text-muted-foreground/35" />}
             </div>
@@ -1427,6 +1440,9 @@ function PrinterCardInner({
               {/* NEYİN eksik olduğu yazsın — "Yazıcı bilgileri eksik." dört karttan hangisinde
                   IP mi, access code mu, seri no mu gerektiğini söylemiyordu. */}
               <p className="text-xs text-muted-foreground mt-0.5">{notice.detail}</p>
+              {printer.connection === "pending" && printer.raporYasiSn != null && (
+                <p className="text-xs text-muted-foreground mt-1">Son bilgi {formatRemaining(printer.raporYasiSn)} önce geldi.</p>
+              )}
               {/* Kısa ağ kesintisinde iş bilgisi kaybolmasın — baskı yazıcıda genelde sürüyor. */}
               {lastKnownJob && (
                 <p className="text-[11px] mt-1.5 text-muted-foreground/80 truncate">
@@ -1448,7 +1464,7 @@ function PrinterCardInner({
                 )}
                 {/* "Ulaşılamadı" tek cümlesi üç ayrı durumu birden anlatıyordu; test hangisi
                     olduğunu söyler. Hiçbir şeyi değiştirmez, yalnız okur. */}
-                {isReal && <ConnectionTestButton test={baglantiTesti} />}
+                {isReal && printer.connection !== "pending" && <ConnectionTestButton test={baglantiTesti} />}
               </div>
             </div>
           </div>
@@ -1490,9 +1506,7 @@ function PrinterCardInner({
                     <WifiOff className="h-3.5 w-3.5 text-[#A9AEFF]" /> bilgi {formatRemaining(printer.raporYasiSn ?? 0)} önce
                   </span>
                 )}
-                {!preparing && isPrinting && elapsedSec > 0 && (
-                  <span className="inline-flex items-center gap-1"><Clock className="h-3.5 w-3.5" /> {formatRemaining(elapsedSec)} geçti</span>
-                )}
+                {!preparing && isPrinting && <GecenSure baslangic={job.startedAt} />}
                 {/* Dilimleyicinin bildirdiği TOPLAM ağırlık — "şimdiye kadar harcanan" sanılmasın. */}
                 {job.filamentGrams != null && job.filamentGrams > 0 && (
                   <span className="inline-flex items-center gap-1"><Weight className="h-3.5 w-3.5" /> toplam {Math.round(job.filamentGrams)} g</span>
@@ -1556,7 +1570,7 @@ function PrinterCardInner({
                   </span>
                   <span className="text-muted-foreground inline-flex items-center gap-1">
                     {heating ? <><Flame className="h-3.5 w-3.5" style={{ color: "var(--panel-amber)" }} /> ısınıyor</> : "yerleşiyor"}
-                    {elapsedSec > 2 ? ` · ${formatRemaining(elapsedSec)}` : ""}
+                    {isPrinting && <GecenSure baslangic={job.startedAt} hazirlik />}
                   </span>
                 </>
               ) : (
@@ -1565,27 +1579,7 @@ function PrinterCardInner({
                     {isFinished ? "Tamamlandı 🎉" : <>%<AnimatedNumber value={pct} durationMs={800} /></>}
                   </span>
                   {/* MADDE 1: kalan süre bilinmiyorsa "—"; bitiş saati AYNI kalan süreden üretilir. */}
-                  <span className="text-muted-foreground inline-flex items-center gap-1 min-w-0">
-                    {isFinished ? (<><CheckCircle2 className="h-3.5 w-3.5 shrink-0" style={{ color: "var(--status-done)" }} /> Baskı bitti</>)
-                      : isPaused ? (
-                        <>
-                          <Pause className="h-3.5 w-3.5 shrink-0" style={{ color: "var(--status-paused)" }} />
-                          <span className="truncate" title={pauseReason ?? undefined}>
-                            Duraklatıldı{pauseReason ? ` · ${pauseReason}` : remainingView.known ? ` · ${remainingView.text} kaldı` : ""}
-                          </span>
-                        </>
-                      )
-                        : finishingNow ? (<><Loader2 className={"h-3.5 w-3.5 shrink-0 animate-spin"} /> Tamamlanıyor…</>)
-                          : (
-                            <>
-                              <Clock className="h-3.5 w-3.5 shrink-0" />
-                              <span className="truncate">
-                                {remainingView.known ? `${remainingView.text} kaldı` : "kalan süre —"}
-                                {remainingView.clock ? ` · ~${remainingView.clock}` : ""}
-                              </span>
-                            </>
-                          )}
-                  </span>
+                  <KalanSure job={job} status={status} pauseReason={pauseReason} />
                 </>
               )}
             </div>
@@ -1680,12 +1674,12 @@ function PrinterCardInner({
                 });
                 // Sıradaki (yazıcı basmaya geçince gidecek) ve yazıcının atlamadığı iptaller düğmede de görünsün.
                 const siradaki = printer.parts?.pending?.length ?? 0;
-                const atlanmayan = printer.parts?.failed?.length ?? 0;
+                const atlanmayan = (printer.parts?.failed?.length ?? 0) + (printer.parts?.unconfirmed?.length ?? 0);
                 return (
                   <Button
                     size="sm" variant="outline" className={cn("h-7 gap-1 text-xs", KART_DUGME)}
                     disabled={busy || !pd.acik}
-                    title={atlanmayan ? `${atlanmayan} parça atlanmadı` : siradaki ? `${siradaki} parça iptal sırada` : pd.ipucu}
+                    title={atlanmayan ? `${atlanmayan} parça için iptali kontrol et` : siradaki ? `${siradaki} parça için onay bekleniyor` : pd.ipucu}
                     onClick={() => pd.acik && setPartPicker(true)}
                   >
                     <Scissors className="h-3.5 w-3.5" /> Parça seç
@@ -1770,12 +1764,16 @@ function PrinterCardInner({
 
       {partPicker && printer.parts && bedFrame && (
         <PartCancelDialog
+          key={printer.parts.jobKey ?? printer.currentFilename}
           printerId={printer.id}
           frame={bedFrame}
           currentName={printer.parts.current}
+          panelJobKey={printer.parts.jobKey}
+          pack={live.pack?.pack}
           excluded={printer.parts.excluded}
           pending={printer.parts.pending}
           failed={printer.parts.failed}
+          unconfirmed={printer.parts.unconfirmed}
           onClose={() => setPartPicker(false)}
           fetchParts={fetchParts}
           // Bambu'da atlanan parça geri getirilemiyor — "Geri al" gösterilmez.
@@ -1784,20 +1782,21 @@ function PrinterCardInner({
           katmanIdx={packLayerIndex}
           toolColors={toolColors}
           reduceMotion={reduceMotion}
-          onExclude={async (name: string) => {
+          onExclude={async (names, jobKey) => {
             const r = await fetch(`/api/printers/${printer.id}/action`, {
               method: "POST", headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({ action: "excludeObject", objectName: name }),
+              body: JSON.stringify({ action: "excludeObject", objectNames: names, jobKey }),
             });
-            const j = (await r.json().catch(() => ({}))) as { error?: string; bekliyor?: boolean };
-            if (!r.ok) throw new Error(j.error || "Parça iptal edilemedi.");
+            const j = await r.json().catch(() => ({}));
             kartQc.invalidateQueries({ queryKey: ["printers"] });
-            return { bekliyor: !!j.bekliyor };
+            if (!r.ok) throw new Error(j.error || "Parça iptal edilemedi.");
+            if (!Array.isArray(j.results)) throw new Error("İptal doğrulanamadı. Yazıcıyı kontrol et.");
+            return j.results;
           }}
-          onUndo={async (name: string) => {
+          onUndo={async (name: string, jobKey?: string) => {
             const r = await fetch(`/api/printers/${printer.id}/action`, {
               method: "POST", headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({ action: "unexcludeObject", objectName: name }),
+              body: JSON.stringify({ action: "unexcludeObject", objectName: name, jobKey }),
             });
             if (!r.ok) throw new Error("Geri alınamadı.");
             kartQc.invalidateQueries({ queryKey: ["printers"] });
@@ -2168,11 +2167,17 @@ function FilamentBosaltButton({ disabled, onAc }: { disabled?: boolean; onAc: ()
 }
 
 function CameraButton({ printerId, online, onAc }: { printerId: string; online: boolean; onAc: () => void }) {
+  const gizli = usePageHidden();
   const { data, isLoading } = useQuery({
     // `online` anahtarda: sayfa açılırken kapalı olan yazıcı açılınca kamera yeniden sorulur.
     // Eskiden tek sefer soruluyordu ve düğme gün boyu sönük kalabiliyordu.
     queryKey: ["camera-var", printerId, online],
-    queryFn: () => fetchJson<{ var: boolean; neden?: string | null }>(`/api/printers/${printerId}/camera?bilgi=1`),
+    enabled: online && !gizli,
+    queryFn: ({ signal }) => fetchJson<{ var: boolean; neden?: string | null; aktarim?: boolean }>(
+      `/api/printers/${printerId}/camera?bilgi=1`, { signal },
+    ),
+    // Aktarım sırasında sunucu yazıcıyı yoklamaz. Bittiğinde düğme kendiliğinden açılır.
+    refetchInterval: q => q.state.data?.aktarim ? 10_000 : false,
     // Kamera var/yok bilgisi sık değişmez; yazıcıyı boşuna yormayalım.
     staleTime: 5 * 60_000,
     retry: false,
@@ -2183,13 +2188,13 @@ function CameraButton({ printerId, online, onAc }: { printerId: string; online: 
    * (Kullanıcının isteği: "kamera butonu hep olmalı, baskı yokken inaktif olabilir.")
    * Yeri sabit kaldığı için kartlar arası geçişte düğmeler de zıplamıyor.
    */
-  const kullanilabilir = data?.var === true;
+  const kullanilabilir = online && data?.var === true;
   return (
     <Button
       size="sm" variant="outline" className={cn("h-7 gap-1 text-xs", KART_DUGME)}
       disabled={!kullanilabilir}
       onClick={onAc}
-      title={kullanilabilir ? "Canlı kamera" : (data?.neden || "Kamera kontrol ediliyor…")}
+      title={!online ? "Yazıcı çevrimdışı" : kullanilabilir ? "Canlı kamera" : (data?.neden || "Kamera kontrol ediliyor…")}
     >
       {isLoading
         ? <Loader2 className="h-3.5 w-3.5 animate-spin" />
@@ -2355,7 +2360,7 @@ function ActivePrintBanner({ ap, accent, printerId }: { ap: ActivePrint; accent:
           : <Loader2 className={"h-3.5 w-3.5 shrink-0 animate-spin"} style={{ color: accent }} />}
         <span className={cn("font-semibold truncate", isErr && "text-destructive")}>{ap.label}</span>
         <span className="ml-auto tabular-nums shrink-0" style={{ color: isErr ? undefined : accent }}>
-          {isErr ? "başlatılamadı" : pct != null ? `${pct}%` : (AP_STAGE_LABEL[ap.stage] ?? "…")}
+          {isErr ? (ap.belirsiz ? "kontrol et" : "başlatılamadı") : pct != null ? `${pct}%` : (AP_STAGE_LABEL[ap.stage] ?? "…")}
         </span>
         {isErr && (
           <button
@@ -2370,17 +2375,16 @@ function ActivePrintBanner({ ap, accent, printerId }: { ap: ActivePrint; accent:
         )}
       </div>
       {isErr ? (
-        <>
-          <p className="text-[11px] text-destructive/80 leading-snug">Baskı başlatılamadı — tekrar dene.</p>
-          {ap.message && (
-            <details className="group">
-              <summary className="cursor-pointer select-none text-[10px] text-destructive/60 hover:text-destructive transition-colors">
-                Ayrıntı
-              </summary>
-              <p className="mt-0.5 text-[10px] text-destructive/70 break-words">{ap.message}</p>
-            </details>
-          )}
-        </>
+        ap.belirsiz ? (
+          <p className="text-[11px] text-destructive/90 leading-snug break-words">
+            {ap.message || "Tekrar göndermeden önce yazıcıdaki işi kontrol et."}
+          </p>
+        ) : (
+          <details>
+            <summary className="cursor-pointer text-[11px] text-destructive/90">Ayrıntı</summary>
+            <p className="mt-0.5 text-[11px] text-destructive/80 break-words">{ap.message}</p>
+          </details>
+        )
       ) : (
         <>
           <div className="relative h-1.5 w-full overflow-hidden rounded-full bg-muted">
@@ -3337,6 +3341,7 @@ function ManageModal({ onClose }: { onClose: () => void }) {
                       <p className="text-sm font-medium truncate">{c.name}</p>
                       <p className="text-[11px] text-muted-foreground truncate">
                         {c.model || BRANDS.find((b) => b.value === c.brand)?.label || c.brand} · <span className="font-mono">{c.host}</span>
+                        {c.type === "bambu" && !c.hasAccessCode && <span className="text-amber-400"> · Erişim kodu gerekli</span>}
                         {(() => {
                           const d = dosyaBilgisi(c.id);
                           return d ? <> · {d.count} dosya, {fmtBytes(d.bytes)}</> : null;
@@ -3469,13 +3474,20 @@ function PrinterForm({ config, onCancel, onSaved }: { config: PrinterConfig | nu
   const [model, setModel] = useState(config?.model ?? "");
   const [host, setHost] = useState(config?.host ?? "");
   const [port, setPort] = useState(String(config?.port ?? 7125));
-  const [accessCode, setAccessCode] = useState(config?.accessCode ?? "");
+  const [accessCode, setAccessCode] = useState("");
   const [serial, setSerial] = useState(config?.serial ?? "");
   const [test, setTest] = useState<{ state: "idle" | "loading" | "ok" | "fail"; msg?: string }>({ state: "idle" });
 
   const brandInfo = BRANDS.find((b) => b.value === brand) ?? BRANDS[0];
   const isBambu = brandInfo.type === "bambu";
-  const bambuMissing = isBambu && (!accessCode.trim() || !serial.trim());
+  const endpoint = {
+    type: brandInfo.type,
+    host: host.trim(),
+    port: Number(port) || brandInfo.port,
+    serial: isBambu ? (serial.trim() || null) : null,
+  };
+  const keepCode = config?.hasAccessCode && samePrinterEndpoint(config, endpoint);
+  const bambuMissing = isBambu && ((!keepCode && !accessCode.trim()) || !serial.trim());
 
   const save = useMutation({
     mutationFn: () => {
@@ -3483,11 +3495,9 @@ function PrinterForm({ config, onCancel, onSaved }: { config: PrinterConfig | nu
         name: name.trim(),
         brand,
         model: model.trim() || null,
-        type: brandInfo.type,
-        host: host.trim(),
-        port: Number(port) || brandInfo.port,
-        accessCode: isBambu ? (accessCode.trim() || null) : null,
-        serial: isBambu ? (serial.trim() || null) : null,
+        ...endpoint,
+        // Boş bırakılan kodu PATCH gövdesine ekleme. Mevcut kod cihazda kalır.
+        accessCode: isBambu ? (accessCode.trim() || undefined) : null,
       };
       return config
         ? fetchJson(`/api/printers/config/${config.id}`, { method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) })
@@ -3557,7 +3567,8 @@ function PrinterForm({ config, onCancel, onSaved }: { config: PrinterConfig | nu
           <div className="grid grid-cols-2 gap-3">
             <div>
               <Label className="text-xs">Erişim Kodu</Label>
-              <Input value={accessCode} onChange={(e) => setAccessCode(e.target.value)} placeholder="8 haneli kod" className="font-mono" />
+              <Input type="password" autoComplete="new-password" value={accessCode} onChange={(e) => setAccessCode(e.target.value)} placeholder={keepCode ? "Kayıtlı kod korunur" : "8 haneli kod"} className="font-mono" />
+              {config?.hasAccessCode && !keepCode && <p className="mt-1 text-xs text-amber-400">Bağlantı değişti. Kodu yeniden gir.</p>}
             </div>
             <div>
               <Label className="text-xs">Seri No</Label>
@@ -4047,7 +4058,7 @@ function CustomPrintModal({ printers, onClose }: { printers: PanelPrinter[]; onC
                     <span className="h-2.5 w-2.5 rounded-full shrink-0" style={{ background: p.online ? p.accent : "#9ca3af" }} />
                     <div className="min-w-0 flex-1">
                       <p className="text-sm font-medium truncate">{p.name}</p>
-                      <p className="text-[10px] text-muted-foreground">{p.model || p.brand}{busy ? " · meşgul" : !p.online ? " · çevrimdışı" : ""}</p>
+                      <p className="text-[10px] text-muted-foreground">{p.model || p.brand}{busy ? " · meşgul" : p.connection === "pending" ? " · durum bekleniyor" : !p.online ? " · çevrimdışı" : ""}</p>
                     </div>
                     <ArrowRight className="h-4 w-4 text-muted-foreground shrink-0" />
                   </button>

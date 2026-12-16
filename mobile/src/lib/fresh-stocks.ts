@@ -1,8 +1,8 @@
 import type { QueryClient } from "@tanstack/react-query";
 
-import { dbEpochMs } from "@core/sqlite-date";
+import { stoklariTopla, stokSayfasi, stokSorgusu, type StokSatiri } from "@core/stock-sync";
 import { invalidateProductSuperset } from "@/lib/db/dashboard";
-import { enEskiStokOkumasi, stoklariYama } from "@/lib/stock-cache";
+import { enEskiStokOkumasi, stokDurumu, stoklariYama } from "@/lib/stock-cache";
 import { query } from "@/lib/turso";
 
 /**
@@ -19,42 +19,30 @@ const EN_SIK_MS = 5_000;
  * yazılı. Pay bol tutulur — aynı ürünü iki kez yamamak zararsız, bir değişikliği kaçırmak değil.
  */
 const SAAT_PAYI_MS = 2 * 60_000;
-const AZAMI = 1000;
-
-let sonSorgu = 0;
-let sonDeneme = 0;
-let suren: Promise<number> | null = null;
 
 export function refreshChangedStocks(qc: QueryClient): Promise<number> {
-  if (suren) return suren;
+  const d = stokDurumu(qc);
+  if (d.suren) return d.suren;
   const simdi = Date.now();
-  if (simdi - sonDeneme < EN_SIK_MS) return Promise.resolve(0);
-  sonDeneme = simdi;
-  // Başlangıç: önbellekteki EN ESKİ stok okuması (diskten geri yüklenmiş saatler öncesi veri
-  // de olabilir). Önbellekte stoklu veri yoksa yamanacak bir şey de yok.
-  const bas = sonSorgu || enEskiStokOkumasi(qc);
-  if (!bas) return Promise.resolve(0);
-  suren = (async () => {
-    try {
-      const rows = await query<{ id: string; stock: number }>(
-        `SELECT id, stock FROM Product WHERE ${dbEpochMs("updatedAt")} >= ? LIMIT ${AZAMI}`,
-        [Math.floor(bas - SAAT_PAYI_MS)]
-      );
-      sonSorgu = simdi;
-      const items = (rows as unknown as { id: string; stock: number }[]).map((r) => ({
-        id: String(r.id),
-        stock: Number(r.stock),
-      }));
-      const n = stoklariYama(qc, items);
-      // Değişiklik varsa 30 sn'lik ürün tamponu da boşalır: yoksa sonraki liste tazelemesi
-      // tampondaki ESKİ stoğu getirip bu yamayı ezerdi (bkz. invalidateProductSuperset).
-      if (n > 0) invalidateProductSuperset();
-      return n;
-    } catch {
-      return 0; // bir kolaylık — ağ yoksa ekran eskisi gibi çalışır
-    } finally {
-      suren = null;
-    }
-  })();
-  return suren;
+  if (simdi - d.sonDeneme < EN_SIK_MS) return Promise.resolve(0);
+  if (!d.sonSorgu) d.sonSorgu = enEskiStokOkumasi(qc);
+  if (!d.sonSorgu) return Promise.resolve(0);
+  d.sonDeneme = simdi;
+  const bas = Math.max(1, Math.floor(d.sonSorgu - SAAT_PAYI_MS));
+  const dokunulan = new Set(d.yazilan.keys());
+  d.tur = dokunulan;
+  d.suren = stoklariTopla(async after => {
+    const { sql, args } = stokSorgusu(bas, simdi, after);
+    return stokSayfasi(await query<StokSatiri>(sql, args), simdi);
+  }).then(({ items, now }) => {
+    const n = stoklariYama(qc, items.filter(p => !dokunulan.has(p.id)));
+    if (n === items.length) d.sonSorgu = now;
+    // Ürün tamponu bayat sonuçla yeni yamayı ezmesin.
+    if (n > 0) invalidateProductSuperset();
+    return n;
+  }).catch(() => 0).finally(() => {
+    d.suren = null;
+    d.tur = null;
+  });
+  return d.suren;
 }

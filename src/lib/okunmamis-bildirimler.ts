@@ -1,4 +1,5 @@
 import { processSingleton } from "@/core/printers/process-singleton";
+import { cacheSourceId } from "./cache-source";
 
 /**
  * KISA ÖMÜRLÜ ORTAK OKUMA — aynı veriyi birkaç saniye içinde isteyen yoklayıcılar tek sorgu paylaşır.
@@ -21,16 +22,25 @@ export function kisaBellek<T>(ad: string, omurMs: number): KisaBellek<T> {
     v: null as { at: number; data: T } | null,
     ucus: null as Promise<T> | null,
     nesil: 0,
+    kaynak: cacheSourceId(),
   }));
   return {
     al(oku: () => Promise<T>): Promise<T> {
+      const kaynak = cacheSourceId();
+      if (kaynak !== kutu.kaynak) {
+        kutu.kaynak = kaynak;
+        kutu.v = null;
+        kutu.ucus = null;
+        kutu.nesil++;
+      }
       const v = kutu.v;
-      if (v && Date.now() - v.at < omurMs) return Promise.resolve(v.data);
+      if (v && Date.now() >= v.at && Date.now() - v.at < omurMs) return Promise.resolve(v.data);
       if (kutu.ucus) return kutu.ucus;
       const nesil = kutu.nesil;
       const p: Promise<T> = oku()
         .then((data) => {
           // Okuma sürerken düşürüldüyse bu sonuç eski olabilir: çağırana dön ama saklama.
+          if (cacheSourceId() !== kaynak) throw new Error("Veritabanı değişti. Bildirimleri yeniden oku.");
           if (kutu.nesil === nesil) kutu.v = { at: Date.now(), data };
           return data;
         })

@@ -159,3 +159,21 @@ describe("gecikme bedeli", () => {
     expect(computeOrderProfit(girdi({ penalty: Number.NaN })).penalty).toBe(0);
   });
 });
+
+it("yalnız gidiş faturası var ve dönüş tarifesi yoksa eksik kargo uyarısı verir", () => {
+  const g = girdi({ platform: "shopify", cargoRules: [] });
+  expect(computeReturnLoss(g, { outboundCargo: 60 })).toMatchObject({ cargoRuleMissing: false, returnCargoMissing: true });
+  expect(computeReturnLoss(g, { outboundCargo: 60, returnCargo: 0 })).toMatchObject({ cargoRuleMissing: false, returnCargoMissing: false });
+  expect(computeReturnLoss(g, { returnCargo: 60 })).toMatchObject({ cargoRuleMissing: true, returnCargoMissing: false });
+  expect(computeReturnLoss(g)).toMatchObject({ cargoRuleMissing: true, returnCargoMissing: true });
+});
+
+it("kargolanmış ama maliyeti bilinmeyen ürünün girilmiş desisi kaybolmaz", () => {
+  const r = computeOrderProfit(girdi({ orderTotal: 800, lines: [
+    { unitPrice: 400, quantity: 1, product: urun({ desi: 2 }) },
+    { unitPrice: 400, quantity: 1, product: urun({ desi: 7, productionCostKnown: false }) },
+  ] }));
+  expect(r.partial).toBe(true);
+  expect(r.cargoDesi).toBe(9);
+  expect(r.desiEstimated).toBe(false);
+});

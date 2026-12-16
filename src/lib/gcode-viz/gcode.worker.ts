@@ -35,24 +35,32 @@ async function readAll(res: Response, stage: Stage, onChunk?: (c: Uint8Array) =>
     return parts;
   }
   let lastTick = 0;
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    if (!value) continue;
-    loaded += value.byteLength;
-    if (onChunk) onChunk(value); else parts.push(value);
-    const now = Date.now();
-    if (now - lastTick > 120) {
-      lastTick = now;
-      // Boyut bilinmiyorsa asimptotik tahmin: yüzde asla geriye gitmez, 0.95'te durur.
-      progress(stage, total > 0 ? loaded / total : 1 - 1 / (1 + loaded / (24 * 1024 * 1024)));
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value) continue;
+      loaded += value.byteLength;
+      if (onChunk) onChunk(value); else parts.push(value);
+      const now = Date.now();
+      if (now - lastTick > 120) {
+        lastTick = now;
+        // Boyut bilinmiyorsa asimptotik tahmin: yüzde asla geriye gitmez, 0.95'te durur.
+        progress(stage, total > 0 ? loaded / total : 1 - 1 / (1 + loaded / (24 * 1024 * 1024)));
+      }
     }
+  } catch (e) {
+    // Tarama bütçesi aşılırsa ham dosyanın kalanını indirme.
+    await reader.cancel().catch(() => {});
+    throw e;
+  } finally {
+    reader.releaseLock();
   }
   progress(stage, 1);
   return parts;
 }
 
-function concat(parts: Uint8Array[]): Uint8Array {
+function concat(parts: Uint8Array[]): Uint8Array<ArrayBuffer> {
   let n = 0;
   for (const p of parts) n += p.byteLength;
   const out = new Uint8Array(n);
@@ -61,8 +69,20 @@ function concat(parts: Uint8Array[]): Uint8Array {
   return out;
 }
 
-function toArrayBuffer(b: Uint8Array): ArrayBuffer {
-  return b.buffer.slice(b.byteOffset, b.byteOffset + b.byteLength) as ArrayBuffer;
+/** Bilinen uzunlukta ara parçaları ve ikinci bir tam paket kopyasını tutma. */
+async function paketOku(res: Response): Promise<ArrayBuffer> {
+  const boy = Number(res.headers.get("Content-Length"));
+  if (!Number.isSafeInteger(boy) || boy <= 0 || boy > 40 * 1024 * 1024 || res.headers.has("Content-Encoding")) {
+    return concat(await readAll(res, "fetch")).buffer;
+  }
+  const veri = new Uint8Array(boy);
+  let konum = 0;
+  await readAll(res, "fetch", parca => {
+    veri.set(parca, konum);
+    konum += parca.byteLength;
+  });
+  if (konum !== boy) throw new Error("Önizleme paketi eksik");
+  return veri.buffer;
 }
 
 /** Ana yol — sunucunun ürettiği paketi indir ve çöz. */
@@ -72,9 +92,8 @@ async function viaPack(fileId: string): Promise<{ g: ParsedGcode; packBytes: Arr
     const j = await res.json().catch(() => null);
     throw new Error((j as { error?: string } | null)?.error || `Paket alınamadı (HTTP ${res.status})`);
   }
-  const bytes = concat(await readAll(res, "fetch"));
+  const packBytes = await paketOku(res);
   progress("decode", 0.2);
-  const packBytes = toArrayBuffer(bytes);
   const pack = decodeVizPack(packBytes);
   progress("decode", 0.6);
   const g = expandPack(pack);

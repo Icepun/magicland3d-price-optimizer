@@ -1,16 +1,16 @@
 "use client";
 
-import type { CSSProperties, ReactNode } from "react";
-import { Area, AreaChart, ResponsiveContainer } from "recharts";
-import { Coins, Receipt, ShoppingBag, TrendingUp, Wallet } from "lucide-react";
+import { memo, useId, type CSSProperties, type ReactNode } from "react";
+import { karEgrisi } from "./grafik-geometri";
+import { ArrowDownRight, ArrowUpRight, Coins, Minus, Receipt, ShoppingBag, TrendingUp, Wallet } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { formatCurrency, formatNumber, formatPercent } from "@/lib/format";
 import { usePageHidden, usePrefersReducedMotion } from "@/lib/client-state";
-import type { AyOzeti, TrendNoktasi } from "@/app/reports/rapor-gorunum";
-import { Adet, DegisimRozeti, Para } from "./rapor-ortak";
+import { degisimYuzdesi, ozetTrendi, type AyOzeti, type TrendNoktasi } from "@/app/reports/rapor-gorunum";
+import { deltaTone, type StatDelta } from "@/app/reports/reports-view";
 
 /** Net kâr ana kartı + ciro / sipariş kârı / gider / sipariş kutuları. */
-export function RaporOzet({
+export const RaporOzet = memo(function RaporOzet({
   ozet,
   donem,
   trend,
@@ -25,7 +25,9 @@ export function RaporOzet({
   const gizli = usePageHidden();
   const animasyon = !reduce && !gizli;
   const negatif = ay.netProfit < 0;
-  const sparkVeri = trend.slice(-8).map((t) => ({ k: t.anahtar, v: t.netKar }));
+  const dolgu = useId();
+  const sonAylar = ozetTrendi(trend, ay.month);
+  const egri = karEgrisi(sonAylar.map(t => t.netKar));
   const gecenOran = ilerleme?.ongoing ? ilerleme.elapsed / ilerleme.totalDays : null;
 
   return (
@@ -49,40 +51,39 @@ export function RaporOzet({
           </div>
           <DegisimRozeti degisim={kiyas.netKar} />
         </div>
-        <Para
-          deger={ay.netProfit}
+        {/* Ay değişirken özet ve döküm aynı rakamı göstermeli. */}
+        <span
           className={cn(
-            "relative mt-3 block text-4xl font-semibold tracking-tight sm:text-5xl",
+            "relative mt-3 block text-4xl font-semibold tabular-nums tracking-tight sm:text-5xl",
             negatif ? "text-rose-300" : "bg-gradient-to-r from-white to-[#C9D2F2] bg-clip-text text-transparent"
           )}
-        />
+        >
+          {formatCurrency(ay.netProfit, { decimals: 0 })}
+        </span>
         <p className="relative mt-2 text-xs text-muted-foreground">
           Sipariş kârı <span className="tabular-nums text-foreground/80">{formatCurrency(ay.orderProfit, { decimals: 0 })}</span>
           {" − "}giderler <span className="tabular-nums text-foreground/80">{formatCurrency(ay.expenses, { decimals: 0 })}</span>
           {kiyas.etiket && <span className="text-muted-foreground/70"> · {kiyas.etiket} ile kıyas</span>}
         </p>
 
-        {sparkVeri.length > 1 && (
+        {egri && (
           <div className="relative -mx-1 mt-3 h-14">
-            <ResponsiveContainer width="100%" height="100%">
-              <AreaChart data={sparkVeri} margin={{ top: 4, right: 4, bottom: 0, left: 4 }}>
-                <defs>
-                  <linearGradient id="rapor-spark" x1="0" y1="0" x2="0" y2="1">
-                    <stop offset="0%" stopColor="#9B8CFF" stopOpacity={0.55} />
-                    <stop offset="100%" stopColor="#4F8CFF" stopOpacity={0} />
-                  </linearGradient>
-                </defs>
-                <Area
-                  type="monotone"
-                  dataKey="v"
-                  stroke="#A9AEFF"
-                  strokeWidth={2}
-                  fill="url(#rapor-spark)"
-                  isAnimationActive={animasyon}
-                  animationDuration={900}
-                />
-              </AreaChart>
-            </ResponsiveContainer>
+            <svg
+              className={cn("block size-full", animasyon && "animate-in fade-in duration-700")}
+              viewBox="0 0 320 56"
+              preserveAspectRatio="none"
+              role="img"
+              aria-label={`Aylık net kâr. ${sonAylar.map(t => `${t.etiket} ${formatCurrency(t.netKar)}`).join(", ")}`}
+            >
+              <defs>
+                <linearGradient id={dolgu} x1="0" y1="0" x2="0" y2="1">
+                  <stop offset="0%" stopColor="#9B8CFF" stopOpacity={0.55} />
+                  <stop offset="100%" stopColor="#4F8CFF" stopOpacity={0} />
+                </linearGradient>
+              </defs>
+              <path d={egri.alan} fill={`url(#${dolgu})`} />
+              <path d={egri.cizgi} fill="none" vectorEffect="non-scaling-stroke" stroke="#A9AEFF" strokeWidth={2} />
+            </svg>
           </div>
         )}
 
@@ -115,7 +116,7 @@ export function RaporOzet({
           sira={1}
           ikon={<TrendingUp className="size-4" />}
           baslik="Ciro"
-          deger={<Para deger={ay.revenue} />}
+          deger={formatCurrency(ay.revenue, { decimals: 0 })}
           rozet={<DegisimRozeti degisim={kiyas.ciro} />}
           alt={tahmin.ciro != null ? `Ay sonu ≈ ${formatCurrency(tahmin.ciro, { decimals: 0 })}` : `${formatNumber(ay.orderCount)} siparişten`}
         />
@@ -123,7 +124,7 @@ export function RaporOzet({
           sira={2}
           ikon={<Coins className="size-4" />}
           baslik="Sipariş kârı"
-          deger={<Para deger={ay.orderProfit} className={ay.orderProfit < 0 ? "text-rose-300" : undefined} />}
+          deger={<span className={ay.orderProfit < 0 ? "text-rose-300" : undefined}>{formatCurrency(ay.orderProfit, { decimals: 0 })}</span>}
           rozet={<DegisimRozeti degisim={kiyas.siparisKari} />}
           alt={ozet.marj != null ? `Marj ${formatPercent(ozet.marj, 1)}` : "Ciro yok"}
           vurgu={ozet.marj}
@@ -132,7 +133,7 @@ export function RaporOzet({
           sira={3}
           ikon={<Receipt className="size-4" />}
           baslik="Giderler"
-          deger={<Para deger={ay.expenses} />}
+          deger={formatCurrency(ay.expenses, { decimals: 0 })}
           rozet={<DegisimRozeti degisim={kiyas.gider} yuksekIyi={false} />}
           alt={ay.revenue > 0 ? `Ciroya oranı ${formatPercent(ay.expenses / ay.revenue, 1)}` : "Ödenen giderler"}
         />
@@ -140,12 +141,51 @@ export function RaporOzet({
           sira={4}
           ikon={<ShoppingBag className="size-4" />}
           baslik="Sipariş"
-          deger={<Adet deger={ay.orderCount} />}
+          deger={formatNumber(ay.orderCount)}
           rozet={<DegisimRozeti degisim={kiyas.siparis} tur="adet" />}
           alt={ozet.ortalamaSepet != null ? `Ortalama sepet ${formatCurrency(ozet.ortalamaSepet, { decimals: 0 })}` : "Sipariş yok"}
         />
       </div>
     </div>
+  );
+});
+
+const TON: Record<"good" | "bad" | "neutral", string> = {
+  good: "bg-emerald-500/12 text-emerald-300 ring-emerald-400/20",
+  bad: "bg-rose-500/12 text-rose-300 ring-rose-400/20",
+  neutral: "bg-white/[0.06] text-muted-foreground ring-white/10",
+};
+
+/** Önceki döneme göre değişim rozeti. `yuksekIyi=false` → artış kötü (gider). */
+function DegisimRozeti({
+  degisim,
+  yuksekIyi = true,
+  tur = "para",
+  className,
+}: {
+  degisim: StatDelta | null;
+  yuksekIyi?: boolean;
+  tur?: "para" | "adet";
+  className?: string;
+}) {
+  // İki taraf da sıfır: söylenecek bir değişim yok.
+  if (!degisim || (degisim.diff === 0 && degisim.ratio == null)) return null;
+  const ton = deltaTone(degisim.diff, yuksekIyi);
+  const Ok = degisim.diff > 0 ? ArrowUpRight : degisim.diff < 0 ? ArrowDownRight : Minus;
+  const tutar = Math.abs(degisim.diff);
+  const etiket = degisim.ratio != null ? degisimYuzdesi(degisim.ratio)
+    : tur === "para" ? formatCurrency(tutar, { decimals: tutar < 1 ? 2 : 0 }) : formatNumber(tutar);
+  return (
+    <span
+      className={cn(
+        "inline-flex items-center gap-0.5 rounded-full px-1.5 py-0.5 text-[11px] font-semibold tabular-nums ring-1",
+        TON[ton],
+        className
+      )}
+    >
+      <Ok className="size-3" />
+      {etiket}
+    </span>
   );
 }
 
@@ -185,7 +225,7 @@ function Kutu({
         </span>
         {rozet}
       </div>
-      <div className="mt-3 text-2xl font-semibold tracking-tight sm:text-[1.7rem]">{deger}</div>
+      <div className="mt-3 text-2xl font-semibold tabular-nums tracking-tight sm:text-[1.7rem]">{deger}</div>
       <p className="mt-1 truncate text-xs text-muted-foreground">{alt}</p>
       {vurgu != null && Number.isFinite(vurgu) && (
         <div className="mt-2 h-1 overflow-hidden rounded-full bg-white/[0.06]">

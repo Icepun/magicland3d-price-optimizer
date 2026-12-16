@@ -2,7 +2,8 @@ import { NextRequest, NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
 import { ensureRuntimeSchema } from "@/lib/runtime-schema";
 import { jsonError } from "@/lib/api-error";
-import { bustCache, swr } from "@/lib/route-cache";
+import { swr } from "@/lib/route-cache";
+import { FIYAT_ZAMANI } from "@/core/price-history";
 
 /**
  * Son N günde fiyatı değişen ürünlerin özeti (Panel'deki "Fiyat Hareketleri" kartı).
@@ -31,13 +32,14 @@ export async function GET(req: NextRequest) {
       return NextResponse.json({ error: "limit 1-100 arasında tam sayı olmalı" }, { status: 400 });
     }
 
-    // v3: gövde artık hesaplama zamanı damgası (computedAt) taşıyor. Sürüm artmazsa diskteki
-    // damgasız ESKİ gövde taze sayılır ve Panel'in tazelik satırı bu kaynağı hiç göremez.
-    const key = `dashboard:price-changes:v3:${days}:${limit}`;
-    // `?fresh=1` → önbellek ATLANIR (kullanıcı "Yenile"ye bastı): kayıtlı kopya düşürülür,
-    // swr taze hesaplar ve önbelleği yeniden doldurur.
-    if (url.searchParams.get("fresh") === "1") bustCache(key);
-    const data = await swr(key, TTL_MS, () => computePriceChanges(days, limit));
+    // Önceki günün kartını sunma. Eşzamanlı yenilemeler aynı hesaplamayı bekler.
+    const now = new Date();
+    const since = windowStart(days, now);
+    const key = `dashboard:price-changes:v4:${days}:${limit}`;
+    const data = await swr(key, TTL_MS, () => computePriceChanges(days, limit, since), {
+      tazeZorla: url.searchParams.get("fresh") === "1",
+      bayatSiniriMs: now.getTime() - windowStart(1, now).getTime(),
+    });
     return NextResponse.json(data);
   } catch (error) {
     // Sarmalanmamış rota GÖVDESİZ 500 döndürüyordu: kullanıcı boş kart görüyor, sebep hiçbir
@@ -58,137 +60,83 @@ function windowStart(days: number, now: Date = new Date()): Date {
   return start;
 }
 
-async function computePriceChanges(days: number, limit: number) {
+// Tüm görünür ürünlerden toplamı çıkar, yalnız kartta yer alabilecek ürünlerin
+// fiyat çizgilerini oku. Son değişim saati eşitse Türkçe ad sırası uygulamada
+// belirleneceği için RANK sınırdaki eşitlikleri de içeri alır.
+const FIYAT_HAREKETLERI = `
+  WITH hareket AS (
+    SELECT p.id AS productId, p.name AS productName, p.currentSalePrice,
+           MAX(${FIYAT_ZAMANI}) AS lastMs, COUNT(*) AS hareketSayisi
+      FROM Product p JOIN PriceHistory h ON h.productId = p.id
+     WHERE p.isActive = 1 AND p.hidden = 0 AND ${FIYAT_ZAMANI} >= ?1
+     GROUP BY p.id
+  ), sirali AS (
+    SELECT *, SUM(hareketSayisi) OVER () AS totalChanges, COUNT(*) OVER () AS productsAffected,
+           RANK() OVER (ORDER BY lastMs DESC) AS sira
+      FROM hareket
+  ), cizgi AS (
+    SELECT s.productId, s.productName, s.currentSalePrice, s.lastMs, s.totalChanges, s.productsAffected,
+           h.changeSource AS source, ${FIYAT_ZAMANI} AS sourceMs,
+           FIRST_VALUE(h.oldPrice) OVER kaynak AS firstPrice, h.newPrice AS lastPrice,
+           ROW_NUMBER() OVER kaynak AS changeCount, LEAD(h.id) OVER kaynak AS sonraki
+      FROM sirali s JOIN PriceHistory h ON h.productId = s.productId
+     WHERE s.sira <= ?2 AND ${FIYAT_ZAMANI} >= ?1
+    WINDOW kaynak AS (PARTITION BY h.productId, h.changeSource ORDER BY ${FIYAT_ZAMANI}, h.id)
+  )
+  SELECT * FROM cizgi WHERE sonraki IS NULL`;
+
+type Cizgi = {
+  productId: string; productName: string; currentSalePrice: number;
+  source: string; firstPrice: number; lastPrice: number;
+  sourceMs: number | bigint; lastMs: number | bigint; changeCount: number | bigint;
+  totalChanges: number | bigint; productsAffected: number | bigint;
+};
+
+async function computePriceChanges(days: number, limit: number, since: Date) {
   await ensureRuntimeSchema();
-
-  const since = windowStart(days);
-
-  // TEK sorgu (ek sorgu YOK): pasif/gizli ürünler ilişki filtresiyle daha veritabanında elenir —
-  // Panel'in geri kalanı da yalnız aktif + gizlenmemiş ürünleri sayıyor, kart onunla aynı kapsamda olmalı.
-  const history = await prisma.priceHistory.findMany({
-    where: {
-      changedAt: { gte: since },
-      product: { isActive: true, hidden: false },
-    },
-    select: {
-      id: true,
-      productId: true,
-      oldPrice: true,
-      newPrice: true,
-      changeSource: true,
-      changedAt: true,
-      product: { select: { name: true, currentSalePrice: true } },
-    },
-    orderBy: { changedAt: "asc" },
-  });
-
-  type Row = (typeof history)[number];
-
-  // Toplu yazımlarda (createMany) onlarca kaydın changedAt değeri BİREBİR aynı oluyor. İkinci bir
-  // sıra ölçütü vermezsek "en eski kayıt" her istekte değişir ve kart aynı ürün için farklı rakam gösterir.
-  const rows = [...history].sort(
-    (a, b) =>
-      a.changedAt.getTime() - b.changedAt.getTime() ||
-      (a.id < b.id ? -1 : a.id > b.id ? 1 : 0)
-  );
-
-  /** Tek bir kaynağın (Shopify / Trendyol / HB / manuel) kendi içinde tutarlı fiyat çizgisi. */
-  type Lineage = { source: string; oldest: Row; newest: Row; count: number };
-  type Bucket = {
-    productName: string;
-    currentPrice: number;
-    changeCount: number;
-    lastChangedAt: Date;
-    lineages: Map<string, Lineage>;
-  };
-
-  const byProduct = new Map<string, Bucket>();
-
+  const rows = await prisma.$queryRawUnsafe<Cizgi[]>(FIYAT_HAREKETLERI, since.getTime(), limit);
+  const byProduct = new Map<string, Cizgi>();
   for (const row of rows) {
-    if (!row.product) continue;
-    let bucket = byProduct.get(row.productId);
-    if (!bucket) {
-      bucket = {
-        productName: row.product.name,
-        currentPrice: row.product.currentSalePrice,
-        changeCount: 0,
-        lastChangedAt: row.changedAt,
-        lineages: new Map(),
-      };
-      byProduct.set(row.productId, bucket);
-    }
-    bucket.changeCount++;
-    bucket.lastChangedAt = row.changedAt; // artan sırada gezildiği için son görülen en yenisidir
-    const lineage = bucket.lineages.get(row.changeSource);
-    if (lineage) {
-      lineage.newest = row;
-      lineage.count++;
-    } else {
-      bucket.lineages.set(row.changeSource, { source: row.changeSource, oldest: row, newest: row, count: 1 });
-    }
+    const current = byProduct.get(row.productId);
+    if (!current || preferLineage(row, current)) byProduct.set(row.productId, row);
   }
 
-  const items = Array.from(byProduct, ([productId, bucket]) => {
-    const lineage = pickLineage([...bucket.lineages.values()], bucket.currentPrice);
-    const firstPrice = lineage.oldest.oldPrice;
-    // Son fiyat SEÇİLEN ÇİZGİNİN kendi son fiyatı — `Product.currentSalePrice` DEĞİL.
-    // Neden: ürünün o alanını yalnız Shopify senkronu ve elle düzenleme günceller; Trendyol ve
-    // Hepsiburada senkronları sadece ilan fiyatını yazıp geçmiş kaydı bırakır. O alana
-    // dayansaydık, yalnız pazaryerinde satılan bir üründe başlangıç ve bitiş iki farklı fiyat
-    // evreninden gelir ve kart yine uydurma bir yüzde gösterirdi (kaldırmaya çalıştığımız hata).
-    const lastPrice = lineage.newest.newPrice;
+  const items = Array.from(byProduct.values(), row => {
+    const { productId, productName, firstPrice, lastPrice, source } = row;
     const comparable = Number.isFinite(firstPrice) && firstPrice > 0 && Number.isFinite(lastPrice);
     return {
       productId,
-      productName: bucket.productName,
+      productName,
       firstPrice,
       lastPrice,
-      // Hesaplanamıyorsa null: eski fiyatı olmayan ürün eskiden yeşil "%+0,0" görünüyordu.
       changePercent: comparable ? ((lastPrice - firstPrice) / firstPrice) * 100 : null,
-      // Gösterilen aralık TEK çizgiye ait; sayı da o çizginin olmalı. Ürünün tüm kaynaklardaki
-      // toplamı yazılsaydı "3×" derken iki hareketlik bir aralık gösterilirdi.
-      changeCount: lineage.count,
-      lastChangedAt: bucket.lastChangedAt,
-      source: lineage.source,
+      changeCount: Number(row.changeCount),
+      lastChangedAt: new Date(Number(row.lastMs)),
+      source,
     };
   });
 
-  items.sort(
-    (a, b) =>
-      b.lastChangedAt.getTime() - a.lastChangedAt.getTime() ||
-      a.productName.localeCompare(b.productName, "tr-TR")
+  items.sort((a, b) =>
+    b.lastChangedAt.getTime() - a.lastChangedAt.getTime() ||
+    a.productName.localeCompare(b.productName, "tr-TR") ||
+    a.productId.localeCompare(b.productId)
   );
 
   return {
-    // Bu gövdenin HESAPLANDIĞI an — Panel'in tazelik satırı üç kaynağın EN ESKİSİNİ yazar.
     computedAt: new Date().toISOString(),
     days,
     since: since.toISOString(),
-    totalChanges: rows.length,
-    productsAffected: items.length,
+    totalChanges: Number(rows[0]?.totalChanges ?? 0),
+    productsAffected: Number(rows[0]?.productsAffected ?? 0),
     recent: items.slice(0, limit),
   };
 }
 
-/**
- * Ürünün hangi fiyat çizgisi referans alınacak?
- *
- * Her kaynak AYRI bir çizgidir: Trendyol ilan fiyatı ile Shopify ilan fiyatını aynı ürünün
- * ardışık geçmişi saymak "%+60 zam" gibi uydurma rakamlar üretiyordu. Ürünün güncel satış
- * fiyatını hangi çizgi sürüyorsa referans odur; hiçbiri güncel fiyatla bitmiyorsa en son
- * hareket eden çizgi alınır (eşitlikte kaynak adına göre — rastgelelik kalmasın).
- */
-function pickLineage<T extends { source: string; newest: { newPrice: number; changedAt: Date } }>(
-  lineages: T[],
-  currentPrice: number
-): T {
-  const onCurrentTrack = lineages.filter(
-    (l) => Math.abs(l.newest.newPrice - currentPrice) <= PRICE_EPSILON
-  );
-  const pool = onCurrentTrack.length > 0 ? onCurrentTrack : lineages;
-  return pool.reduce((best, l) => {
-    const diff = l.newest.changedAt.getTime() - best.newest.changedAt.getTime();
-    if (diff !== 0) return diff > 0 ? l : best;
-    return l.source < best.source ? l : best;
-  });
+/** Farklı platformların fiyatlarını birbirine bağlama. Önce ürünün güncel
+ * fiyatıyla biten çizgi, sonra en yeni kaynak, eşitlikte kaynak adı. */
+function preferLineage(row: Cizgi, current: Cizgi): boolean {
+  const matches = (line: Cizgi) => Math.abs(line.lastPrice - line.currentSalePrice) <= PRICE_EPSILON;
+  if (matches(row) !== matches(current)) return matches(row);
+  const diff = Number(row.sourceMs) - Number(current.sourceMs);
+  return diff === 0 ? row.source < current.source : diff > 0;
 }

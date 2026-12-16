@@ -1,4 +1,5 @@
 import path from "node:path";
+import { BaglantiAyariHatasi } from "@/lib/baglanti-ayari";
 import { ayarDosyasiOku, ayarDosyasiYaz } from "@/lib/ayar-dosyasi";
 import { encryptSecret, maskSecret, tryDecryptSecret } from "@/lib/crypto";
 import { ortaklaOku, ortagaYaz, type KimlikTanimi } from "@/lib/ortak-kimlik-deposu";
@@ -65,7 +66,7 @@ async function writeStoredSettings(settings: StoredShopifySettings) {
 
 export async function getShopifyCredentials(): Promise<ShopifyCredentials> {
   const settings = await readStoredSettings();
-  const shopDomain = settings.shopDomain?.trim() ?? "";
+  const shopDomain = settings.shopDomain?.trim() ? magazaAdi(settings.shopDomain) : "";
   const apiVersion = settings.apiVersion?.trim() || DEFAULT_API_VERSION;
   const storefrontAccessToken = tryDecryptSecret(settings.storefrontAccessToken);
   const clientId = settings.clientId?.trim() || undefined;
@@ -99,6 +100,14 @@ export async function getPublicShopifySettings() {
   };
 }
 
+function magazaAdi(value: string): string {
+  const domain = value.trim().replace(/^https:\/\//i, "").replace(/\/$/, "").toLowerCase();
+  if (!/^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/.test(domain)) {
+    throw new BaglantiAyariHatasi("Mağaza alan adını gir. Örneğin magaza.myshopify.com");
+  }
+  return domain;
+}
+
 export async function saveShopifySettings(input: {
   shopDomain: string;
   apiVersion?: string;
@@ -107,18 +116,30 @@ export async function saveShopifySettings(input: {
   clientSecret?: string;
 }) {
   const current = await readStoredSettings();
+  const shopDomain = magazaAdi(input.shopDomain);
+  const degisti = current.shopDomain?.trim().toLowerCase() !== shopDomain;
+  if (degisti && current.storefrontAccessToken && !input.storefrontAccessToken?.trim()) {
+    throw new BaglantiAyariHatasi("Mağaza değişti. Yeni mağazanın erişim anahtarını gir.");
+  }
   const next: StoredShopifySettings = {
     ...current,
-    shopDomain: input.shopDomain.trim(),
+    shopDomain,
     apiVersion: input.apiVersion?.trim() || current.apiVersion || DEFAULT_API_VERSION,
   };
   if (input.storefrontAccessToken?.trim()) {
     next.storefrontAccessToken = encryptSecret(input.storefrontAccessToken.trim());
   }
-  if (input.clientId !== undefined) {
-    next.clientId = input.clientId.trim() || undefined;
+  const clientId = input.clientId?.trim() ?? (degisti ? undefined : current.clientId);
+  if (degisti || clientId !== current.clientId) {
+    // Farklı mağazaya veya uygulamaya eski sipariş anahtarı taşınmaz.
+    if (clientId && !input.clientSecret?.trim() && (current.clientSecret || degisti)) {
+      throw new BaglantiAyariHatasi("Yeni sipariş bağlantısı için gizli anahtarı gir veya isteğe bağlı istemci kimliğini boş bırak.");
+    }
+    delete next.clientSecret;
   }
+  next.clientId = clientId || undefined;
   if (input.clientSecret?.trim()) {
+    if (!next.clientId) throw new BaglantiAyariHatasi("Gizli anahtarla birlikte istemci kimliğini gir.");
     next.clientSecret = encryptSecret(input.clientSecret.trim());
   }
   await writeStoredSettings(next);

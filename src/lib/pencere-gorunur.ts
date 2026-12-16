@@ -23,6 +23,10 @@ const dinleyiciler = new Set<Dinleyici>();
 function ayarla(yeni: boolean): void {
   if (yeni === gorunur) return;
   gorunur = yeni;
+  bildir();
+}
+
+function bildir(): void {
   for (const d of [...dinleyiciler]) d();
 }
 
@@ -32,8 +36,15 @@ function bagla(): void {
   const kopru = window.trendyolPriceOptimizer?.pencere;
   if (!kopru) return;
   try {
-    kopru.onGorunur(ayarla);
-    void kopru.gorunurMu().then(ayarla).catch(() => {
+    // Başlangıç sorgusundan sonra gelen görünürlük olayı daha günceldir.
+    let olayGeldi = false;
+    kopru.onGorunur(yeni => {
+      olayGeldi = true;
+      ayarla(yeni);
+    });
+    void kopru.gorunurMu().then(yeni => {
+      if (!olayGeldi) ayarla(yeni);
+    }).catch(() => {
       /* köprü yanıt vermezse "görünür" kalır — yoklama kesilmez */
     });
   } catch {
@@ -57,15 +68,29 @@ export function pencereGizliMi(): boolean {
 export function gizlilikAbone(onChange: Dinleyici): () => void {
   if (typeof document === "undefined") return () => {};
   bagla();
-  dinleyiciler.add(onChange);
-  document.addEventListener("visibilitychange", onChange);
+  if (dinleyiciler.size === 0) document.addEventListener("visibilitychange", bildir);
+  const abone = () => onChange();
+  dinleyiciler.add(abone);
   return () => {
-    dinleyiciler.delete(onChange);
-    document.removeEventListener("visibilitychange", onChange);
+    if (dinleyiciler.delete(abone) && dinleyiciler.size === 0) {
+      document.removeEventListener("visibilitychange", bildir);
+    }
   };
 }
 
 /** Masaüstü uygulamasında mıyız (açık sinyal var mı)? */
 export function pencereSinyaliVar(): boolean {
   return typeof window !== "undefined" && Boolean(window.trendyolPriceOptimizer?.pencere);
+}
+
+/** Ekran kilitliyken Electron belgeyi hâlâ görünür sayabiliyor. */
+export function pencereHareketiniIzle(): () => void {
+  const kok = document.documentElement;
+  const yansit = () => kok.toggleAttribute("data-hub-gizli", pencereGizliMi());
+  const birak = gizlilikAbone(yansit);
+  yansit();
+  return () => {
+    birak();
+    kok.removeAttribute("data-hub-gizli");
+  };
 }

@@ -26,7 +26,7 @@ declare global {
     trendyolPriceOptimizer?: {
       platform: NodeJS.Platform;
       uygulama?: {
-        onUyanis: (callback: () => void) => () => void;
+        onUyanis: (callback: (hazir: boolean) => void) => () => void;
       };
       pencere?: {
         gorunurMu: () => Promise<boolean>;

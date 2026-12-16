@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
+import { warmupResponse } from "@/lib/route-warmup";
 import { prisma, remotePrisma } from "@/lib/prisma";
 import { ensureRuntimeSchema } from "@/lib/runtime-schema";
 import { jsonError } from "@/lib/api-error";
@@ -10,8 +11,7 @@ import {
   monthlyFinanceWindowStart,
   previousMonthToDate,
 } from "@/lib/monthly-finance";
-import { isFinanceSnapshotOutdated } from "@/core/finance-version";
-import { readFinanceRecalcReadiness } from "@/lib/finance-recalc-readiness";
+import { summarizeRecalcReadiness } from "@/lib/finance-recalc-readiness";
 import {
   financeRecalcState,
   FinanceRecalcBusyError,
@@ -33,6 +33,7 @@ import {
   trendyolCommissionStatsSql,
 } from "@/lib/finance-report-meta";
 import { readProductProfitability } from "@/lib/finance-product-profitability";
+import { readFinanceExpenses } from "@/lib/actual-expenses";
 import { ensureRecurringExpenses } from "@/lib/recurring-expense-run";
 import { karEksikAdaylari, karEksikSebepleriniOku } from "@/lib/finance-missing-costs";
 import { karDokumuOku } from "@/lib/finance-breakdown";
@@ -101,6 +102,7 @@ type SnapshotRow = {
   /** Kârdan düşülmüş ceza (gecikme + kusurlu ürün bedeli) — rapor için. */
   penaltyKurus: number | null;
   calculationVersion: number;
+  hasItemHistory: boolean;
 };
 
 /** Pencere içindeki (manuel olmayan) sipariş özetleri — tarih tipi ne olursa olsun. */
@@ -108,8 +110,12 @@ async function readSnapshots(windowStart: Date): Promise<SnapshotRow[]> {
   const rows = await prisma.$queryRawUnsafe<Array<Record<string, unknown>>>(
     `SELECT "platform","externalOrderId","orderedAt","revenueKurus","profitKurus","profitPartial",
             "statusKind","currency","outputVatKurus","inputVatCreditKurus","calculationVersion",
-            "returnLossKurus","returnLossVatKurus","penaltyKurus"
-       FROM "OrderFinanceSnapshot"
+            "returnLossKurus","returnLossVatKurus","penaltyKurus",
+            EXISTS (
+              SELECT 1 FROM "OrderItemSnapshot" i
+               WHERE i."platform" = s."platform" AND i."externalOrderId" = s."externalOrderId"
+            ) AS "hasItems"
+       FROM "OrderFinanceSnapshot" s
       WHERE "platform" <> 'manual'
         AND ${dbEpochMs("orderedAt")} >= ?`,
     windowStart.getTime()
@@ -134,6 +140,7 @@ async function readSnapshots(windowStart: Date): Promise<SnapshotRow[]> {
       returnLossVatKurus: toNullableInt(row.returnLossVatKurus),
       penaltyKurus: toNullableInt(row.penaltyKurus),
       calculationVersion: toInt(row.calculationVersion),
+      hasItemHistory: toInt(row.hasItems) === 1,
     });
   }
   return snapshots;
@@ -172,6 +179,12 @@ export async function GET(req: NextRequest) {
     );
   }
 
+  // Raporun ilk yanıtı da güncel olmalı. Süre dolunca eski gövdeyi sunmadan
+  // hesabı bekle. Yenile komutu süreyi de atlar, eşzamanlı istekler hesabı paylaşır.
+  const tazeZorla = req.nextUrl.searchParams.get("fresh") === "1";
+  const rapor = <T>(key: string, ttl: number, compute: () => Promise<T>) =>
+    swr(key, ttl, compute, { tazeZorla, bayatSiniriMs: ttl - 1 });
+
   /**
    * Teorik ürün kârlılığı AYRI bir bölüm olarak istenir.
    *
@@ -186,10 +199,10 @@ export async function GET(req: NextRequest) {
   if (req.nextUrl.searchParams.get("section") === "profitability") {
     try {
       await ensureRuntimeSchema();
-      const data = await swr("products:profitability:v2", 2 * 60_000, () =>
+      const data = await rapor("products:profitability:v2", 2 * 60_000, () =>
         readProductProfitability()
       );
-      return NextResponse.json(data, { headers: { "Cache-Control": "no-store" } });
+      return warmupResponse(req) ?? NextResponse.json(data, { headers: { "Cache-Control": "no-store" } });
     } catch (error) {
       return jsonError(error);
     }
@@ -207,7 +220,7 @@ export async function GET(req: NextRequest) {
     }
     try {
       await ensureRuntimeSchema();
-      const data = await swr(`finance-monthly:dokum:v1:${month}`, 5 * 60_000, () => karDokumuOku(month));
+      const data = await rapor(`finance-monthly:dokum:v1:${month}`, 5 * 60_000, () => karDokumuOku(month));
       return NextResponse.json(data, { headers: { "Cache-Control": "no-store" } });
     } catch (error) {
       return jsonError(error);
@@ -218,31 +231,23 @@ export async function GET(req: NextRequest) {
   const monthCount = Number.isFinite(requested)
     ? Math.max(1, Math.min(24, Math.trunc(requested)))
     : 12;
-  // v6: Tarih tipi karışıklığı yüzünden siparişlerin çoğu hiç okunmuyordu; artık hepsi okunuyor.
-  // Sürüm artmazsa güncelleme sonrası diskteki ESKİ (eksik) yanıt 30 güne kadar taze sayılır ve
-  // kullanıcı düzelmiş rakamı göremezdi.
-  //
-  // try/catch neden ŞART: bu uç eskiden sarmalanmamıştı ve hata olunca Next GÖVDESİZ bir 500
-  // döndürüyordu. Raporlar "veri alınamadı" yazıyor, sebep ise hiçbir yere yazılmıyordu —
-  // teşhis için uygulamayı çalışır hâlde tek tek uç yoklamak gerekti. Diğer uçların hepsi
-  // `jsonError` kullanıyor; bu da artık kullanıyor.
-  //
-  // v7: KDV özeti yanıttan çıkarıldı (arayüzde kart yok), ürün bazlı satış özeti ve gerçek
-  // komisyon sayıları eklendi. Anahtar artmazsa diskteki ESKİ gövde 30 güne kadar taze sayılır
-  // ve yeni alanlar hiç görünmezdi.
+  // Gövde biçimi veya hesaplama değişirse anahtarın sürümünü artır.
+  // v6: Tarih tipi karışıklığı yüzünden okunmayan siparişler düzeltildi.
+  // v7: KDV özeti çıkarıldı, ürün satış özeti ve gerçek komisyon sayıları eklendi.
   // v8: "kâr hesabı tam değil" uyarısının sebepleri (maliyetsiz ürünler, bağlanmamış satışlar).
   // v9: geçen ayın bugüne kadarki kısmı (adil kıyas) + haftalık görünüm.
   // v10: ay başına ceza ve kategori bazında gider, ay ay ürün listeleri, gider kategori renkleri.
   try {
-    const data = await swr(
-      `finance-monthly:v10:${monthCount}`,
+    const data = await rapor(
+      // Ay değişince 60 saniyesi dolmamış olsa bile önceki pencereyi kullanma.
+      `finance-monthly:v10:${monthCount}:${monthKey(new Date())}`,
       60_000,
       () => computeMonthlyFinance(monthCount)
     );
     // Kaynak sağlığı ÖNBELLEĞİN DIŞINDA okunur: 60 saniyelik bayat bir "her şey yolunda"
     // damgası, tam o sırada yanıt vermemiş bir pazaryerini gizlerdi. Okuma diskten/RAM'den
     // yapılır — ne veritabanı ne ağ maliyeti var.
-    return NextResponse.json(
+    return warmupResponse(req) ?? NextResponse.json(
       { ...data, sources: readFinanceSourceHealth() },
       { headers: { "Cache-Control": "no-store" } }
     );
@@ -329,6 +334,7 @@ async function computeMonthlyFinance(monthCount: number) {
     lastCommissionSync,
     snapshotBounds,
     firstManualOrder,
+    expenseCategories,
     itemRows,
   ] = await Promise.all([
     // Yalnız gösterilen ay aralığı okunur (satır sayısı sabit kalır); dışarıdaki satırlar
@@ -348,11 +354,7 @@ async function computeMonthlyFinance(monthCount: number) {
         currency: true,
       },
     }),
-    remotePrisma.actualExpense.findMany({
-      where: { paidAt: { gte: windowStart } },
-      // vatRate: KDV oranı girilmiş giderde net kârdan KDV hariç tutar düşer (boş = eskisi gibi).
-      select: { paidAt: true, amountKurus: true, category: true, vatRate: true },
-    }),
+    readFinanceExpenses(windowStart, now),
     // Başlıktaki sayı "indirilen komisyon KAYDI" değil, "gerçek komisyonla HESAPLANMIŞ sipariş"
     // olmalı — ikisi aynı değil (canlı: 193 kayıt, 101 uygulanmış sipariş). Gerekçe ve ölçüm:
     // `src/lib/finance-report-meta.ts`.
@@ -372,6 +374,10 @@ async function computeMonthlyFinance(monthCount: number) {
       orderBy: { orderedAt: "asc" },
       select: { orderedAt: true },
     }),
+    // Renkler ürün bilgilerini ya da aylık hesaplamayı beklemez.
+    prisma.expenseCategory
+      .findMany({ select: { name: true, color: true }, orderBy: { sortOrder: "asc" } })
+      .catch(() => [] as Array<{ name: string; color: string | null }>),
     // Ürün bazlı satış geçmişi. Aylık pencerenin tamamı okunur (birkaç yüz satır); "en çok
     // satanlar" penceresi bunun içinden ayrılır, ikinci bir sorgu gerekmez.
     prisma.$queryRawUnsafe<Array<Record<string, unknown>>>(
@@ -380,15 +386,10 @@ async function computeMonthlyFinance(monthCount: number) {
     ),
   ]);
 
-  // Eski hesap sürümüyle yazılmış siparişler ay ay sayılır: kullanıcı hangi ayın yeniden
-  // hesaplanması gerektiğini görebilsin. İptal/yabancı para satırları da sayılır — onlar da
-  // yeniden hesap kapsamındadır.
-  const outdatedByMonth = new Map<string, number>();
-  for (const snapshot of snapshots) {
-    if (!isFinanceSnapshotOutdated(snapshot.calculationVersion)) continue;
-    const key = monthKey(snapshot.orderedAt, FINANCE_TIME_ZONE);
-    outdatedByMonth.set(key, (outdatedByMonth.get(key) ?? 0) + 1);
-  }
+  // Aynı siparişleri ikinci kez okuma. Kalem varlığını bileşik dizinden kontrol et:
+  // kalem tarihi pencerenin dışında olsa da sipariş yeniden hesaplanabilir.
+  const recalcReadiness = summarizeRecalcReadiness(snapshots, FINANCE_TIME_ZONE);
+  const outdatedByMonth = new Map(recalcReadiness.months.map(m => [m.month, m.outdatedOrders]));
 
   // KDV özeti hesaplanır ama YANITA KONMAZ: Raporlar'da KDV kartı yok (kullanıcı istemedi) ve
   // gönderilen bölüm sayfada bir kez bile okunmuyordu. Kayıtlı `outputVatKurus` /
@@ -518,10 +519,7 @@ async function computeMonthlyFinance(monthCount: number) {
     }),
   };
 
-  // Gider kategorilerinin renkleri (Gider Ödemeleri ekranında seçilen) — grafik aynı rengi kullansın.
-  const expenseCategories = await prisma.expenseCategory
-    .findMany({ select: { name: true, color: true }, orderBy: { sortOrder: "asc" } })
-    .catch(() => [] as Array<{ name: string; color: string | null }>);
+
 
   // "Kâr hesabı tam değil" uyarısının SEBEPLERİ: hangi ürüne maliyet girilmeli, hangi satış ürüne
   // bağlanmalı. Okuma yalnız eksik sipariş varsa yapılır; düşerse uyarı sayıyla yetinir.
@@ -537,13 +535,6 @@ async function computeMonthlyFinance(monthCount: number) {
           return null;
         })
       : null;
-
-  // Tek sorgu (OrderFinanceSnapshot LEFT JOIN DISTINCT OrderItemSnapshot). Pencere aynı
-  // tutulur ki sayfadaki toplam ile ay kartlarındaki sayılar aynı kümeden gelsin.
-  const recalcReadiness = await readFinanceRecalcReadiness({
-    since: windowStart,
-    timeZone: FINANCE_TIME_ZONE,
-  });
 
   return {
     currency: "TRY",

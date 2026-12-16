@@ -162,6 +162,8 @@ export interface BekleyenAtlama {
 }
 
 export interface AtlamaDurumu {
+  /** Canlı seçimde son parçayı, komut beklerken dışarıdan gelen atlamalara karşı da koru. */
+  tumIdler?: number[];
   /** Hangi işe ait (subtask_name). İş değişince her şey sıfırlanır. */
   is: string | null;
   /** İstenen ama henüz yazıcıya gitmemiş / onaylanmamış atlamalar. */
@@ -189,6 +191,7 @@ export function yeniAtlamaDurumu(): AtlamaDurumu {
 }
 
 function sifirla(d: AtlamaDurumu): void {
+  d.tumIdler = undefined;
   d.bekleyen.clear();
   d.calismaBasi = null;
   d.gonderimler.clear();
@@ -232,9 +235,18 @@ export function atlamaRaporuIsle(d: AtlamaDurumu, r: AtlamaRaporu, simdi: number
     if (d.is !== null) sifirla(d);
     d.is = r.is;
   }
+  if (!r.is) {
+    d.calismaBasi = null;
+    return null;
+  }
 
   // 1) Bekleyen atlama: yazıcı kabul ettiyse (s_obj'da) bekleyenden düş → denetime geçer.
   for (const id of [...d.bekleyen.keys()]) if (r.sObj.includes(id)) d.bekleyen.delete(id);
+  if (d.bekleyen.size && d.tumIdler && !d.tumIdler.some(id => !d.bekleyen.has(id) && !r.sObj.includes(id))) {
+    // Başka istemciden gelen iptal kalan parçayı değiştirdi. Yeni komut gönderme.
+    for (const id of d.bekleyen.keys()) d.atlanmayan.add(id);
+    d.bekleyen.clear();
+  }
   if (r.yazdiriyor) {
     if (d.calismaBasi == null) d.calismaBasi = simdi;
   } else {
@@ -297,6 +309,12 @@ export function atlamaBeklet(d: AtlamaDurumu, is: string | null, ids: number[], 
 
 /** Komut yazıcıya gitti — yanıtı bu sıra numarasıyla eşlenecek. */
 export function atlamaGonderildi(d: AtlamaDurumu, sira: string, ids: number[]): void {
+  // Yeniden denemeden sonra ilk denemenin geç gelen yanıtı yeni sonucu ezmesin.
+  for (const [eski, liste] of d.gonderimler) {
+    const kalan = liste.filter(id => !ids.includes(id));
+    if (!kalan.length) d.gonderimler.delete(eski);
+    else if (kalan.length < liste.length) d.gonderimler.set(eski, kalan);
+  }
   d.gonderimler.set(sira, ids);
   // Yanıtsız kalan eski kayıtlar birikmesin (yazıcı her komuta yanıt vermeyebilir).
   if (d.gonderimler.size > 20) d.gonderimler.delete(d.gonderimler.keys().next().value!);
@@ -312,7 +330,7 @@ export function atlamaYaniti(d: AtlamaDurumu, sira: string, basarili: boolean): 
   d.gonderimler.delete(sira);
   if (basarili) return;
   for (const id of ids) {
-    d.bekleyen.delete(id);
+    if (!d.bekleyen.delete(id)) continue;
     d.atlanmayan.add(id);
   }
 }

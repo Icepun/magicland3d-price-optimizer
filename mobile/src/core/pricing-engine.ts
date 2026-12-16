@@ -14,23 +14,17 @@ import type {
 export function calculateExpenses(
   rules: ExpenseRuleInput[],
   salePrice: number,
-  categoryName: string
+  categoryName: string,
+  orderTotal = salePrice
 ): { fixed: number; variable: number; applied: AppliedExpenseRule[] } {
-  const applicable = rules.filter((r) => {
-    if (!r.isActive) return false;
-    if (salePrice < r.minPrice || salePrice > r.maxPrice) return false;
-    // Kategori eşleşmesi ortak kaynaktan (core/category). Burada düz toLowerCase()
-    // kullanılıyordu: Türkçe'nin büyük I'sı "i"ye dönüştüğü için "Işıklı Dekor"
-    // kategorisinde komisyon/kargo kuralı uygulanıp GİDER kuralı sessizce atlanıyordu.
-    if (!categoryMatches(r.categoryName, categoryName)) return false;
-    return true;
-  });
-
   let fixed = 0;
   let variable = 0;
   const applied: AppliedExpenseRule[] = [];
 
-  for (const rule of applicable) {
+  for (const rule of rules) {
+    const price = rule.type === "percentage" ? salePrice : orderTotal;
+    if (!rule.isActive || price < rule.minPrice || price > rule.maxPrice) continue;
+    if (!categoryMatches(rule.categoryName, categoryName)) continue;
     let amount = 0;
     if (rule.type === "fixed" || rule.type === "per_order") {
       amount = rule.value;
@@ -136,11 +130,13 @@ export function simulatePrice(input: SimulationInput): SimulationResult {
 
   // Min sipariş adedi (Trendyol bareni). >1 ise hesap N adetlik SİPARİŞ üzerinden yapılır.
   const qty = Math.max(1, Math.round(minOrderQty || 1));
-  const normalizedDesi = Number.isFinite(desi) && desi > 0 ? desi : 1;
+  const normalizedDesi = Number.isFinite(desi) && desi >= 0 ? desi : 1;
 
   // Etkili fiyat (kampanya indirimi sonrası).
   const discountMultiplier = 1 - (discountBuffer || 0) / 100;
   const effectiveSalePrice = salePrice * discountMultiplier;
+  // Örn. 3 × 33,33 → 99,99. İndirimden kalan kesirli kuruşları koru.
+  const orderTotal = Math.round(effectiveSalePrice * qty * 1e8) / 1e8;
 
   // KDV ayrıştırması — etkili fiyattan. Satışın oranı ayrı verilebilir (mikro ihracat = 0);
   // girdilerin indirilecek KDV'si aşağıda yine `vatRate` ile hesaplanır.
@@ -176,7 +172,7 @@ export function simulatePrice(input: SimulationInput): SimulationResult {
     cargoCostOverride === undefined && input.kargoTarifesi
       ? kargoTahmini(
           input.kargoTarifesi.platform,
-          effectiveSalePrice * qty,
+          orderTotal,
           normalizedDesi * qty, // N adetlik sipariş tek pakette → birleşik desi
           simulationDate,
           input.kargoTarifesi
@@ -191,7 +187,7 @@ export function simulatePrice(input: SimulationInput): SimulationResult {
   } else {
     appliedCargoRule = findCargoRule(
       cargoRules,
-      effectiveSalePrice,
+      orderTotal,
       categoryName,
       // N adetlik sipariş tek pakette → birleşik desiyle barem; sipariş kârıyla AYNI yuvarlama.
       baremDesisi(normalizedDesi * qty),
@@ -208,7 +204,7 @@ export function simulatePrice(input: SimulationInput): SimulationResult {
     fixed: kuralSabitGideri,
     variable: kuralDegiskenGideri,
     applied: appliedExpenseRules,
-  } = calculateExpenses(expenseRules, effectiveSalePrice, categoryName);
+  } = calculateExpenses(expenseRules, effectiveSalePrice, categoryName, orderTotal);
   // Sabit bedel pazaryerine özel bilgiyle verildiyse kuralın yerine geçer (0 = bu ilanda kesilmiyor).
   const fixedExpenses =
     typeof input.fixedExpenseOverride === "number" && Number.isFinite(input.fixedExpenseOverride)

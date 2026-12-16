@@ -410,6 +410,15 @@ table thead th,
    kalan öğeler) çalışmaya devam etsin, ama hareket görünmesin. Tamamen kapatmak
    bu öğeleri opacity:0'da dondurup ekranı boş bırakırdı.
    ============================================= */
+/* Tepsi ve ekran kilidinde sürekli dönen efektleri durdur. Pencere kapatma
+   gibi animationend bekleyen tek seferlik geçişler tamamlanabilsin. */
+html[data-hub-gizli] :is(
+  [class*="animate-spin"], [class*="animate-pulse"], [class*="animate-ping"],
+  [class*="animate-bounce"], [class*="_infinite"], [style*="infinite"]
+) {
+  animation-play-state: paused !important;
+}
+
 @media (prefers-reduced-motion: reduce) {
   *,
   *::before,

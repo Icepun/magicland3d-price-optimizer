@@ -96,27 +96,26 @@ async function gonder(requests: unknown[]): Promise<HranaResult[]> {
   // (pull-to-refresh spinner'ı kilitleniyordu). react-query retry:1 kısa denemeyle telafi eder.
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), 12_000);
-  let res: Response;
   try {
-    res = await fetch(`${URL}/v2/pipeline`, {
+    const res = await fetch(`${URL}/v2/pipeline`, {
       method: "POST",
       headers: {
         Authorization: `Bearer ${TOKEN}`,
         "Content-Type": "application/json",
       },
-      body: JSON.stringify({ requests: [...requests, { type: "close" }] }), // Hrana v2: stmt'siz kapatma
+      body: JSON.stringify({ requests: [...requests, { type: "close" }] }),
       signal: ctrl.signal,
     });
+    // Başlıkların gelmesi yanıtın tamamlandığı anlamına gelmez.
+    if (!res.ok) throw new Error(`Turso HTTP ${res.status}: ${await res.text().catch(() => "")}`);
+    const json = (await res.json()) as { results?: HranaResult[] };
+    if (!Array.isArray(json?.results)) throw new Error("Turso: eksik yanıt.");
+    return json.results;
   } catch (e) {
     throw ctrl.signal.aborted ? new Error("Turso zaman aşımı (12sn) — bağlantıyı kontrol et") : e;
   } finally {
     clearTimeout(timer);
   }
-  if (!res.ok) {
-    throw new Error(`Turso HTTP ${res.status}: ${await res.text().catch(() => "")}`);
-  }
-  const json = (await res.json()) as { results: HranaResult[] };
-  return json.results;
 }
 
 function sonuca(r: HranaStmtResult): ExecuteResult {
@@ -142,6 +141,7 @@ async function pipeline(stmts: Stmt[]): Promise<ExecuteResult[]> {
     if (r.response.type !== "execute") continue;
     out.push(sonuca(r.response.result));
   }
+  if (out.length !== stmts.length) throw new Error("Turso: eksik sorgu sonucu.");
   return out;
 }
 
@@ -195,7 +195,11 @@ export async function writeBatch(stmts: Stmt[]): Promise<ExecuteResult[]> {
     if (hatalar[i]) throw new Error(`Turso SQL: ${hatalar[i]!.message}`);
   }
   if (!cikti[n + 1]) throw new Error("Kayıt tamamlanamadı, değişiklik geri alındı.");
-  return cikti.slice(1, n + 1).map((x) => sonuca(x ?? { cols: [], rows: [] }));
+  return stmts.map((_, i) => {
+    const adim = cikti[i + 1];
+    if (!adim) throw new Error("Turso: eksik kayıt yanıtı. Tekrar denemeden önce kaydı kontrol et.");
+    return sonuca(adim);
+  });
 }
 
 /** Sadece satırları döndüren kısayol. */

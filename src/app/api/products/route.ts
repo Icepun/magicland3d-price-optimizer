@@ -1,6 +1,7 @@
 import { bustProductCaches } from "@/lib/cache-busting";
 import { vatRateOf } from "@/core/vat";
 import { NextRequest, NextResponse } from "next/server";
+import { catalogResponse } from "@/lib/catalog-response";
 import { prisma } from "@/lib/prisma";
 import { findCommissionRule } from "@/core/commission-calculator";
 import { withProductCommissionRule, resolveListingCommissionOverride } from "@/core/product-commission";
@@ -8,14 +9,17 @@ import { filterCargoRulesByPlatform, filterRulesByPlatform } from "@/core/cargo-
 import { simulatePrice, trendyolMinQty } from "@/core/pricing-engine";
 import { packagingScopeInput, resolveProductCost } from "@/core/product-cost";
 import { filamentFiyatlariOku } from "@/lib/filament-fiyatlari";
-import { toplamFilamentGrami } from "@/core/filament-karisimi";
-import { collectRulePriceBreakpoints } from "@/core/price-target";
+import { ekFilamentleriOku, toplamFilamentGrami } from "@/core/filament-karisimi";
+import { maliyetAlanlari } from "@/core/cost-snapshot";
+import { simulationPriceBreakpoints } from "@/core/price-target";
 import {
   chooseThresholdHint,
   perUnitRatio,
   thresholdCandidatePrices,
 } from "@/lib/product-metrics";
 import { ensureRuntimeSchema } from "@/lib/runtime-schema";
+import { productListKey } from "@/lib/product-list-key";
+import { warmupResponse } from "@/lib/route-warmup";
 import { swr, swrKayitZamani } from "@/lib/route-cache";
 import { komisyonBilinmiyor } from "@/lib/komisyon-bilinmiyor";
 import { adRateFor, adRateSnapshot } from "@/lib/ad-rate";
@@ -30,7 +34,7 @@ const CreateProductSchema = z.object({
   currentSalePrice: z.number().positive(),
   listPrice: z.number().positive().optional(),
   stock: z.number().int().min(0).default(0),
-  desi: z.number().positive().optional(),
+  desi: z.number().min(0).optional(),
   weight: z.number().positive().optional(),
   isActive: z.boolean().default(true),
 });
@@ -62,33 +66,29 @@ interface PriceThresholdSummary {
 // yazar ve nedenini kimse göremez. jsonError hatayı okunur bir gövdeye çevirir.
 export async function GET(req: NextRequest) {
   try {
-    const url = new URL(req.url);
-    const cacheable =
-      !url.searchParams.has("ids") &&
-      !url.searchParams.has("search") &&
-      !url.searchParams.has("lite") &&
-      // Ayar ÖNİZLEMESİ (Maliyet & Paketleme → "Etkiyi gör") hiçbir önbelleğe girmez.
-      !url.searchParams.has("ayarOnizleme");
-
-    // v3: komisyonu bilinmeyen ilanda kâr yok (null) — eski disk kopyası şişkin kârı göstermesin.
-    // v4: reklam payı düşülüyor — reklamsız hesaplanmış eski disk kopyası kullanılmasın.
-    const anahtar = `products:v5:${url.searchParams.toString()}`;
+    const params = new URL(req.url).searchParams;
+    const anahtar = productListKey(params);
+    const tazeZorla = params.get("fresh") === "1";
     const TTL = 2 * 60_000;
     // Gövdenin HESAPLANDIĞI an: istemcinin stok tazelemesi buradan devam eder. Önbellekte kayıt
     // varsa swr onu döndürür (bayat olsa da) → an kaydınki; yoksa şimdi hesaplanır.
     let zaman = Date.now();
     let data: Awaited<ReturnType<typeof computeProducts>>;
-    if (cacheable) {
-      const onceki = swrKayitZamani(anahtar);
-      data = await swr(anahtar, TTL, () => computeProducts(req.url));
+    if (anahtar !== null) {
+      const onceki = tazeZorla ? null : swrKayitZamani(anahtar);
+      data = await swr(anahtar, TTL, () => computeProducts(req.url), { tazeZorla });
+      const warmed = warmupResponse(req);
+      if (warmed) return warmed;
       if (onceki != null) zaman = onceki;
     } else {
       data = await computeProducts(req.url);
     }
-    const res = NextResponse.json(data);
+    const res = anahtar === null ? NextResponse.json(data) : catalogResponse(req, data);
     res.headers.set("x-liste-zamani", String(zaman));
     // Bayat gövde (arkada tazeleniyor) → istemci kısa süre sonra bir kez daha çeker.
     if (Date.now() - zaman > TTL) res.headers.set("x-liste-bayat", "1");
+    // 304 yanıtında gönderilmeyen eski başlık tarayıcıda kalır.
+    else if (res.status === 304) res.headers.set("x-liste-bayat", "0");
     return res;
   } catch (error) {
     return jsonError(error);
@@ -197,12 +197,28 @@ async function computeProducts(urlString: string) {
     return lite;
   }
 
-  const [products, commissionRules, cargoRules, expenseRules, settings] =
+  // İlişkileri almadan önce SQL'de daralt. Aramanın OR koşulu ve tekil güncellemenin
+  // filtreden bağımsız kapsamı korunur. Lite sorgusu yukarıda ayrı çalışıyor.
+  const ilanKosulu = platformFilter ? { isActive: true, platform: platformFilter } : { isActive: true };
+  if (!idList) {
+    if (filter === "missing-desi") where.AND = [{ OR: [{ desi: null }, { desi: { lt: 0 } }] }];
+    if (filter === "out-of-stock") where.madeToOrder = false;
+    if (platformFilter) where.listings = { some: ilanKosulu };
+  }
+
+  const [products, commissionRules, cargoRules, expenseRules, settings, reklamAni] =
     await Promise.all([
       prisma.product.findMany({
         where,
-        include: {
-          cost: { include: { filamentType: { select: { costPerGram: true } } } },
+        select: {
+          id: true, barcode: true, sku: true, name: true, alias: true, categoryName: true,
+          currentSalePrice: true, listPrice: true, stock: true, desi: true, imageUrl: true,
+          imageManual: true, isActive: true, hidden: true, madeToOrder: true, source: true,
+          variantGroupId: true, variantLabel: true, commissionRate: true,
+          cost: { select: {
+            ...maliyetAlanlari, totalCost: true, packagingCost: true,
+            filamentType: { select: { costPerGram: true } },
+          } },
           // Yalnız AKTİF listing'ler: satışı durmuş (pasif) bir listing için kâr/marj
           // hesaplanmaz. Panel (dashboard route) ve mobil zaten böyle davranıyordu; Ürünler
           // ekranı tek istisnaydı → aynı ürün iki yüzeyde farklı kâr gösteriyordu.
@@ -210,7 +226,7 @@ async function computeProducts(urlString: string) {
           // ürün sonradan pasifleşse de "eşleşmedi"ye düşmemeli.
           // Yanıta konmayan bu kayıtlardan yalnız kâr hesabının kullandığı alanlar okunur.
           listings: {
-            where: { isActive: true },
+            where: ilanKosulu,
             select: {
               id: true,
               platform: true,
@@ -245,14 +261,23 @@ async function computeProducts(urlString: string) {
       }),
       prisma.cargoRule.findMany({ where: { isActive: true } }),
       prisma.expenseRule.findMany({ where: { isActive: true } }),
-      prisma.appSetting.findMany(),
+      prisma.appSetting.findMany({ select: { key: true, value: true } }),
+      adRateSnapshot().catch(() => null),
     ]);
 
-  const filamentFiyatlari = await filamentFiyatlariOku();
-  // REKLAM PAYI — ürün detayı ve telefonla AYNI: bugünün yürürlükteki bütçesinin oranı. Eksikken
-  // reklam bütçesi girildiği gün liste/Panel/Raporlar detaydan yüksek kâr gösterirdi (denetim,
-  // 23 Kas 2026). Oran okunamazsa 0 (bütçe yokken de 0) — önbellekli, ek sorgu yok gibi.
-  const reklamAni = await adRateSnapshot().catch(() => null);
+  // Prisma ana filamentlerin fiyatlarını zaten getirdi. Ayrı okuma yalnız bunların
+  // arasında bulunmayan bir ek filament varsa gerekir.
+  let filamentFiyatlari = new Map<string, number>();
+  for (const { cost } of products) {
+    if (cost?.filamentTypeId && cost.filamentType) {
+      filamentFiyatlari.set(cost.filamentTypeId, cost.filamentType.costPerGram);
+    }
+  }
+  if (products.some(({ cost }) => cost?.ekFilamentlerJson &&
+      ekFilamentleriOku(cost.ekFilamentlerJson).some(ek => !filamentFiyatlari.has(ek.filamentTypeId)))) {
+    const ekFiyatlar = await filamentFiyatlariOku();
+    if (ekFiyatlar.size) filamentFiyatlari = ekFiyatlar;
+  }
   const reklamOrani = (platform: string) => (reklamAni ? adRateFor(reklamAni, platform, null) : 0);
   const settingsMap = Object.fromEntries(
     settings.map((s) => [s.key, s.value])
@@ -263,44 +288,23 @@ async function computeProducts(urlString: string) {
   Object.assign(settingsMap, ayarOnizlemesiOku(searchParams.get("ayarOnizleme")));
   const vatRate = vatRateOf(settingsMap);
 
-  /**
-   * KÂRA BAKMADAN karar verilebilen görünümler ÖNCE süzülür.
-   *
-   * "Maliyet Eksik", "Desi Eksik", "Stoğu Bitenler" ve platform daraltması üyeliği yalnız ürünün
-   * kendi alanlarından belli olur. Süzgeç aşağıdaki kâr simülasyonundan SONRA çalıştığı için,
-   * bu sekmeler tüm katalogun kârını (ürün başına 1–3 fiyat simülasyonu + eşik taraması)
-   * hesaplayıp sonucun neredeyse tamamını çöpe atıyordu. Sıra değişti; hesap DEĞİŞMEDİ —
-   * listede kalan ürünler aynı ürünler, rakamları aynı rakamlar.
-   */
-  let candidates = products;
-  if (!idList) {
-    if (filter === "missing-desi") {
-      candidates = candidates.filter((p) => p.desi == null || p.desi < 0);
-    } else if (filter === "missing-cost") {
-      candidates = candidates.filter(
-        (p) =>
-          !(
-            resolveProductCost(p.cost, settingsMap, p.cost?.filamentType?.costPerGram ?? 0, filamentFiyatlari)
-              ?.productionCostKnown ?? false
-          )
-      );
-    } else if (filter === "out-of-stock") {
-      // "Sipariş üzerine üretilir" ürünler stok takip etmez → 0 sayılmaz.
-      candidates = candidates.filter((p) => p.stock === 0 && !p.madeToOrder);
+  // Filtreleme ve ortak eşik hesabı aynı istek içinde platform başına bir kez yeterli.
+  type Girdiler = Parameters<typeof simulatePrice>[0];
+  type Kurallar = Pick<Girdiler, "cargoRules" | "expenseRules"> & { esikler?: number[] };
+  const platformlar = new Map<string, Kurallar>();
+  function kurallar(platform: string) {
+    let sonuc = platformlar.get(platform);
+    if (!sonuc) {
+      sonuc = {
+        cargoRules: filterCargoRulesByPlatform(cargoRules as Girdiler["cargoRules"], platform),
+        expenseRules: filterRulesByPlatform(expenseRules as Girdiler["expenseRules"], platform),
+      };
+      platformlar.set(platform, sonuc);
     }
-    // Platform daraltması: ilanı olmayan ürün nasılsa listeden düşecekti.
-    if (platformFilter) {
-      candidates = candidates.filter((p) => p.listings.some((l) => l.platform === platformFilter));
-    }
+    return sonuc;
   }
 
-  const productsWithProfit = candidates.map((product) => {
-    const productRules = withProductCommissionRule(product, commissionRules);
-    const rule = findCommissionRule(
-      productRules,
-      product.currentSalePrice,
-      product.categoryName
-    );
+  const productsWithProfit = products.map((product) => {
 
     // Maliyeti güncel ayarlardan yeniden hesapla (zam otomatik yansır)
     const resolved = resolveProductCost(
@@ -309,6 +313,9 @@ async function computeProducts(urlString: string) {
       product.cost?.filamentType?.costPerGram ?? 0,
       filamentFiyatlari
     );
+    if (!idList && filter === "missing-cost" && resolved?.productionCostKnown) return null;
+    const productRules = withProductCommissionRule(product, commissionRules);
+    const rule = findCommissionRule(productRules, product.currentSalePrice, product.categoryName);
     const productCost = resolved?.productionCost ?? 0;
     const packagingCost = resolved?.packagingCost ?? 0;
     // Paketleme her ürüne otomatik eklendiği için totalCost asla 0 olmuyor → bilinirlik
@@ -333,14 +340,8 @@ async function computeProducts(urlString: string) {
         categoryName: product.categoryName,
         desi: product.desi ?? 1,
         commissionRules: productRules,
-        cargoRules: filterCargoRulesByPlatform(
-          cargoRules as Parameters<typeof simulatePrice>[0]["cargoRules"],
-          platform
-        ),
-        expenseRules: filterRulesByPlatform(
-          expenseRules as Parameters<typeof simulatePrice>[0]["expenseRules"],
-          platform
-        ),
+        cargoRules: kurallar(platform).cargoRules,
+        expenseRules: kurallar(platform).expenseRules,
         vatRate,
         ...resolveListingCommissionOverride(
           {
@@ -360,7 +361,6 @@ async function computeProducts(urlString: string) {
 
     // Her listing için ayrı kâr hesabı (platform-specific override'lar dahil)
     const platformSummaries: PlatformSummary[] = product.listings
-      .filter((l) => !platformFilter || l.platform === platformFilter)
       .map((listing) => {
         if (!hasCost) {
           return {
@@ -384,14 +384,8 @@ async function computeProducts(urlString: string) {
           categoryName: product.categoryName,
           desi: product.desi ?? 1,
           commissionRules: productRules,
-          cargoRules: filterCargoRulesByPlatform(
-            cargoRules as Parameters<typeof simulatePrice>[0]["cargoRules"],
-            listing.platform
-          ),
-          expenseRules: filterRulesByPlatform(
-            expenseRules as Parameters<typeof simulatePrice>[0]["expenseRules"],
-            listing.platform
-          ),
+          cargoRules: kurallar(listing.platform).cargoRules,
+          expenseRules: kurallar(listing.platform).expenseRules,
           vatRate,
           ...resolveListingCommissionOverride(listing, settingsMap),
           // Shopify sepet min 150₺ → <150₺ ürün tek başına satılamaz, kargo paylaşılır → katma (0).
@@ -486,14 +480,8 @@ async function computeProducts(urlString: string) {
           categoryName: product.categoryName,
           desi: product.desi ?? 1,
           commissionRules: productRules,
-          cargoRules: filterCargoRulesByPlatform(
-            cargoRules as Parameters<typeof simulatePrice>[0]["cargoRules"],
-            fallbackPlatform
-          ),
-          expenseRules: filterRulesByPlatform(
-            expenseRules as Parameters<typeof simulatePrice>[0]["expenseRules"],
-            fallbackPlatform
-          ),
+          cargoRules: kurallar(fallbackPlatform).cargoRules,
+          expenseRules: kurallar(fallbackPlatform).expenseRules,
           vatRate,
           ...resolveListingCommissionOverride(
             {
@@ -532,10 +520,10 @@ async function computeProducts(urlString: string) {
       product.cost?.printTimeHours,
       profitBasis?.orderQty ?? 1
     );
+    const toplamGram = product.cost ? toplamFilamentGrami(product.cost) : null;
     const profitPerGram = perUnitRatio(
       currentNetProfit,
-      // Çoklu filamentli üründe ana + ek filamentlerin toplamı.
-      product.cost ? toplamFilamentGrami(product.cost) : null,
+      toplamGram,
       profitBasis?.orderQty ?? 1
     );
 
@@ -545,26 +533,16 @@ async function computeProducts(urlString: string) {
     let priceThreshold: PriceThresholdSummary | null = null;
     if (currentNetProfit != null && profitBasis) {
       const { platform, listing, price, orderQty } = profitBasis;
-      const breakpoints = collectRulePriceBreakpoints(
-        productRules,
-        filterCargoRulesByPlatform(
-          cargoRules as Parameters<typeof simulatePrice>[0]["cargoRules"],
-          platform
-        ),
-        filterRulesByPlatform(
-          expenseRules as Parameters<typeof simulatePrice>[0]["expenseRules"],
-          platform
-        )
-      );
-      // Bantları kurallardan gelmeyen platform eşikleri tamamlar (Fiyat Lab ile aynı liste).
-      if (platform === "trendyol") breakpoints.push(25, 35, 50, 75);
-      if (platform === "shopify") breakpoints.push(150);
-
+      const k = kurallar(platform);
+      const esikHesapla = () => simulationPriceBreakpoints(platform, productRules, k.cargoRules, k.expenseRules);
+      // Ürüne özel komisyon kuralı diğer ürünlerle paylaşılamaz.
+      const breakpoints = productRules === commissionRules ? (k.esikler ??= esikHesapla()) : esikHesapla();
       const candidates = thresholdCandidatePrices(breakpoints, price);
       if (candidates.length > 0) {
         const options = [];
         for (const candidate of candidates) {
           const sim = simulateAtPrice(platform, listing, candidate);
+          if (komisyonBilinmiyor({ platform, commissionRate: listing?.commissionRate }, sim)) continue;
           // Trendyol'da fiyat bandı minimum sipariş adedini de değiştirebiliyor. O durumda iki
           // rakam farklı büyüklükte siparişi anlatır (6 adetlik kâr ↔ 1 adetlik kâr) → kıyaslama
           // yanıltıcı olur, aday elenir.
@@ -581,23 +559,14 @@ async function computeProducts(urlString: string) {
     // YANITA KONMAZ — sunucu bunları kâr hesabı için kullandı, göndermeye gerek yok.
     return {
       ...product,
-      // YALIN payload (H4): client/planner bu alanları KULLANMAZ → yanıttan düşür
-      // (JSON.stringify undefined'ı atar). 312 ürün × birkaç alan = anlamlı boyut tasarrufu.
       listings: undefined,
-      weight: undefined,
-      trendyolId: undefined,
-      productMainId: undefined,
-      commissionSource: undefined,
-      commissionUpdatedAt: undefined,
-      createdAt: undefined,
-      updatedAt: undefined,
       cost: product.cost
         ? {
             totalCost: product.cost.totalCost,
             manualCost: product.cost.manualCost,
             packagingCost: product.cost.packagingCost,
             // Planlayıcı kullanıyor — çoklu filamentte ana + ek filamentlerin toplamı.
-            filamentWeight: toplamFilamentGrami(product.cost) || product.cost.filamentWeight,
+            filamentWeight: toplamGram || product.cost.filamentWeight,
             // Üretim Planı: "süre girilmemiş" ile "kâr bilinmiyor"u ayırır.
             printTimeHours: product.cost.printTimeHours ?? null,
           }
@@ -641,7 +610,7 @@ async function computeProducts(urlString: string) {
       resolvedTotalCost: resolved?.totalCost ?? null,
       platforms: platformSummaries,
     };
-  });
+  }).filter(p => p !== null);
 
   // Kâra BAKARAK karar verilen tek görünüm — bu yüzden hesaptan sonra süzülür.
   // (Diğer süzgeçler yukarıda, simülasyondan ÖNCE uygulandı.)

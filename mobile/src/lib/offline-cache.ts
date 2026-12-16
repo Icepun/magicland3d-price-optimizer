@@ -1,4 +1,4 @@
-import { dehydrate, hydrate, type QueryClient } from "@tanstack/react-query";
+import { dehydrate, hashKey, hydrate, type DehydratedState, type QueryClient } from "@tanstack/react-query";
 import { File, Paths } from "expo-file-system";
 import { Platform } from "react-native";
 
@@ -7,6 +7,7 @@ import {
   jsonGuvenliMi,
   kaliciSorguMu,
   onbellekGecerliMi,
+  tarihGecerliMi,
 } from "@/lib/offline-cache-policy";
 
 /**
@@ -49,7 +50,28 @@ function onbellekDosyasi(): File | null {
 interface KalicilikDosyasi {
   bicim: number;
   yazilma: number;
-  durum: unknown;
+  durum: DehydratedState;
+}
+
+function nesne(v: unknown): v is Record<string, unknown> {
+  return v != null && typeof v === "object" && !Array.isArray(v);
+}
+
+/** Geçerli dosyada da eski, yarım veya başka bir sorguya ait bir kayıt olabilir. */
+function geriAlinabilir(q: DehydratedState["queries"][number], simdi: number): boolean {
+  if (!Array.isArray(q?.queryKey) || !kaliciSorguMu(q.queryKey) ||
+      q.queryHash !== hashKey(q.queryKey) || !tarihGecerliMi(q.state?.dataUpdatedAt, simdi)) return false;
+  const veri = q.state.data;
+  switch (q.queryKey[0]) {
+    case "orders":
+      return nesne(veri) && Array.isArray(veri.errors) && veri.errors.every(e => typeof e === "string")
+        && Array.isArray(veri.orders) && veri.orders.every(o => nesne(o) && Array.isArray(o.items));
+    case "settings": return nesne(veri);
+    case "monthly-finance": return nesne(veri) && Array.isArray(veri.periods);
+    case "notifications": return nesne(veri) && Array.isArray(veri.alerts) && nesne(veri.counts);
+    case "prep-done": return Array.isArray(veri) && veri.every(k => typeof k === "string");
+    default: return Array.isArray(veri) && veri.every(nesne);
+  }
 }
 
 /**
@@ -74,7 +96,17 @@ export function loadOfflineCache(qc: QueryClient): void {
       DOSYA.delete(); // eski biçim ya da bayat → temizle, uygulama boş açılsın
       return;
     }
-    hydrate(qc, dosya.durum);
+    const simdi = Date.now();
+    const queries = dosya.durum.queries.filter(q => geriAlinabilir(q, simdi)).map(q => ({
+      queryKey: q.queryKey,
+      queryHash: q.queryHash,
+      // Son başarılı veri ekranda kalsın. Açılışta canlı kaynaktan yeniden doğrulanana
+      // kadar özellikle finans yazımına girdi olmasın. Eski istek veya hata canlandırılmaz.
+      state: { ...q.state, status: "success" as const, fetchStatus: "idle" as const,
+        error: null, fetchFailureCount: 0, fetchFailureReason: null, fetchMeta: null,
+        isInvalidated: true },
+    }));
+    hydrate(qc, { queries, mutations: [] });
   } catch {
     // Bozuk/yarım yazılmış dosya ya da geri yükleme hatası → at, uygulama boş ama ÇALIŞIR açılsın.
     try {
@@ -85,26 +117,36 @@ export function loadOfflineCache(qc: QueryClient): void {
   }
 }
 
-/** Diske yaz (senkron yazma ~1ms; dosya küçük ve tek seferde değiştirilir). */
-function diskeYaz(qc: QueryClient): void {
+/** İyimser değişiklik sürerken yalnız bellekte tut, önceki dosyayı koru. */
+function diskeYaz(qc: QueryClient): boolean {
   try {
     const DOSYA = onbellekDosyasi(); // kurulum da try içinde — bkz. loadOfflineCache notu
-    if (!DOSYA) return;
+    if (!DOSYA) return true;
+    if (qc.isMutating()) return false;
+    const simdi = Date.now();
     const durum = dehydrate(qc, {
+      shouldDehydrateMutation: () => false,
       shouldDehydrateQuery: (q) =>
         kaliciSorguMu(q.queryKey) &&
-        q.state.status === "success" &&
+        q.state.data !== undefined && tarihGecerliMi(q.state.dataUpdatedAt, simdi) &&
         // İKİNCİ SAVUNMA: `Map`/`Set` sessizce `{}` yazılır ve ancak geri yüklenirken,
         // kullanıcının telefonunda, açılış çökmesi olarak patlar. Zehirli veri diske inmesin.
         jsonGuvenliMi(q.state.data),
     });
-    if (durum.queries.length === 0) return; // yazacak bir şey yok; var olanı silme
-    const govde: KalicilikDosyasi = { bicim: ONBELLEK_BICIMI, yazilma: Date.now(), durum };
+    if (!durum.queries.length) return true;
+    for (const q of durum.queries) {
+      // Başarısız bir tazelemenin hata nesnesi (ağ ayrıntıları dahil) dosyaya gitmesin.
+      q.state = { ...q.state, error: null, fetchFailureReason: null, fetchMeta: null };
+    }
+    const govde: KalicilikDosyasi = { bicim: ONBELLEK_BICIMI, yazilma: simdi, durum };
     DOSYA.write(JSON.stringify(govde));
+    return true;
   } catch {
-    /* disk dolu/izin yok → kalıcılık kapalı kalır, uygulama çalışmaya devam eder */
+    return false; // Disk doluysa bir sonraki değişiklikte yeniden dene.
   }
 }
+
+const bosalticilar = new WeakMap<QueryClient, () => void>();
 
 /**
  * Önbellek değişimlerini izlemeye başla. Dönen fonksiyon aboneliği bitirir.
@@ -112,38 +154,46 @@ function diskeYaz(qc: QueryClient): void {
  */
 export function startOfflineCachePersist(qc: QueryClient): () => void {
   let zamanlayici: ReturnType<typeof setTimeout> | null = null;
-  /**
-   * YALNIZ KALICI VERİ DEĞİŞİNCE (19 Kas 2026 denetimi): abonelik her önbellek olayında
-   * tetikleniyordu — yazıcı (4 sn) ve kamera (1,5 sn) yoklamaları dahil. Yazıcı ekranı açıkken
-   * kalıcı verinin tamamı her 4 sn'de baştan dizgeye çevrilip diske yazılıyordu. Artık yalnız
-   * diske yazılan sorgulardan birinin verisi GERÇEKTEN değiştiğinde (yeni referans) yazılır.
-   */
+  let bekleyen = qc.getQueryCache().getAll().some(q => kaliciSorguMu(q.queryKey) && q.state.data !== undefined);
+  const bosalt = () => {
+    if (zamanlayici) clearTimeout(zamanlayici);
+    zamanlayici = null;
+    if (bekleyen && diskeYaz(qc)) bekleyen = false;
+  };
+  const planla = () => {
+    if (bekleyen && !zamanlayici) zamanlayici = setTimeout(bosalt, YAZMA_ARALIGI_MS);
+  };
+  bosalticilar.set(qc, bosalt);
+  // Anlık yazıcı ve kamera yoklamalarını, ayrıca aynı verinin tekrar bildirimini atla.
   const sonVeri = new Map<string, unknown>();
   const abone = qc.getQueryCache().subscribe((olay) => {
     const q = olay.query;
     if (!kaliciSorguMu(q.queryKey)) return;
     if (olay.type === "updated") {
-      if (q.state.status !== "success") return;
-      if (sonVeri.get(q.queryHash) === q.state.data) return; // içerik aynı (yapısal paylaşım)
+      if (q.state.data === undefined || sonVeri.get(q.queryHash) === q.state.data) return;
       sonVeri.set(q.queryHash, q.state.data);
     } else if (olay.type === "removed") {
       sonVeri.delete(q.queryHash);
     } else {
       return;
     }
-    if (zamanlayici) return;
-    zamanlayici = setTimeout(() => {
-      zamanlayici = null;
-      diskeYaz(qc);
-    }, YAZMA_ARALIGI_MS);
+    bekleyen = true;
+    planla();
+  });
+  const islemiBirak = qc.getMutationCache().subscribe(olay => {
+    if (olay.type === "updated" && !qc.isMutating()) planla();
   });
   return () => {
     if (zamanlayici) clearTimeout(zamanlayici);
+    bosalticilar.delete(qc);
     abone();
+    islemiBirak();
   };
 }
 
 /** Uygulama arka plana giderken hemen yaz — iOS süreci öldürebilir, bekleyen yazma kaybolur. */
 export function flushOfflineCache(qc: QueryClient): void {
-  diskeYaz(qc);
+  const bosalt = bosalticilar.get(qc);
+  if (bosalt) bosalt();
+  else diskeYaz(qc);
 }

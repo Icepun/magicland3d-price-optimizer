@@ -24,7 +24,7 @@ export function satisSayimBasi(nowMs: number, kapsamBaslangicMs: number | null |
  * kalem sayılmaz. Manuel satışlar sipariş kalemleri tablosuna yazılmadığı için satış hızı onları
  * hiç görmüyordu: yalnız elden satılan ürün "satmıyor" sayılıp plana girmiyordu.
  */
-export function manuelKalemAdetleri(itemsJson: string | null | undefined): Array<{ productId: string; quantity: number }> {
+export function manuelKalemAdetleri(itemsJson: string | null | undefined): { productId: string; quantity: number }[] {
   let ham: unknown;
   try {
     ham = JSON.parse(String(itemsJson ?? ""));
@@ -36,7 +36,7 @@ export function manuelKalemAdetleri(itemsJson: string | null | undefined): Array
     : ham && typeof ham === "object" && Array.isArray((ham as { items?: unknown }).items)
       ? ((ham as { items: unknown[] }).items)
       : [];
-  const out: Array<{ productId: string; quantity: number }> = [];
+  const out: { productId: string; quantity: number }[] = [];
   for (const k of kalemler) {
     if (!k || typeof k !== "object") continue;
     const productId = (k as { productId?: unknown }).productId;

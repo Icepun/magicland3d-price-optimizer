@@ -15,6 +15,7 @@
  */
 import { bustCache, bustCaches, swrBayatla } from "@/lib/route-cache";
 import { invalidateOrdersCache } from "@/lib/orders-cache";
+import { warmRoute } from "@/lib/route-warmup";
 import { bayatOnbellegiDusur, BAYAT_ONBELLEK } from "@/core/printers/bayat-onbellek";
 
 /**
@@ -44,12 +45,18 @@ export function bustProductCaches(): void {
  * bile düzeltmiyordu: kullanıcı komisyonu değiştiriyor, Ürün Detayı yeni rakamı gösteriyor ama
  * liste ve Panel eskisinde kalıyordu.
  *
- * order-name-index BİLEREK düşürülmüyor: ürün adları değişmedi, o indeks pahalı ve gereksiz yere
- * yeniden kurulmamalı (bkz. dosya başlığındaki "dar ve amaca özel" kuralı).
+ * Ürün adı, barkod veya ilan kodu değiştiğinde eşleştirme dizinini de yenile.
+ * Salt maliyet, komisyon ve fiyat yazımları dizini korur.
  */
-export function bustProfitInputCaches(): void {
+export function bustProfitInputCaches({
+  inventoryChanged = false, matchKeysChanged = false,
+}: { inventoryChanged?: boolean; matchKeysChanged?: boolean } = {}): void {
   // Kuyruk da düşer: baskı süresi/gramaj maliyet kaydıyla değişiyor (eski süre görünmesin).
-  bustCaches(["products:", "dashboard:", "planner-queue:"]);
+  // Kategori/desiyle beraber stok veya sipariş üzerine üretim de değişmiş olabilir.
+  const prefixes = ["products:", "dashboard:", "planner-queue:"];
+  if (inventoryChanged) prefixes.push("notifications-inventory:");
+  if (matchKeysChanged) prefixes.push("order-name-index:");
+  bustCaches(prefixes);
   invalidateOrdersCache();
   // Düşen Panel ve Ürünler gövdeleri arkada yeniden hesaplanır — kayıttan sonraki ilk ziyaret soğuk
   // hesabı (Panel ~4 sn, Ürünler ~2,6 sn) beklemesin (denetim, 23 Kas 2026).
@@ -80,31 +87,44 @@ export function bustStockCaches(): void {
 
 const YENIDEN_DOLDURULACAK = ["/api/dashboard", "/api/products?filter=active"] as const;
 const DOLDURMA_GECIKMESI_MS = 3_000;
-const dolduruCubugu = ((globalThis as unknown as { __mlhub_stok_doldur?: { t: ReturnType<typeof setTimeout> | null } })
-  .__mlhub_stok_doldur ??= { t: null });
+type Doldurma = { timer?: ReturnType<typeof setTimeout>; running?: boolean; pending?: boolean };
+const doldurma = ((globalThis as unknown as { __mlhub_stok_doldur?: Doldurma })
+  .__mlhub_stok_doldur ??= {} as Doldurma);
 
-/** Düşen ağır gövdeleri arka planda sırayla yeniden hesaplat (açılış ısıtmasıyla aynı yol). */
+/** Yavaş bir tur sürerken yeni stok yazımları yalnız bir takip turu gerektirir. */
+async function doldur(port: string): Promise<void> {
+  if (doldurma.running) {
+    doldurma.pending = true;
+    return;
+  }
+  doldurma.running = true;
+  try {
+    for (const yol of YENIDEN_DOLDURULACAK) {
+      try {
+        if (await warmRoute(port, yol, 60_000) === null) break;
+      } catch {
+        /* doldurma yalnız hızlandırmadır; düşerse ilk ziyaret kendisi hesaplar */
+      }
+    }
+  } finally {
+    doldurma.running = false;
+    if (doldurma.pending && !doldurma.timer) {
+      doldurma.pending = false;
+      void doldur(port);
+    }
+  }
+}
+
 function arkadaYenidenDoldur(): void {
   const port = process.env.MLHUB_PORT;
   if (!port || process.env.MLHUB_DISABLE_BACKGROUND_TASKS === "1") return;
-  if (dolduruCubugu.t) clearTimeout(dolduruCubugu.t);
-  dolduruCubugu.t = setTimeout(() => {
-    dolduruCubugu.t = null;
-    void (async () => {
-      for (const yol of YENIDEN_DOLDURULACAK) {
-        try {
-          const yanit = await fetch(`http://127.0.0.1:${port}${yol}`, {
-            signal: AbortSignal.timeout(60_000),
-            headers: { "x-mlhub-isitma": "1" },
-          });
-          await yanit.arrayBuffer();
-        } catch {
-          /* doldurma yalnız hızlandırmadır; düşerse ilk ziyaret kendisi hesaplar */
-        }
-      }
-    })();
+  if (doldurma.timer) clearTimeout(doldurma.timer);
+  doldurma.pending = false;
+  doldurma.timer = setTimeout(() => {
+    doldurma.timer = undefined;
+    void doldur(port);
   }, DOLDURMA_GECIKMESI_MS);
-  dolduruCubugu.t.unref?.();
+  doldurma.timer.unref?.();
 }
 
 /**
@@ -115,12 +135,14 @@ function arkadaYenidenDoldur(): void {
  * uyarının 90 saniye eski kalması yanlış: düzelttiği bir uyarıyı hâlâ görür.
  */
 export function bustInventoryAlertCaches(): void {
-  bustCache("notifications-inventory:");
+  // Kuyruktaki filament yeterlilik hesabı da aynı makaraları okuyor.
+  bustCaches(["notifications-inventory:", "planner-queue:"]);
 }
 
 /** Finans geçmişi değişti (gerçek gider, manuel sipariş, komisyon senkronu). */
-export function bustFinanceCaches(): void {
+export function bustFinanceCaches(satisDegisti = false): void {
   bustCache("finance-monthly:");
+  if (satisDegisti) bustCaches(["satis-hizi:", "planner-queue:"]);
 }
 
 /**
@@ -187,7 +209,7 @@ export async function bustFinanceCachesAfterOrderSnapshots(
       bitis.orders > baslangic.orders || bitis.items > baslangic.items;
 
     if (!yazildi) return false;
-    bustFinanceCaches();
+    bustFinanceCaches(bitis.items > baslangic.items);
     return true;
   } catch {
     // Önbellek tazeliği bir kolaylık; başarısızlığı sipariş akışını ASLA bozmamalı.

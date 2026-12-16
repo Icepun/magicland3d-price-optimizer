@@ -11,6 +11,20 @@ import {
 } from "./monthly-finance";
 
 describe("monthly finance", () => {
+  it("aynı tarih için saat dilimi değiştiğinde gün ve ay doğru hesaplanır", () => {
+    const orderedAt = new Date("2026-05-31T21:30:00Z"); // UTC'de pazar, İstanbul'da pazartesi
+    const now = new Date("2026-06-01T09:00:00Z");
+    for (const timeZone of ["Europe/Istanbul", "UTC", "Europe/Istanbul"]) {
+      const tr = timeZone === "Europe/Istanbul";
+      expect(monthKey(orderedAt, timeZone)).toBe(tr ? "2026-06" : "2026-05");
+      const weeks = aggregateWeeklyFinance({
+        timeZone, now, weekCount: 2, snapshots: [],
+        expenses: [{ paidAt: orderedAt, amountKurus: 100 }],
+      });
+      expect(weeks.map(w => w.expenses)).toEqual(tr ? [0, 1] : [1, 0]);
+    }
+  });
+
   it("Europe/Istanbul sınırında doğru ayı seçer", () => {
     expect(monthKey(new Date("2026-06-30T21:30:00.000Z"))).toBe("2026-07");
     expect(recentMonthKeys(3, new Date("2026-01-15T12:00:00.000Z"))).toEqual([
@@ -488,4 +502,18 @@ describe("haftalık görünüm", () => {
     expect(h[0].week).toBe("2026-10-05");
     expect(h[0].orderCount).toBe(1);
   });
+});
+
+it("aylık ve haftalık giderlerde dönem başı ve şimdi dahil, ileri tarih hariçtir", () => {
+  const now = new Date("2026-06-01T05:00:00Z"); // Pazartesi 08.00
+  const input = {
+    now, snapshots: [], expenses: [
+      { paidAt: new Date("2026-05-31T20:59:59.999Z"), amountKurus: 4500 },
+      { paidAt: new Date("2026-05-31T21:00:00Z"), amountKurus: 1200, vatRate: 20 },
+      { paidAt: now, amountKurus: 155 },
+      { paidAt: new Date(now.getTime() + 1), amountKurus: 10000 },
+    ],
+  };
+  expect(aggregateMonthlyFinance({ ...input, monthCount: 1 })[0].expenses).toBe(11.55);
+  expect(aggregateWeeklyFinance({ ...input, weekCount: 1 })[0].expenses).toBe(11.55);
 });

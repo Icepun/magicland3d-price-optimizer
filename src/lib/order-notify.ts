@@ -19,7 +19,8 @@
  * hesabı (api/orders). Hangisi önce görürse o yazar; veritabanı tekilliği çifti engeller ve
  * telefona yalnız satırı GERÇEKTEN ekleyen taraf gönderir.
  */
-import { prisma } from "./prisma";
+import { remotePrisma as prisma } from "./prisma";
+import { okunmamisBildirimBellegi } from "./okunmamis-bildirimler";
 import { pushToAllDevices } from "./push-notify";
 import { toDbDate } from "./sqlite-date";
 
@@ -178,6 +179,7 @@ async function yaz(n: OrderNotification, sessiz: boolean): Promise<boolean> {
      VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
     n.id, n.type, n.severity, n.title, n.body, n.href, simdi, sessiz ? simdi : null,
   );
+  if (Number(eklenen) > 0 && !sessiz) okunmamisBildirimBellegi.dusur();
   return Number(eklenen) > 0;
 }
 

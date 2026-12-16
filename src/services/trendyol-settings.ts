@@ -1,4 +1,5 @@
 import path from "node:path";
+import { BaglantiAyariHatasi } from "@/lib/baglanti-ayari";
 import { ayarDosyasiOku, ayarDosyasiYaz } from "@/lib/ayar-dosyasi";
 import { encryptSecret, maskSecret, tryDecryptSecret } from "@/lib/crypto";
 import { ortaklaOku, ortagaYaz, type KimlikTanimi } from "@/lib/ortak-kimlik-deposu";
@@ -111,6 +112,12 @@ export async function saveTrendyolSettings(input: {
     integratorName: input.integratorName.trim() || "SelfIntegration",
   };
 
+  if (current.sellerId && current.sellerId.trim() !== next.sellerId) {
+    if ((current.apiKey || current.apiSecret) && (!input.apiKey?.trim() || !input.apiSecret?.trim())) {
+      throw new BaglantiAyariHatasi("Satıcı değişti. Yeni satıcının iki API anahtarını da gir.");
+    }
+    delete next.integrationReferenceCode;
+  }
   if (input.integrationReferenceCode?.trim()) {
     next.integrationReferenceCode = encryptSecret(input.integrationReferenceCode.trim());
   }

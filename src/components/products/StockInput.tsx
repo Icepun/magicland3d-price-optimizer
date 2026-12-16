@@ -38,7 +38,7 @@ export function StockInput({
   title,
 }: {
   value: number;
-  onCommit: (next: number) => void;
+  onCommit: (next: number, initial: number) => void;
   className?: string;
   title?: string;
 }) {
@@ -47,16 +47,18 @@ export function StockInput({
   // Esc'in bıraktığı iptal işareti REF'te tutulur: blur, state güncellenmeden önce
   // çalıştığı için state ile bakıldığında iptal görünmüyor ve eski rakam kaydediliyordu.
   const cancelledRef = useRef(false);
+  const initial = useRef(value);
 
   const commit = () => {
     setEditing(false);
-    const next = stockCommitValue(draft, value, cancelledRef.current);
+    // Düzenleme sürerken dışarıdan gelen stok, kullanıcının gördüğü ilk adedi değiştirmez.
+    const next = stockCommitValue(draft, initial.current, cancelledRef.current);
     cancelledRef.current = false;
     if (next == null) {
       setDraft(String(value));
       return;
     }
-    onCommit(next);
+    if (next !== value) onCommit(next, initial.current);
   };
 
   const tone =
@@ -70,6 +72,7 @@ export function StockInput({
       title={title ?? "Stok — tıkla ve doğrudan yaz"}
       aria-label="Stok adedi"
       onFocus={(e) => {
+        initial.current = value;
         cancelledRef.current = false;
         setDraft(String(value));
         setEditing(true);

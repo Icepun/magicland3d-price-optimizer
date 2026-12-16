@@ -118,8 +118,9 @@ export function resolveEta(input: EtaInput): EtaResult {
   const elapsed = usable(input.elapsedSec) ? input.elapsedSec : null;
   const slicer = usable(input.slicerEstimateSec) ? input.slicerEstimateSec : null;
   const printerRemaining =
-    typeof input.printerRemainingSec === "number" && Number.isFinite(input.printerRemainingSec)
-      ? Math.max(0, input.printerRemainingSec)
+    typeof input.printerRemainingSec === "number" && Number.isFinite(input.printerRemainingSec) &&
+      input.printerRemainingSec >= 0
+      ? input.printerRemainingSec
       : null;
 
   // 1) Yazıcının kendi kalan süresi. 0 değeri yalnız baskı gerçekten bitmek üzereyken güvenilir;
@@ -143,9 +144,8 @@ export function resolveEta(input: EtaInput): EtaResult {
     input.prev &&
     elapsed != null &&
     progress >= MEASURE_MIN_PROGRESS &&
-    progress <= input.prev.progress &&
-    progress >= input.prev.progress - 0.02 &&
-    input.prev.totalSec > 0
+    progress === input.prev.progress &&
+    Number.isFinite(input.prev.totalSec) && input.prev.totalSec > 0
   ) {
     const donmus = input.prev.totalSec;
     return {

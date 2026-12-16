@@ -15,7 +15,7 @@
  *    aşamaları yüzdeyle gösterilir.
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { pencereGizliMi } from "@/lib/pencere-gorunur";
+import { gorunurKareler } from "@/lib/gcode-viz/gorunur-kareler";
 import * as THREE from "three";
 import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
@@ -270,18 +270,12 @@ function YolIzleyiciDialog({
     const ro = new ResizeObserver(resize);
     ro.observe(mount);
 
-    let raf = 0;
     let lastStep = 0;
-    let son = performance.now();
     let golgeBekliyor = true;
     let sonGolge = 0;
-    const loop = (t: number) => {
-      raf = requestAnimationFrame(loop);
-      const dt = Math.min(0.05, Math.max(0, (t - son) / 1000));
-      son = t;
-      // Pencere gizliyken çizme: Electron'da `backgroundThrottling: false` olduğu için tarayıcının
-      // doğal freni yok, dönen model tepside de GPU harcardı.
-      if (pencereGizliMi()) return;
+    const loop = (t: number, saniye: number) => {
+      const dt = Math.min(0.05, saniye);
+      if (dt === 0) lastStep = t;
 
       // CANLI AKIŞ: takip açıkken nozul yazıcının gerçek konumunda, katman içinde de akar.
       const tk = takipciRef.current;
@@ -345,10 +339,10 @@ function YolIzleyiciDialog({
       const hareket = controls.update(dt);
       if (hareket || viz.kirliMi()) renderer.render(viz.scene, viz.camera);
     };
-    raf = requestAnimationFrame(loop);
+    const durdur = gorunurKareler(loop);
 
     return () => {
-      cancelAnimationFrame(raf);
+      durdur();
       ro.disconnect();
       controls.removeEventListener("start", basla);
       controls.removeEventListener("end", bitir);

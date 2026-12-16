@@ -9,7 +9,10 @@ import {
 } from "@aws-sdk/client-s3";
 import { getSignedUrl } from "@aws-sdk/s3-request-presigner";
 import crypto from "node:crypto";
-import { prisma } from "./prisma";
+import { remotePrisma } from "./prisma";
+import { processSingleton } from "@/core/printers/process-singleton";
+import { cacheSourceId } from "./cache-source";
+import { downloadPrintBytes, strongETag, type PrintDownloadOptions } from "./print-download";
 
 /**
  * Cloudflare R2 (S3 uyumlu) nesne deposu — model dosyalarını buluta koyar.
@@ -45,41 +48,82 @@ const KEYS = ["r2AccountId", "r2Bucket", "r2AccessKeyId", "r2SecretKey"] as cons
  * ilk çağrı zaten anında dolar.
  */
 const R2_TTL_MS = 60_000;
-let r2Onbellek: { at: number; cfg: R2Config } | null = null;
+const bellek = processSingleton("r2_config_v2", () => ({
+  source: undefined as string | null | undefined,
+  nesil: 0,
+  ayar: null as { at: number; cfg: R2Config } | null,
+  istek: null as Promise<R2Config | null> | null,
+  s3: null as { anahtar: string; istemci: S3Client } | null,
+}));
 
-/** Ayarlar kaydedilince çağrılır — yeni anahtarlar anında geçerli olsun. */
 export function invalidateR2Config(): void {
-  r2Onbellek = null;
-  s3Onbellek = null;
+  bellek.nesil++;
+  bellek.ayar = null;
+  bellek.istek = null;
+  bellek.s3 = null;
 }
 
-/** Ayarlardan R2 yapılandırmasını oku. Hepsi dolu değilse null (R2 kapalı → yerel diske düş). */
-export async function getR2Config(): Promise<R2Config | null> {
-  if (r2Onbellek && Date.now() - r2Onbellek.at < R2_TTL_MS) return r2Onbellek.cfg;
-  const rows = await prisma.appSetting.findMany({ where: { key: { in: KEYS as unknown as string[] } } });
-  const m: Record<string, string> = {};
-  for (const r of rows) m[r.key] = (r.value ?? "").trim();
-  const accountId = m.r2AccountId;
-  const bucket = m.r2Bucket;
-  const accessKeyId = m.r2AccessKeyId;
-  const secretAccessKey = m.r2SecretKey;
+/** Testin taslağını kayıtlı anahtarlarla tamamla. Deneme henüz etkin ayarı değiştirmez. */
+export async function testIcinR2(taslak: R2Config): Promise<R2Config | null> {
+  if (!taslak.accountId || !taslak.bucket) return null;
+  if (taslak.accessKeyId && taslak.secretAccessKey) return taslak;
+  const eski = await oku();
+  if (!eski || eski.accountId !== taslak.accountId ||
+      (taslak.accessKeyId && eski.accessKeyId !== taslak.accessKeyId)) return null;
+  return {
+    ...taslak,
+    accessKeyId: taslak.accessKeyId || eski.accessKeyId,
+    secretAccessKey: taslak.secretAccessKey || eski.secretAccessKey,
+  };
+}
+
+async function oku(): Promise<R2Config | null> {
+  const rows = await remotePrisma.appSetting.findMany({
+    where: { key: { in: [...KEYS] } }, select: { key: true, value: true },
+  });
+  const m = Object.fromEntries(rows.map((r) => [r.key, r.value.trim()]));
+  const { r2AccountId: accountId, r2Bucket: bucket, r2AccessKeyId: accessKeyId, r2SecretKey: secretAccessKey } = m;
   if (!accountId || !bucket || !accessKeyId || !secretAccessKey) return null;
-  const cfg = { accountId, bucket, accessKeyId, secretAccessKey };
-  r2Onbellek = { at: Date.now(), cfg };
-  return cfg;
+  return { accountId, bucket, accessKeyId, secretAccessKey };
+}
+
+export async function getR2Config(): Promise<R2Config | null> {
+  const source = cacheSourceId();
+  if (bellek.source !== source) {
+    invalidateR2Config();
+    bellek.source = source;
+  }
+  if (bellek.ayar) {
+    const yas = Date.now() - bellek.ayar.at;
+    if (yas >= 0 && yas < R2_TTL_MS) return bellek.ayar.cfg;
+  }
+  if (bellek.istek) return bellek.istek;
+  const nesil = bellek.nesil;
+  const istek = oku().then((cfg) => {
+    if (nesil !== bellek.nesil || source !== cacheSourceId()) {
+      throw new Error("Depolama ayarı değişti. İşlemi yeniden dene.");
+    }
+    if (cfg) bellek.ayar = { at: Date.now(), cfg };
+    return cfg;
+  });
+  bellek.istek = istek;
+  try {
+    return await istek;
+  } finally {
+    if (bellek.istek === istek) bellek.istek = null;
+  }
 }
 
 /**
  * S3 istemcisi de yeniden kullanılır. Her çağrıda yeni istemci kurmak imzalama zincirini ve
  * bağlantı havuzunu sıfırdan yaratıyordu; aynı ayarla aynı istemci güvenle paylaşılır.
  */
-let s3Onbellek: { anahtar: string; istemci: S3Client } | null = null;
-
 function client(cfg: R2Config): S3Client {
-  const anahtar = `${cfg.accountId}|${cfg.bucket}|${cfg.accessKeyId}`;
-  if (s3Onbellek && s3Onbellek.anahtar === anahtar) return s3Onbellek.istemci;
+  const anahtar = crypto.createHash("sha256")
+    .update(JSON.stringify([cfg.accountId, cfg.bucket, cfg.accessKeyId, cfg.secretAccessKey])).digest("hex");
+  if (bellek.s3?.anahtar === anahtar) return bellek.s3.istemci;
   const istemci = yeniIstemci(cfg);
-  s3Onbellek = { anahtar, istemci };
+  bellek.s3 = { anahtar, istemci };
   return istemci;
 }
 
@@ -163,6 +207,20 @@ export async function getObjectSize(key: string, cfg: R2Config): Promise<number>
   return Number(res.ContentLength) || 0;
 }
 
+/** Büyük dosyaları tüketicinin hızında oku. Node akışının döngüsünden çıkmak indirmeyi de keser. */
+export async function openObjectStream(
+  key: string,
+  cfg: R2Config,
+  signal?: AbortSignal,
+): Promise<{ body: AsyncIterable<Uint8Array>; size: number }> {
+  const res = await client(cfg).send(
+    new GetObjectCommand({ Bucket: cfg.bucket, Key: key }),
+    { abortSignal: signal },
+  );
+  if (!res.Body || !(Symbol.asyncIterator in res.Body)) throw new Error("R2: dosya akışı alınamadı");
+  return { body: res.Body as AsyncIterable<Uint8Array>, size: Number(res.ContentLength) || 0 };
+}
+
 /** R2'den nesne baytlarını çek (baskı anında, sunucu tarafı). */
 export async function getObjectBytes(key: string, cfg: R2Config): Promise<Buffer> {
   const res = await client(cfg).send(new GetObjectCommand({ Bucket: cfg.bucket, Key: key }));
@@ -177,22 +235,49 @@ export async function getObjectBytesWithProgress(
   key: string,
   cfg: R2Config,
   onPct?: (pct: number) => void,
+  opts?: PrintDownloadOptions,
 ): Promise<Buffer> {
-  const res = await client(cfg).send(new GetObjectCommand({ Bucket: cfg.bucket, Key: key }));
-  if (!res.Body) throw new Error("R2: boş yanıt");
-  const total = Number(res.ContentLength) || 0;
-  const chunks: Buffer[] = [];
-  let got = 0;
-  let lastPct = -1;
-  for await (const chunk of res.Body as AsyncIterable<Uint8Array>) {
-    chunks.push(Buffer.from(chunk));
-    got += chunk.length;
-    if (total > 0 && onPct) {
-      const pct = Math.min(100, Math.floor((got / total) * 100));
-      if (pct !== lastPct) { lastPct = pct; onPct(pct); }
-    }
+  return (await getPrintObject(key, cfg, opts, undefined, onPct)).bytes;
+}
+
+export type PrintObject = { bytes: Buffer; etag?: string };
+
+/** Tekrar seçimde R2 sürümü doğrular. Yalnız koşullu isteğin 304 yanıtı eski gövdeyi kullanabilir. */
+export async function getPrintObject(
+  key: string, cfg: R2Config, opts: PrintDownloadOptions = {},
+  previous?: PrintObject, onPct?: (pct: number) => void,
+): Promise<PrintObject> {
+  const validator = previous && strongETag(previous.etag) &&
+    (!opts.expectedSize || previous.bytes.length === opts.expectedSize) &&
+    (opts.maxBytes == null || previous.bytes.length <= opts.maxBytes) ? previous.etag : undefined;
+  const unchanged = Symbol("304");
+  let etag: string | undefined;
+  try {
+    const bytes = await downloadPrintBytes(async range => {
+      const command = new GetObjectCommand({
+        Bucket: cfg.bucket, Key: key,
+        ...(range ? { Range: `bytes=${range.offset}-`, IfMatch: range.etag } :
+          validator ? { IfNoneMatch: validator } : {}),
+      });
+      const res = await client(cfg).send(command, { abortSignal: opts.signal }).catch((err) => {
+        if (!range && validator && err?.$metadata?.httpStatusCode === 304) throw unchanged;
+        throw err;
+      });
+      if (!res.Body || !(Symbol.asyncIterator in res.Body)) throw new Error("R2: boş yanıt");
+      if (!range) etag = res.ETag;
+      return {
+        body: res.Body as AsyncIterable<Uint8Array>,
+        size: Number(res.ContentLength) || 0,
+        etag: res.ETag,
+        range: res.ContentRange,
+      };
+    }, onPct, opts);
+    return { bytes, etag };
+  } catch (e) {
+    if (e !== unchanged || !previous) throw e;
+    opts.signal?.throwIfAborted();
+    return previous;
   }
-  return Buffer.concat(chunks);
 }
 
 /**

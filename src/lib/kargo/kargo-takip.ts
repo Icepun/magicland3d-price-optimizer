@@ -1,4 +1,5 @@
 import os from "node:os";
+import { onayiKapat } from "./kargo-onay";
 import { remotePrisma } from "@/lib/prisma";
 import {
   hepsijetTakipAdresi,
@@ -87,20 +88,36 @@ async function tur(): Promise<KargoTuruSonucu> {
   const izlenecek = satirlar.filter((s) => s.environment === kimlik.ortam && !kargoSonDurumMu(s.status));
   const hj = new HepsijetClient(kimlik);
   const guncel = new Map(satirlar.map((s) => [s.barcode, s]));
+  let takipHatasi: unknown;
   for (let i = 0; i < izlenecek.length; i += DILIM) {
     const dilim = izlenecek.slice(i, i + DILIM);
-    const cozulen = hepsijetTakipCoz(await hj.takip(dilim.map((s) => s.barcode)));
+    let cozulen: Map<string, CozulenTakip>;
+    try {
+      const yanit = await hj.takip(dilim.map((s) => s.barcode));
+      const veri = yanit as { status?: unknown; data?: unknown } | null;
+      if (!Array.isArray(veri?.data) || (veri.status && veri.status !== "OK")) throw new Error("Geçersiz takip yanıtı");
+      cozulen = hepsijetTakipCoz(yanit);
+    } catch (error) {
+      // Bir grubun kesintisi diğer barkodların takibini engellemesin.
+      takipHatasi = error;
+      for (const s of dilim) guncel.delete(s.barcode);
+      continue;
+    }
     sonuc.sorgulanan += dilim.length;
     for (const s of dilim) {
       const t = cozulen.get(s.barcode);
       if (!t) continue; // kurye henüz almadı → "olusturuldu" kalır
       const yeni = await durumuYaz(s, t);
       if (yeni) {
+        if (s.status === "dogrulama") await onayiKapat(s.externalOrderId);
         guncel.set(s.barcode, yeni);
         sonuc.degisen++;
       }
     }
   }
+
+  if (takipHatasi && !sonuc.sorgulanan) throw takipHatasi;
+  if (takipHatasi) console.warn("[kargo] Bazı barkodlar sorgulanamadı, sonraki turda yeniden denenecek.");
 
   // Shopify adımları — yalnız CANLI ortamın standart gönderileri.
   const shopifyIsi = [...guncel.values()].filter(
@@ -153,24 +170,31 @@ function gercekGonderimMi(id: string | null | undefined): id is string {
 
 /** Değiştiyse yazar ve yeni satırı döner; değişmediyse null. */
 async function durumuYaz(s: GonderiSatiri, t: CozulenTakip): Promise<GonderiSatiri | null> {
+  if (s.lastEventAtMs != null && t.sonOlayAni != null && t.sonOlayAni < s.lastEventAtMs) return null;
+  if (kuryeAldiMi(s.status) && t.durum === "olusturuldu") return null;
+  if (s.status === "dogrulama" && !t.ham) return null;
   const eskiOlaylar = kargoOlaylariOku(s.eventsJson);
   const olaylar = t.olaylar.length >= eskiOlaylar.length ? t.olaylar : eskiOlaylar;
   const eventsJson = JSON.stringify(olaylar);
   if (s.status === t.durum && s.statusText === t.metin && s.carrierStatus === t.ham && (s.eventsJson ?? "[]") === eventsJson) {
     return null;
   }
-  return remotePrisma.cargoShipment.update({
-    where: { barcode: s.barcode },
-    data: {
-      status: t.durum,
-      statusText: t.metin,
-      carrierStatus: t.ham,
-      lastEventAtMs: t.sonOlayAni ?? s.lastEventAtMs,
-      lastCheckedAtMs: Date.now(),
-      eventsJson,
-      updatedAtMs: Date.now(),
-    },
+  const simdi = Date.now();
+  const data = {
+    status: t.durum,
+    statusText: t.metin,
+    carrierStatus: t.ham,
+    lastEventAtMs: t.sonOlayAni ?? s.lastEventAtMs,
+    lastCheckedAtMs: simdi,
+    eventsJson,
+    updatedAtMs: simdi,
+  };
+  // Takip isteği sürerken iptal edilmiş veya başka cihazda ilerlemiş gönderiyi ezme.
+  const r = await remotePrisma.cargoShipment.updateMany({
+    where: { id: s.id, status: s.status, updatedAtMs: s.updatedAtMs, cancelledAtMs: null },
+    data,
   });
+  return r.count === 1 ? { ...s, ...data } : null;
 }
 
 function shopifyGid(externalOrderId: string): string {
@@ -187,7 +211,10 @@ async function sahiplen(s: GonderiSatiri): Promise<boolean> {
     eski != null && Number.isFinite(eski) && simdi - eski > SAHIPLIK_OMRU_MS
       ? { barcode: s.barcode, shopifyFulfillmentId: s.shopifyFulfillmentId }
       : { barcode: s.barcode, shopifyFulfillmentId: null };
-  const r = await remotePrisma.cargoShipment.updateMany({ where, data: { shopifyFulfillmentId: etiket } });
+  const r = await remotePrisma.cargoShipment.updateMany({
+    where: { ...where, status: s.status, cancelledAtMs: null },
+    data: { shopifyFulfillmentId: etiket },
+  });
   return r.count === 1;
 }
 
@@ -210,7 +237,7 @@ async function shopifyGonderildiIsaretle(shopify: ShopifyClient, s: GonderiSatir
       await birak(null, ayni.id, { shopifyShippedAtMs: Date.now() });
       return true;
     }
-    if (bilgi.acikGonderimEmirleri.length === 0) {
+    if (bilgi.iptal || bilgi.acikGonderimEmirleri.length === 0) {
       await birak(
         bilgi.iptal ? "Sipariş Shopify'da iptal edilmiş." : "Shopify'da başka takip numarasıyla gönderilmiş.",
         SHOPIFY_ATLA
@@ -243,8 +270,9 @@ async function shopifyTeslimIsaretle(shopify: ShopifyClient, s: GonderiSatiri): 
   if (!sahip) return false;
   try {
     // Sahiplenene kadar başka bilgisayar bitirmiş olabilir.
-    const taze = await remotePrisma.cargoShipment.findUnique({ where: { barcode: s.barcode }, select: { shopifyDeliveredAtMs: true } });
-    if (taze?.shopifyDeliveredAtMs != null) return false;
+    const taze = await remotePrisma.cargoShipment.findUnique({ where: { barcode: s.barcode }, select: { shopifyDeliveredAtMs: true, status: true, shopifyFulfillmentId: true } });
+    if (!taze || taze.status !== "teslim" || taze.shopifyDeliveredAtMs != null ||
+        taze.shopifyFulfillmentId !== s.shopifyFulfillmentId) return false;
     return await teslimYaz(shopify, s);
   } finally {
     await kilitBirak(sahip);

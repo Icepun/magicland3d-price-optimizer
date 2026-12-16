@@ -44,6 +44,7 @@ export function prepItemsFromOrders(
   const pm = urunler && urunler.length > 0 ? getProductMap(urunler) : null;
 
   const kaynak: PrepSourceOrder[] = orders.map((o) => ({
+    platform: o.platform,
     orderNumber: o.orderNumber,
     statusKind: orderPrepKind(o),
     items: o.items.map((it) => {

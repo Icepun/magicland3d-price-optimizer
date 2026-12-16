@@ -3,6 +3,7 @@ import { resolveProductCost } from "@core/product-cost";
 import { satiriEsle, urunIndeksiKur, type UrunIndeksi } from "@core/order-match";
 import {
   computeReturnLoss,
+  gercekKesintiToplami,
   kargoSatiriEtiketi,
   kdvIadesiKalemleri,
   resolveOrderProfit,
@@ -12,7 +13,7 @@ import {
 } from "@core/order-profit";
 import { fazlaDesiBul, type FazlaDesi } from "@core/kargo-denetim";
 import { kargoDesiBul } from "@core/kargo-desi";
-import { kargoluIadeMi } from "@core/siparis-kargo";
+import { kargoluIadeMi, kargoBaglamiYaz } from "@core/siparis-kargo";
 import { hbHizmetBedeli } from "@core/hb-kesinti";
 import { tyCezaToplami } from "@core/trendyol-kusurlu";
 import { satirMaliyetiBul, satirMaliyetliUrun, type SatirMaliyetKaydi } from "@core/order-line-cost";
@@ -141,6 +142,8 @@ export interface OrderProfit {
    * toplamından DÜŞÜLÜR (masaüstü Siparişler/Raporlar ile aynı kural). Değilse null.
    */
   returnLoss: number | null;
+  cargoContext?: string | null;
+  actualFees?: number | null;
   /** Kalem kalem kesintiler — masaüstü Siparişler'deki "Kargo & Kâr" dökümüyle AYNI kalemler. */
   dokum: SiparisDokumu | null;
 }
@@ -167,6 +170,7 @@ export interface SiparisDokumu {
   giderKurallari: number;
   kargo: number;
   kargoGercek: boolean;
+  kismiIadeKargo?: number | null;
   /** Tarifeden tahmin edildiyse hangi fiyat ("Trendyol Express · sabit fiyat"). */
   kargoEtiketi: string | null;
   kargoKuralYok: boolean;
@@ -395,13 +399,14 @@ export function computeOrderProfit(
     giderKurallari: r.variableExpense,
     kargo: r.cargoCost,
     kargoGercek: r.actualCargo != null,
+    kismiIadeKargo: r.actualReturnCargo,
     // Kaç desiden ve nereden hesaplandığı — masaüstüyle AYNI çekirdek metni.
     kargoEtiketi: kargoSatiriEtiketi(r, { kesilenDesi: (financial as TelefonFinansKaydi | null)?.kesilenDesi ?? null }),
     kargoKuralYok: r.cargoRuleMissing,
     kargoDesi: r.cargoDesi,
     kargoDesiElle: r.cargoDesiManual,
     // Masaüstüyle aynı kural (core/kargo-denetim): pazaryeri ürün desisinden büyük kesti ve fiyatı artırdı.
-    fazlaDesi: fazlaDesiBul({
+    fazlaDesi: r.desiEstimated ? null : fazlaDesiBul({
       kesilenDesi: (financial as TelefonFinansKaydi | null)?.kesilenDesi ?? null,
       bizimDesi: r.cargoDetail?.desi ?? null,
       gercekKargo: r.actualCargo,
@@ -444,6 +449,8 @@ export function computeOrderProfit(
     orderRevenueAdjustment: r.orderRevenueAdjustment,
     // Kargolanıp geri gelen sipariş: iki yön kargo + hizmet bedeli (gerçek kayıt varsa o).
     returnLoss: iade ? iade.loss : null,
+    cargoContext: kargoBaglamiYaz(r.iadeKutusu ? { ...order.kargo, iadeKutusu: r.iadeKutusu } : order.kargo),
+    actualFees: gercekKesintiToplami(r),
     dokum,
   };
 }

@@ -25,8 +25,9 @@ import { z } from "zod";
 import { fetchJson } from "@/lib/fetch-json";
 import { clearPricingQueryCache } from "@/lib/pricing-query-cache";
 import { formatCurrency, formatNumber } from "@/lib/format";
+import { komisyonYuzdeMetni } from "@/core/komisyon-kurali-donem";
 import { komisyonOzeti, type KomisyonSiparisi } from "@/lib/komisyon-ozeti";
-import { PLATFORM_RENGI } from "@/components/reports/rapor-platformlar";
+import { PLATFORM_RENGI } from "@/lib/platform-renkleri";
 
 interface CommissionRule {
   id: string;
@@ -62,7 +63,7 @@ function yururlukte(r: CommissionRule, an = Date.now()): boolean {
 function tarihMetni(iso: string | null): string {
   if (!iso) return "başlangıçtan";
   const t = Date.parse(iso);
-  return Number.isFinite(t) ? new Date(t).toLocaleDateString("tr-TR", { day: "numeric", month: "short", year: "numeric" }) : "—";
+  return Number.isFinite(t) ? new Date(t).toLocaleDateString("tr-TR", { timeZone: "Europe/Istanbul", day: "numeric", month: "short", year: "numeric" }) : "—";
 }
 
 /** "Üst sınır yok" — boş bırakılan max fiyat. */
@@ -83,11 +84,6 @@ function sayi(metin: string | null | undefined): number | null {
 /** Kesir oran → "%21,5" (Türkçe, gereksiz sıfır yok). */
 function oranMetni(kesir: number): string {
   return `%${(Math.round(kesir * 10000) / 100).toLocaleString("tr-TR", { maximumFractionDigits: 2 })}`;
-}
-
-/** Yüzde sayısı → form metni ("21.5" değil "21,5"; kayan nokta artığı yok). */
-function yuzdeMetni(kesir: number): string {
-  return String(Math.round(kesir * 10000) / 100).replace(".", ",");
 }
 
 /**
@@ -153,7 +149,7 @@ function formaCevir(r: CommissionRule | null): FormVerisi {
     categoryName: r?.categoryName ?? "",
     minPrice: r ? String(r.minPrice).replace(".", ",") : "0",
     maxPrice: r && r.maxPrice < SINIRSIZ ? String(r.maxPrice).replace(".", ",") : "",
-    commissionRate: r ? yuzdeMetni(r.commissionRate) : "",
+    commissionRate: r ? komisyonYuzdeMetni(r.commissionRate) : "",
     fixedCommission: r && r.fixedCommission ? String(r.fixedCommission).replace(".", ",") : "",
     priority: String(r?.priority ?? 10),
     platform: r ? pazaryeriOf(r) : "trendyol",
@@ -490,7 +486,7 @@ export default function CommissionRulesPage() {
                   </p>
                 </div>
                 <span className="rounded-full bg-[#7A7EFF]/15 px-2.5 py-1 text-xs font-semibold text-[#E4E7FF] ring-1 ring-[#7A7EFF]/35 tabular-nums">
-                  {oranMetni(rule.commissionRate)}
+                  %{komisyonYuzdeMetni(rule.commissionRate)}
                   {rule.fixedCommission > 0 && ` + ${formatCurrency(rule.fixedCommission)}`}
                 </span>
                 <div className="flex items-center gap-0.5">
@@ -532,7 +528,7 @@ export default function CommissionRulesPage() {
                         {rule.name}
                       </p>
                       <p className="mt-0.5 text-[11px] text-muted-foreground/80 tabular-nums">
-                        {tarihMetni(rule.validFrom)} – {rule.validTo ? tarihMetni(rule.validTo) : "açık"} · {oranMetni(rule.commissionRate)}
+                        {tarihMetni(rule.validFrom)} – {rule.validTo ? tarihMetni(rule.validTo) : "açık"} · %{komisyonYuzdeMetni(rule.commissionRate)}
                       </p>
                     </div>
                     <Button

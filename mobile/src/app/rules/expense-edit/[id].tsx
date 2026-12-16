@@ -70,7 +70,7 @@ function ExpenseEditForm({ id, existing }: { id: string; existing: ExpenseRuleFu
   const [name, setName] = useState(existing?.name ?? "");
   const [platform, setPlatform] = useState<string>(existing?.platform ?? "all");
   const [type, setType] = useState<ExpenseType>(existing?.type === "fixed" ? "per_order" : (existing?.type ?? "per_order"));
-  const [value, setValue] = useState(existing ? (existing.type === "percentage" ? String(existing.value * 100) : String(existing.value)) : "");
+  const [value, setValue] = useState(existing ? (existing.type === "percentage" ? String(Number((existing.value * 100).toPrecision(15))) : String(existing.value)) : "");
   const [category, setCategory] = useState(existing?.categoryName ?? "");
   const [minPrice, setMinPrice] = useState(existing ? String(existing.minPrice) : "0");
   const [maxPrice, setMaxPrice] = useState(existing ? String(existing.maxPrice) : "999999");
@@ -82,6 +82,7 @@ function ExpenseEditForm({ id, existing }: { id: string; existing: ExpenseRuleFu
 
   const save = useMutation({
     mutationFn: async () => {
+      if (!name.trim()) throw new Error("Gider adı zorunlu.");
       const raw = parseTrNumber(value);
       const parsedMinPrice = parseTrNumber(minPrice);
       const parsedMaxPrice = parseTrNumber(maxPrice);
@@ -97,7 +98,7 @@ function ExpenseEditForm({ id, existing }: { id: string; existing: ExpenseRuleFu
       }
 
       const draft = {
-        name: name.trim() || "Gider",
+        name: name.trim(),
         platform: platform === "all" ? null : platform,
         type,
         value: type === "percentage" ? raw / 100 : raw,

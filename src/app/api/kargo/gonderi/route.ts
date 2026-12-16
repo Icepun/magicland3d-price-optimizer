@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
-import { kargoGonderisiAc, kargoGonderisiniIptalEt } from "@/lib/kargo/hepsijet-gonder";
+import { bekleyenBarkoduDogrula, kargoGonderisiAc, kargoGonderisiniIptalEt } from "@/lib/kargo/hepsijet-gonder";
 import { kargoHataYaniti } from "@/lib/kargo/api-yanit";
 import { EtiketBasilamadi, hepsijetEtiketiBas } from "@/lib/etiket/bas";
 import { takipNoTemizle } from "@/lib/etiket/kayit";
@@ -60,6 +60,18 @@ export async function POST(req: NextRequest) {
     }
   }
   return NextResponse.json({ gonderi: sonuc.gonderi, baski });
+}
+
+/** Yalnızca halihazırda ayrılmış barkodu kontrol eder. Yeni gönderi veya baskı başlatmaz. */
+export async function PATCH(req: NextRequest) {
+  try {
+    const body = z.object({ barkod: z.string(), paneldeYok: z.boolean().default(false) }).parse(await req.json().catch(() => null));
+    const barkod = takipNoTemizle(body.barkod);
+    if (!barkod) return NextResponse.json({ error: "Barkod geçersiz." }, { status: 400 });
+    return NextResponse.json({ gonderi: await bekleyenBarkoduDogrula(barkod, body.paneldeYok) });
+  } catch (error) {
+    return kargoHataYaniti(error);
+  }
 }
 
 /** Kurye almadan önce iptal et. Gövde: { barkod }. */

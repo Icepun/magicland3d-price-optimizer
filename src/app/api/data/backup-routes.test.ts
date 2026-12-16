@@ -73,6 +73,32 @@ afterAll(async () => {
 });
 
 describe("portable backup routes", () => {
+  it("aynı dosyaya geri yüklemede eski ham siparişleri ve süren raporu geçersiz kılar", async () => {
+    const orders = await import("@/lib/orders-cache");
+    const { swr } = await import("@/lib/route-cache");
+    orders.hamCekimYaz([{ id: "önceki" }]);
+    let finish!: () => void;
+    const wait = new Promise<void>(resolve => { finish = resolve; });
+    const report = swr("finance-monthly:restore-test", 60_000, async () => {
+      await wait;
+      return 100;
+    });
+    const oldOrders = orders.computeOrdersShared(async () => {
+      await wait;
+      return { orders: ["önceki"] };
+    });
+    const response = await postBackup({
+      version: 2,
+      products: [{ id: "restore-test", barcode: "restore-test", name: "Örnek", categoryName: "Test", currentSalePrice: 1 }],
+    });
+    finish();
+    const results = await Promise.allSettled([report, oldOrders]);
+    expect(response.status).toBe(200);
+    expect(orders.hamCekimAl(60_000)).toBeNull();
+    expect(results.map(r => r.status)).toEqual(["rejected", "rejected"]);
+    expect(orders.getOrdersCache()).toBeNull();
+  });
+
   it("ürün ID eşleşmesini tüm ilişkilere taşır ve genişletilmiş veriyi round-trip eder", async () => {
     const initial = await postBackup({
       version: 2,
@@ -614,6 +640,24 @@ describe("portable backup routes", () => {
     expect(finished?.stats?.products).toBe(620);
     expect(finished?.stats?.skipped).toBe(0);
     expect(await db.product.count({ where: { id: { startsWith: "bulk-" } } })).toBe(620);
+  });
+
+  it("yerel grup geri alınırsa sağlam satırları yükler ve yazma hatasını ayrı bildirir", async () => {
+    await db.$executeRawUnsafe(`CREATE TRIGGER reject_backup_fixture BEFORE INSERT ON Product
+      WHEN NEW.id = 'reject-import' BEGIN SELECT RAISE(ABORT, 'constraint failed: fixture-private'); END`);
+    try {
+      const products = ["valid-before", "reject-import", "valid-after"].map(id => ({
+        id, barcode: id, name: id, currentSalePrice: 12,
+      }));
+      const result = await (await postBackup({ version: BACKUP_FORMAT_VERSION, products })).json();
+      expect(result.stats).toMatchObject({ products: 2, skipped: 1 });
+      expect(result.warnings.join(" ")).toContain("1 kayıt yazılamadı");
+      expect(result.warnings.join(" ")).not.toMatch(/makara|fixture-private/);
+      expect(await db.product.count({ where: { id: { in: products.map(p => p.id) } } })).toBe(2);
+      expect(await db.product.findUnique({ where: { id: "reject-import" } })).toBeNull();
+    } finally {
+      await db.$executeRawUnsafe("DROP TRIGGER reject_backup_fixture");
+    }
   });
 
   it("bozuk yedekte akış açmadan anlaşılır hata döner", async () => {

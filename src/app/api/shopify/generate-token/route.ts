@@ -8,7 +8,7 @@ import { jsonError } from "@/lib/api-error";
  * Endpoint adı 'generate-token' geriye uyum için tutuldu; artık token üretmiyor,
  * Storefront API GraphQL endpoint'ine 2 sorgu atıp adım adım sonuç döner.
  */
-export async function POST() {
+export async function POST(req: Request) {
   try {
     const credentials = await getShopifyCredentials();
     const result: {
@@ -34,10 +34,12 @@ export async function POST() {
         : { "X-Shopify-Storefront-Access-Token": credentials.storefrontAccessToken }),
     };
 
+    const signal = AbortSignal.any([req.signal, AbortSignal.timeout(15_000)]);
+
     // ─── ADIM 1: shop query ──────────────────────────────────────
     try {
       const shopRes = await fetch(endpoint, {
-        method: "POST",
+        method: "POST", signal, redirect: "error",
         headers,
         body: JSON.stringify({
           query: `query { shop { name primaryDomain { url } } }`,
@@ -73,7 +75,7 @@ export async function POST() {
       result.steps.push({
         name: "1. Mağaza Sorgusu (shop)",
         status: "fail",
-        detail: error instanceof Error ? error.message : "Network hatası",
+        detail: signal.aborted ? "Bağlantı testi zaman aşımına uğradı veya iptal edildi." : error instanceof Error ? error.message : "Ağ hatası",
       });
       return NextResponse.json(result);
     }
@@ -81,7 +83,7 @@ export async function POST() {
     // ─── ADIM 2: ilk 3 ürün ─────────────────────────────────────
     try {
       const prodRes = await fetch(endpoint, {
-        method: "POST",
+        method: "POST", signal, redirect: "error",
         headers,
         body: JSON.stringify({
           query: `query { products(first: 3) { edges { node { id title variants(first: 1) { edges { node { sku barcode price { amount } } } } } } } }`,
@@ -124,7 +126,7 @@ export async function POST() {
       result.steps.push({
         name: "2. Ürün Sorgusu (products)",
         status: "fail",
-        detail: error instanceof Error ? error.message : "Network hatası",
+        detail: signal.aborted ? "Bağlantı testi zaman aşımına uğradı veya iptal edildi." : error instanceof Error ? error.message : "Ağ hatası",
       });
     }
 

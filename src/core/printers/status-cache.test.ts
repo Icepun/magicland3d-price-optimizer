@@ -45,7 +45,7 @@ vi.mock("./bambu", () => ({
 }));
 
 import {
-  getMoonrakerStatusCached, bumpMoonrakerStatus, resetPrinterStatusCache,
+  getMoonrakerStatusCached, bumpMoonrakerStatus, resetPrinterStatusCache, readLiveSlots,
 } from "./status-cache";
 
 const ONLINE = { online: true, state: "printing" };
@@ -60,6 +60,33 @@ beforeEach(() => {
 
 afterEach(() => {
   vi.useRealTimers();
+});
+
+describe("canlı yuva okuması", () => {
+  const device = { host: "offline", port: 7125, serial: null, type: "moonraker" };
+  it("yalnız eşzamanlı okumaları paylaşır ve sonraki açılışı tazeler", async () => {
+    const read = vi.fn(async () => ({ slots: [] }));
+    await Promise.all([readLiveSlots(device, read), readLiveSlots(device, read)]);
+    expect(read).toHaveBeenCalledTimes(1);
+    await readLiveSlots(device, read);
+    expect(read).toHaveBeenCalledTimes(2);
+  });
+
+  it("filament komutundan önce başlayan sorgu güncel yanıtı ezemez", async () => {
+    let finish!: () => void;
+    const waiting = new Promise<void>(resolve => { finish = resolve; });
+    const old = readLiveSlots(device, async () => { await waiting; return { slots: [] }; });
+    bumpMoonrakerStatus(device.host, device.port);
+    const next = { slots: [{ slot: 0, color: "#FF0000", type: "PLA", empty: false }] };
+    expect(await readLiveSlots(device, async () => next)).toBe(next);
+    finish();
+    await expect(old).rejects.toThrow(/değişti/);
+  });
+
+  it("önceki okuma hata verirse sonraki denemeye engel olmaz", async () => {
+    await expect(readLiveSlots(device, async () => { throw new Error("offline"); })).rejects.toThrow("offline");
+    expect(await readLiveSlots(device, async () => ({ slots: [] }))).toEqual({ slots: [] });
+  });
 });
 
 describe("MADDE 6 — komut sonrası önbellek", () => {

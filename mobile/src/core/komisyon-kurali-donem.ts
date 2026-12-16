@@ -32,6 +32,17 @@ export interface KomisyonKuraliKaydi {
   platform: string | null;
 }
 
+/** %7 → "7" olur. %12,345 gibi oranların formda son basamağını atma. */
+export function komisyonYuzdeMetni(kesir: number): string {
+  return String(Number((kesir * 100).toPrecision(15))).replace(".", ",");
+}
+
+/** Değişmemiş yüzdeyi yeniden bölmek bile kayan noktada sahte dönem açabilir. */
+export function komisyonFormOrani(yuzde: number, eski?: number): number {
+  if (eski != null && Number(komisyonYuzdeMetni(eski).replace(",", ".")) === yuzde) return eski;
+  return yuzde / 100;
+}
+
 export type KomisyonKuraliDegisikligi = Partial<
   Pick<
     KomisyonKuraliKaydi,
@@ -138,8 +149,9 @@ export function komisyonKuraliSilmePlani(
 export function komisyonKuraliYenidenAcmaPlani(
   eski: KomisyonKuraliKaydi,
   an: Date
-): Omit<KomisyonKuraliKaydi, "id"> {
-  const { id: _id, ...kalan } = eski;
-  void _id;
-  return { ...kalan, validFrom: komisyonKesimi(an), validTo: null, isActive: true };
+): KomisyonKuraliKaydi {
+  const validFrom = komisyonKesimi(an);
+  // Masaüstü ve telefon aynı eski kuralı bu ay yalnız bir kere açabilir.
+  const id = `kr-${validFrom.getTime()}-${eski.id}`;
+  return { ...eski, id, validFrom, validTo: null, isActive: true };
 }

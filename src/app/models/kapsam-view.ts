@@ -10,7 +10,7 @@
  */
 import { adParcala } from "@/lib/urun-adi";
 import { dedupeFiles, familyDisplayName, fileContentKey, printerFamilyKey, type AileUyesi } from "@/core/printers/printer-family";
-import { foldTr, searchProduct, shortPrinter } from "./models-view";
+import { foldTr, searchByText, shortPrinter } from "./models-view";
 
 export interface KapsamYazicisi extends AileUyesi {
   name: string;
@@ -100,16 +100,16 @@ export interface ModelSatiri<T extends KapsamUrunu = KapsamUrunu> {
   gorsel: string | null;
 }
 
-/** Bir ürünün, bir ailedeki (tekrarsız) parçaları. */
-function ailedekiParcalar(urun: KapsamUrunu, aile: KapsamAilesi): KapsamDosyasi[] {
-  const idler = new Set(aile.yazicilar.map((y) => y.id));
-  return dedupeFiles(urun.files.filter((f) => idler.has(f.printerConfigId)));
-}
+const adSirasi = new Intl.Collator("tr-TR");
 
 /** Dosya kümesinin içerik imzası — sıra önemsiz. */
 const imza = (dosyalar: KapsamDosyasi[]) => dosyalar.map(fileContentKey).sort().join("|");
 
 function hucre(varyantlar: KapsamDosyasi[][]): KapsamHucresi {
+  if (varyantlar.length === 1) {
+    const parca = varyantlar[0].length;
+    return { durum: parca ? "var" : "yok", varyantVar: parca ? 1 : 0, varyantToplam: 1, parca, ayniDosyalar: true };
+  }
   const dolu = varyantlar.filter((d) => d.length > 0);
   const imzalar = new Set(dolu.map(imza));
   return {
@@ -137,6 +137,7 @@ function ortakAd(urunler: readonly KapsamUrunu[]): string {
  * kendi satırıdır. Sıra: ilk görülen (çağıran sonradan sıralar).
  */
 export function modelSatirlari<T extends KapsamUrunu>(urunler: readonly T[], aileler: readonly KapsamAilesi[]): ModelSatiri<T>[] {
+  const yazicilar = aileler.map(a => new Set(a.yazicilar.map(y => y.id)));
   const gruplar = new Map<string, T[]>();
   for (const u of urunler) {
     const anahtar = u.variantGroupId ? `g:${u.variantGroupId}` : `u:${u.productId}`;
@@ -145,9 +146,11 @@ export function modelSatirlari<T extends KapsamUrunu>(urunler: readonly T[], ail
     else gruplar.set(anahtar, [u]);
   }
   return [...gruplar.entries()].map(([anahtar, liste]) => {
-    const sirali = liste.length > 1 ? [...liste].sort((a, b) => a.name.localeCompare(b.name, "tr-TR")) : liste;
-    const varyantHucreleri = sirali.map((u) => aileler.map((a) => hucre([ailedekiParcalar(u, a)])));
-    const hucreler = aileler.map((a) => hucre(sirali.map((u) => ailedekiParcalar(u, a))));
+    const sirali = liste.length > 1 ? [...liste].sort((a, b) => adSirasi.compare(a.name, b.name)) : liste;
+    const dosyalar = sirali.map(u => yazicilar.map(ids => dedupeFiles(u.files.filter(f => ids.has(f.printerConfigId)))));
+    const varyantHucreleri = dosyalar.map(grup => grup.map(parcalar => hucre([parcalar])));
+    const hucreler = sirali.length === 1 ? varyantHucreleri[0] :
+      aileler.map((_, i) => hucre(dosyalar.map(grup => grup[i])));
     const benzersiz = dedupeFiles(sirali.flatMap((u) => u.files));
     const ad = sirali.length > 1 ? ortakAd(sirali) || sirali[0].variantGroupName || sirali[0].name : sirali[0].name;
     return {
@@ -227,17 +230,29 @@ export interface SatirAramasi {
 
 /** Satır adı, varyant adları ve parça adları üzerinde ara. */
 export function satirAra(satir: ModelSatiri, sorgu: string): SatirAramasi {
-  const q = sorgu.trim();
-  if (!q) return { eslesti: true, eslesenParca: 0 };
-  if (foldTr(satir.ad).includes(foldTr(q))) return { eslesti: true, eslesenParca: 0 };
-  let adEslesti = false;
-  const parcalar = new Set<string>();
-  for (const u of satir.urunler) {
-    const sonuc = searchProduct(u, q);
-    if (sonuc.nameMatched) adEslesti = true;
-    for (const id of sonuc.matchedFileIds) parcalar.add(id);
-  }
-  return { eslesti: adEslesti || parcalar.size > 0, eslesenParca: adEslesti ? 0 : parcalar.size };
+  return satirAramasi(sorgu)(satir);
+}
+
+const basliklar = new WeakMap<ModelSatiri, string>();
+
+export function satirAramasi(sorgu: string) {
+  const q = foldTr(sorgu.trim());
+  return (satir: ModelSatiri): SatirAramasi => {
+    if (!q) return { eslesti: true, eslesenParca: 0 };
+    let baslik = basliklar.get(satir);
+    if (baslik === undefined) {
+      baslik = foldTr(satir.ad);
+      basliklar.set(satir, baslik);
+    }
+    if (baslik.includes(q)) return { eslesti: true, eslesenParca: 0 };
+    let parcalar: Set<string> | undefined;
+    for (const u of satir.urunler) {
+      const sonuc = searchByText(u, q);
+      if (sonuc.nameMatched) return { eslesti: true, eslesenParca: 0 };
+      for (const id of sonuc.matchedFileIds) (parcalar ??= new Set()).add(id);
+    }
+    return { eslesti: !!parcalar, eslesenParca: parcalar?.size ?? 0 };
+  };
 }
 
 // ── Sıralama ───────────────────────────────────────────────────────────────────────────
@@ -248,7 +263,7 @@ const DURUM_SIRASI: Record<SatirDurumu, number> = { yok: 0, eksik: 1, tam: 2 };
 
 /** Girdi dizisini DEĞİŞTİRMEZ. */
 export function satirSirala<T extends ModelSatiri>(satirlar: readonly T[], sira: KapsamSirasi): T[] {
-  const ada = (a: T, b: T) => a.ad.localeCompare(b.ad, "tr-TR");
+  const ada = (a: T, b: T) => adSirasi.compare(a.ad, b.ad);
   const liste = [...satirlar];
   switch (sira) {
     case "eksik":

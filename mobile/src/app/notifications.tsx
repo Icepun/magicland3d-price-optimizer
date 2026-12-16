@@ -1,5 +1,5 @@
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { router } from "expo-router";
+import { useIsMutating, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { router, useIsFocused } from "expo-router";
 import { SymbolView, type SymbolViewProps } from "expo-symbols";
 import type { ReactNode } from "react";
 import { Alert, FlatList, RefreshControl, StyleSheet, View } from "react-native";
@@ -9,6 +9,7 @@ import { EmptyState, ErrorState, FadeInView, IconButton, Screen, ShimmerList, Su
 import { PressableScale } from "@/components/kit/PressableScale";
 import { PushDurumSatiri } from "@/components/PushDurumSatiri";
 import { bildirimleriKapat, getNotifications, type AppAlert, type NotificationsResult } from "@/lib/db/notifications";
+import { bildirimSirasi } from "@core/bildirim-listesi";
 import { formatNumber } from "@/lib/format";
 import { color, radius, space } from "@/theme/tokens";
 
@@ -23,20 +24,33 @@ import { color, radius, space } from "@/theme/tokens";
  */
 export default function NotificationsScreen() {
   const qc = useQueryClient();
+  const focused = useIsFocused();
+  const saving = useIsMutating({ mutationKey: ["notifications"] }) > 0;
   const { data, isLoading, refetch, isRefetching, error, isFetching } = useQuery({
     queryKey: ["notifications"],
     queryFn: getNotifications,
-    refetchInterval: 60_000,
+    enabled: focused && !saving,
+    refetchInterval: focused && !saving ? 60_000 : false,
   });
 
   const kapat = useMutation({
+    mutationKey: ["notifications"],
     mutationFn: (kapatilacak: AppAlert[]) => bildirimleriKapat(kapatilacak, data?.anlikKimlikler ?? []),
     onMutate: async (kapatilacak) => {
       await qc.cancelQueries({ queryKey: ["notifications"] });
       const idler = new Set(kapatilacak.map((a) => a.id));
       qc.setQueryData<NotificationsResult>(["notifications"], (old) => (old ? dropAlert(old, (a) => idler.has(a.id)) : old));
     },
-    onError: () => Alert.alert("Kapatılamadı", "Bağlantı sorunu — bildirimler geri getirildi."),
+    onError: (_error, failed) => {
+      // Yeni okuma da başarısız olabilir. Sadece bu isteğin satırlarını geri koy.
+      qc.setQueryData<NotificationsResult>(["notifications"], (old) => {
+        if (!old) return old;
+        const byId = new Map(failed.map((a) => [a.id, a]));
+        for (const a of old.alerts) byId.set(a.id, a);
+        return withAlerts(old, [...byId.values()].sort(bildirimSirasi));
+      });
+      Alert.alert("Kapatılamadı", "Bağlantı sorunu — bildirimler geri getirildi.");
+    },
     onSettled: () => qc.invalidateQueries({ queryKey: ["notifications"] }),
   });
 
@@ -77,8 +91,7 @@ export default function NotificationsScreen() {
       ) : (
         <FlatList
           data={alerts}
-          // Aynı id iki kez gelebiliyor (kalıcı + anlık uyarı çakışması) → sıra eklenerek tekil.
-          keyExtractor={(a, i) => `${a.id}:${i}`}
+          keyExtractor={(a) => a.id}
           contentContainerStyle={styles.list}
           refreshControl={<RefreshControl refreshing={isRefetching} onRefresh={refetch} tintColor={color.accentBright} />}
           // Bu telefonda bildirim açık mı — gelmiyorsa sebebi ve tek dokunuşluk çözüm burada.
@@ -99,7 +112,10 @@ export default function NotificationsScreen() {
 }
 
 function dropAlert(old: NotificationsResult, drop: (a: AppAlert) => boolean): NotificationsResult {
-  const alerts = old.alerts.filter((a) => !drop(a));
+  return withAlerts(old, old.alerts.filter((a) => !drop(a)));
+}
+
+function withAlerts(old: NotificationsResult, alerts: AppAlert[]): NotificationsResult {
   const critical = alerts.filter((a) => a.severity === "critical").length;
   const success = alerts.filter((a) => a.severity === "success").length;
   return { ...old, alerts, counts: { total: alerts.length, critical, warning: alerts.length - critical - success } };

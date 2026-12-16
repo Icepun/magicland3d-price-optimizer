@@ -13,7 +13,8 @@
  * ilk 4 MB). Sonuç dosya içeriğine bağlı olduğu için süreç boyunca önbellekte tutulur.
  */
 import fs from "node:fs";
-import { getR2Config, getObjectBytes, getObjectRange } from "./r2";
+import { dialogRange, sharedDialogRead } from "./print-dialog-read";
+import { getR2Config, getObjectBytes } from "./r2";
 import { processSingleton } from "@/core/printers/process-singleton";
 import { bambuNesneleriniCoz, bambuNesnePoligonlari } from "@/core/printers/bambu-objects";
 import { bambuNesneGirdileri, bambuNesneGirdileriAralikli } from "@/core/printers/model-colors";
@@ -22,11 +23,14 @@ import type { PartPolygon } from "@/app/printers/part-map";
 
 const BAS_OKUMA = 4 * 1024 * 1024;
 const TTL_MS = 6 * 60 * 60_000;
+const MAX_ENTRIES = 128;
+const readParts = sharedDialogRead<DosyaParcalari>("parts");
 
 export interface DosyaParcalari {
   parts: PartPolygon[];
   /** Parça seçilemiyorsa kullanıcıya tek satır neden. */
   neden?: string;
+  unavailable?: boolean;
 }
 
 interface ModelDosyasi {
@@ -55,7 +59,7 @@ async function basiOku(mf: ModelDosyasi): Promise<Buffer | null> {
   if (son < 0) return null;
   if (mf.r2Key) {
     const cfg = await getR2Config();
-    return cfg ? getObjectRange(mf.r2Key, cfg, 0, son) : null;
+    return cfg ? dialogRange(mf, mf.r2Key, cfg, 0, son) : null;
   }
   if (!mf.storedPath || !fs.existsSync(mf.storedPath)) return null;
   const fh = await fs.promises.open(mf.storedPath, "r");
@@ -83,13 +87,13 @@ async function bambuParcalari(mf: ModelDosyasi): Promise<DosyaParcalari> {
     const cfg = await getR2Config();
     if (cfg) {
       const key = mf.r2Key;
-      girdiler = await bambuNesneGirdileriAralikli((a, b) => getObjectRange(key, cfg, a, b), mf.sizeBytes);
+      girdiler = await bambuNesneGirdileriAralikli((a, b) => dialogRange(mf, key, cfg, a, b), mf.sizeBytes);
     }
   } else {
     const buf = await tamaminiOku(mf);
     if (buf) girdiler = bambuNesneGirdileri(buf);
   }
-  if (!girdiler) return { parts: [], neden: "Dosya okunamadı." };
+  if (!girdiler) return { parts: [], neden: "Dosya okunamadı.", unavailable: true };
   const bilgi = bambuNesneleriniCoz(girdiler.sliceInfo, girdiler.plakaJsonlari);
   if (!bilgi.etiketli) return { parts: [], neden: ETIKETSIZ };
   return { parts: bambuNesnePoligonlari(bilgi.nesneler) };
@@ -97,13 +101,13 @@ async function bambuParcalari(mf: ModelDosyasi): Promise<DosyaParcalari> {
 
 async function gcodeParcalari(mf: ModelDosyasi): Promise<DosyaParcalari> {
   const bas = await basiOku(mf);
-  if (!bas) return { parts: [], neden: "Dosya okunamadı." };
+  if (!bas?.length) return { parts: [], neden: "Dosya okunamadı.", unavailable: true };
   const tanimlar = excludeTanimlariniOku(bas.toString("utf8"));
   if (tanimlar.length) return { parts: tanimlar };
   // Komut yok ama yorum varsa yükleme komutları ekleyecek — aynı adları burada da üret.
   // Yorumlar dosyanın her yerinde olduğu için bu yolda dosyanın tamamı gerekir.
   if (!bas.includes("; printing object ")) return { parts: [], neden: ETIKETSIZ };
-  const tam = await tamaminiOku(mf);
+  const tam = bas.length === mf.sizeBytes ? bas : await tamaminiOku(mf);
   const eklenen = tam ? excludeObjectEkle(tam) : null;
   if (!eklenen) return { parts: [], neden: ETIKETSIZ };
   return {
@@ -118,17 +122,21 @@ async function gcodeParcalari(mf: ModelDosyasi): Promise<DosyaParcalari> {
 
 /** Dosyanın parçaları. `bambuHedef`: dosya bir Bambu yazıcıya mı gidecek. */
 export async function modelDosyaParcalari(mf: ModelDosyasi, bambuHedef: boolean): Promise<DosyaParcalari> {
-  const anahtar = `${mf.id}|${mf.contentMd5 ?? ""}|${mf.sizeBytes}|${bambuHedef ? "b" : "k"}`;
+  const anahtar = JSON.stringify([mf.id, mf.contentMd5, mf.sizeBytes, mf.r2Key, mf.storedPath, is3mf(mf), bambuHedef]);
   const hit = onbellek.get(anahtar);
   if (hit && Date.now() - hit.at < TTL_MS) return hit.sonuc;
 
-  // Kimlikler dosya türü + yazıcı türü eşleşince güvenilir: Bambu ↔ 3MF, Klipper ↔ G-code.
-  // Çapraz durumlarda (Bambu'ya ham G-code, U1'e 3MF) yazıcının göreceği adlar bilinemez.
-  let sonuc: DosyaParcalari;
-  if (is3mf(mf) !== bambuHedef) sonuc = { parts: [], neden: "Bu dosyada parça seçimi yapılamıyor." };
-  else if (bambuHedef) sonuc = await bambuParcalari(mf);
-  else sonuc = await gcodeParcalari(mf);
-
-  onbellek.set(anahtar, { at: Date.now(), sonuc });
-  return sonuc;
+  return readParts(anahtar, async () => {
+    // Bambu plakası ve Klipper G-code'u farklı nesne kimlikleri kullanır.
+    const sonuc: DosyaParcalari = is3mf(mf) !== bambuHedef
+      ? { parts: [], neden: "Bu dosyada parça seçimi yapılamıyor." }
+      : await (bambuHedef ? bambuParcalari(mf) : gcodeParcalari(mf));
+    // Geçici depolama sorunu altı saat boyunca parça seçimini kapatmasın.
+    if (!sonuc.unavailable) {
+      onbellek.delete(anahtar);
+      onbellek.set(anahtar, { at: Date.now(), sonuc });
+      if (onbellek.size > MAX_ENTRIES) onbellek.delete(onbellek.keys().next().value!);
+    }
+    return sonuc;
+  });
 }

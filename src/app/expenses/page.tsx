@@ -2,7 +2,7 @@
 
 import { AdBudgetCard } from "./ad-budget-card";
 import Link from "next/link";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { CalendarDays, Pencil, Plus, Receipt, RefreshCw, Repeat, Tags, Trash2, WalletCards } from "lucide-react";
 import { toast } from "sonner";
@@ -23,7 +23,7 @@ import { fetchJson } from "@/lib/fetch-json";
 import { cn, formatCurrency } from "@/lib/utils";
 import { KATEGORI_RENKLERI } from "@/lib/expense-admin-shared";
 import {
-  araliktakiler, aylaraGore, donemOzeti, kategoriAdi, kategoriDagilimi, periyotAraligi,
+  araliktakiler, aylaraGore, donemOzeti, ileriTarihliGiderler, kategoriAdi, kategoriDagilimi, periyotAraligi,
   type PeriyotTipi,
 } from "@/lib/expense-view";
 import { donemAnahtari } from "@/lib/recurring-expense";
@@ -51,6 +51,7 @@ interface ActualExpense {
 }
 
 interface ExpenseFormState {
+  requestId?: string;
   name: string;
   category: string;
   amount: string;
@@ -95,16 +96,16 @@ function paidAtInputValue(value: string) {
   return `${get("year")}-${get("month")}-${get("day")}`;
 }
 
+const giderTarihi = new Intl.DateTimeFormat("tr-TR", {
+  timeZone: "Europe/Istanbul",
+  day: "2-digit",
+  month: "long",
+  year: "numeric",
+});
+
 function formatDate(value: string) {
   const date = new Date(value);
-  return Number.isNaN(date.getTime())
-    ? "—"
-    : new Intl.DateTimeFormat("tr-TR", {
-        timeZone: "Europe/Istanbul",
-        day: "2-digit",
-        month: "long",
-        year: "numeric",
-      }).format(date);
+  return Number.isNaN(date.getTime()) ? "—" : giderTarihi.format(date);
 }
 
 function ExpenseForm({
@@ -131,6 +132,7 @@ function ExpenseForm({
       : { ...EMPTY_FORM, paidAt: todayInputValue() }
   );
 
+  const requestId = useRef<string | null>(null);
   const amount = Number(form.amount);
   const valid =
     form.name.trim().length > 0 &&
@@ -147,10 +149,16 @@ function ExpenseForm({
       className="space-y-4"
       onSubmit={(event) => {
         event.preventDefault();
-        if (valid) onSubmit(form);
+        if (!valid || pending) return;
+        if (initial) return onSubmit(form);
+        // Ağ hatasından sonra aynı form yeniden gönderilirse aynı ödeme kimliğini kullan.
+        requestId.current ??= Array.from(crypto.getRandomValues(new Uint32Array(4)), n =>
+          n.toString(16).padStart(8, "0")
+        ).join("");
+        onSubmit({ ...form, requestId: requestId.current });
       }}
     >
-      <div className="grid gap-4 sm:grid-cols-2">
+      <fieldset disabled={pending} className="grid min-w-0 gap-4 sm:grid-cols-2">
         <div className="sm:col-span-2">
           <Label htmlFor="expense-name">Gider adı *</Label>
           <Input
@@ -221,7 +229,7 @@ function ExpenseForm({
             className="flex w-full rounded-md border border-input bg-transparent px-3 py-2 text-sm shadow-sm outline-none transition-colors placeholder:text-muted-foreground focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/50"
           />
         </div>
-      </div>
+      </fieldset>
       <DialogFooter>
         <Button type="submit" disabled={!valid || pending}>
           {pending ? "Kaydediliyor..." : initial ? "Değişiklikleri Kaydet" : "Gideri Kaydet"}
@@ -249,10 +257,8 @@ export default function ExpensesPage() {
     refetchOnMount: true,
   });
 
-  const expenses = useMemo(
-    () => [...(query.data ?? [])].sort((a, b) => +new Date(b.paidAt) - +new Date(a.paidAt)),
-    [query.data]
-  );
+  // API tarihi ve oluşturulma anını birlikte sıralıyor.
+  const expenses = useMemo(() => query.data ?? [], [query.data]);
 
   /** Kullanıcının kendi kategori listesi — grafikteki renkler buradan gelir. */
   const categoriesQuery = useQuery<KategoriKaydi[]>({
@@ -300,7 +306,7 @@ export default function ExpensesPage() {
   const buAyReklamGideri = useMemo(() => {
     const ay = periyotAraligi("ay", nowMs);
     return araliktakiler(expenses, ay.basMs, ay.sonMs)
-      .filter((g) => /reklam/i.test(kategoriAdi(g)))
+      .filter((g) => /reklam/i.test(kategoriAdi(g)) || /reklam/i.test(g.name))
       .reduce((t, g) => t + (Number(g.amount) || 0), 0);
   }, [expenses, nowMs]);
   const dilimler = useMemo(
@@ -315,7 +321,10 @@ export default function ExpensesPage() {
         : donemGiderleri,
     [donemGiderleri, kategoriSuzgeci]
   );
-  const aylar = useMemo(() => aylaraGore(gorunenler), [gorunenler]);
+  const aylar = useMemo(() => {
+    const tumu = kategoriSuzgeci ? expenses.filter(g => kategoriAdi(g) === kategoriSuzgeci) : expenses;
+    return [...aylaraGore(gorunenler), ...ileriTarihliGiderler(tumu, nowMs)];
+  }, [gorunenler, expenses, kategoriSuzgeci, nowMs]);
 
   /**
    * Girilmiş ödemelerin "gider adı → hangi aylar" haritası.
@@ -413,12 +422,14 @@ export default function ExpensesPage() {
       fetchJson<ActualExpense>("/api/actual-expenses", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(payload(form)),
+        body: JSON.stringify({ ...payload(form), requestId: form.requestId }),
       }),
-    onSuccess: () => {
+    onSuccess: (expense) => {
       refreshFinance();
       setCreateOpen(false);
-      toast.success("Gider kaydedildi");
+      toast.success(Date.parse(expense.paidAt) > Date.now()
+        ? "İleri tarihli gider kaydedildi. Ödeme günü toplama eklenecek."
+        : "Gider kaydedildi");
     },
     onError: (error) =>
       toast.error(error instanceof Error ? error.message : "Gider kaydedilemedi"),
@@ -506,7 +517,7 @@ export default function ExpensesPage() {
       )}
 
       {/* Reklam bütçesi: gider LİSTESİNE girmez, ürün maliyetine yedirilir. */}
-      <AdBudgetCard buAyReklamGideri={buAyReklamGideri} />
+      <AdBudgetCard simdi={nowMs} buAyReklamGideri={buAyReklamGideri} />
 
       {query.isLoading ? (
         <div className="grid gap-3">
@@ -534,6 +545,8 @@ export default function ExpensesPage() {
             </Button>
           }
         />
+      ) : aylar.length === 0 ? (
+        <p className="text-center text-sm text-muted-foreground">Bu dönemde seçime uyan ödeme yok.</p>
       ) : (
         <div className="space-y-4">
           {/* Ay başlıklarıyla gruplu liste — hangi ayda ne kadar ödendiği başlıkta yazıyor,
@@ -542,7 +555,7 @@ export default function ExpensesPage() {
             <div key={ay.key} className="space-y-2">
               <div className="flex items-baseline justify-between gap-3 px-0.5">
                 <h2 className="text-xs font-semibold uppercase tracking-wider text-muted-foreground">
-                  {ay.label}
+                  {ay.label}{ay.key === "ileri" && " · Dönem toplamına dahil değil"}
                 </h2>
                 <span className="text-sm font-bold tabular-nums">{formatCurrency(ay.toplam)}</span>
               </div>
@@ -631,7 +644,7 @@ export default function ExpensesPage() {
         </DialogContent>
       </Dialog>
 
-      <Dialog open={tekrarOpen} onOpenChange={setTekrarOpen}>
+      <Dialog open={tekrarOpen} onOpenChange={(open) => !tekrarMutation.isPending && setTekrarOpen(open)}>
         <DialogContent>
           <DialogHeader>
             <DialogTitle>Her Ay Tekrarlayan Giderler</DialogTitle>
@@ -648,7 +661,7 @@ export default function ExpensesPage() {
         </DialogContent>
       </Dialog>
 
-      <Dialog open={createOpen} onOpenChange={setCreateOpen}>
+      <Dialog open={createOpen} onOpenChange={(open) => !createMutation.isPending && setCreateOpen(open)}>
         <DialogContent>
           <DialogHeader>
             <DialogTitle>Yeni Gider Ödemesi</DialogTitle>
@@ -662,7 +675,7 @@ export default function ExpensesPage() {
         </DialogContent>
       </Dialog>
 
-      <Dialog open={editing !== null} onOpenChange={(open) => !open && setEditing(null)}>
+      <Dialog open={editing !== null} onOpenChange={(open) => !open && !updateMutation.isPending && setEditing(null)}>
         <DialogContent>
           <DialogHeader>
             <DialogTitle>Gideri Düzenle</DialogTitle>

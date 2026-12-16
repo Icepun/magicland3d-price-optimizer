@@ -1,3 +1,4 @@
+import { reklamDonemiYazma } from "@core/ad-budget-sql";
 import { execute, query, writeBatch } from "@/lib/turso";
 import { dbEpochMs } from "@core/sqlite-date";
 import { tarifeDonemSiniri } from "@core/tariff-period";
@@ -87,7 +88,7 @@ export async function saveAdBudget(input: {
   );
   const varOlan = (cakisan as unknown as { validFrom: number }[])[0];
   if (varOlan) {
-    const t = new Date(Number(varOlan.validFrom)).toLocaleDateString("tr-TR");
+    const t = new Date(Number(varOlan.validFrom)).toLocaleDateString("tr-TR", { timeZone: "Europe/Istanbul" });
     throw new AdBudgetOverlapError(
       `${t} tarihinde başlayan bir reklam bütçesi zaten var. Yeni bütçe ondan sonraki bir tarihte başlamalı.`
     );
@@ -99,7 +100,7 @@ export async function saveAdBudget(input: {
   const kapanacaklar = await query<{ bas: number | null }>(
     `SELECT ${dbEpochMs("validFrom")} AS bas FROM AdBudget
       WHERE platform = ? AND (validTo IS NULL OR ${dbEpochMs("validTo")} >= ?)`,
-    [platform, kayitAniMs]
+    [platform, basMs]
   );
   const etkiBaslangici = Math.min(
     basMs,
@@ -111,24 +112,14 @@ export async function saveAdBudget(input: {
   // ⚠️ TARİHLER ISO METİN (masaüstü Prisma da öyle yazıyor). Epoch-ms sayı yazılırsa SQLite'ta
   // tamsayı < metin olduğu için dönem filtreleri bu satırları sessizce eler.
   // TEK PARÇA: eski dönem kapanıp yenisi yazılamazsa reklam bütçesi tamamen kaybolurdu.
-  await writeBatch([
-    {
-      sql: `UPDATE AdBudget SET validTo = ?
-             WHERE platform = ? AND (validTo IS NULL OR ${dbEpochMs("validTo")} >= ?)`,
-      args: [eskiBitis.toISOString(), platform, kayitAniMs],
-    },
-    {
-      sql: `INSERT INTO AdBudget (id, platform, dailyAmount, validFrom, validTo, isActive, createdAt)
-            VALUES (?, ?, ?, ?, NULL, 1, ?)`,
-      args: [
-        `ab_${Date.now().toString(36)}${Math.floor(Math.random() * 1e6).toString(36)}`,
-        platform,
-        dailyAmount,
-        startsAt.toISOString(),
-        new Date(kayitAniMs).toISOString(),
-      ],
-    },
-  ]);
+  const [, yeni] = await writeBatch(reklamDonemiYazma({
+    id: `ab_${Date.now().toString(36)}${Math.floor(Math.random() * 1e6).toString(36)}`,
+    platform, dailyAmount, basMs, baslangic: startsAt.toISOString(),
+    eskiBitis: eskiBitis.toISOString(), olusturma: new Date(kayitAniMs).toISOString(),
+  }));
+  if (yeni.rowsAffected !== 1) {
+    throw new AdBudgetOverlapError("Bütçe dönemi değişmiş. Listeyi yenileyip kontrol et.");
+  }
   return { baslangicMs: etkiBaslangici, platform };
 }
 
@@ -147,7 +138,13 @@ export async function stopAdBudget(id: string): Promise<ReklamZorlama | null> {
     `SELECT ${dbEpochMs("validFrom")} AS bas, platform FROM AdBudget WHERE id = ?`,
     [id]
   )) as unknown as { bas: number | null; platform: string }[];
-  await execute(`UPDATE AdBudget SET validTo = ? WHERE id = ?`, [new Date().toISOString(), id]);
+  const now = Date.now();
+  const result = await execute(
+    `UPDATE AdBudget SET validTo = ? WHERE id = ? AND isActive = 1
+       AND ${dbEpochMs("validFrom")} <= ? AND (validTo IS NULL OR ${dbEpochMs("validTo")} > ?)`,
+    [new Date(now).toISOString(), id, now, now]
+  );
+  if (!result.rowsAffected) throw new AdBudgetOverlapError("Bu bütçe şu anda yürürlükte değil. Listeyi yenile.");
   const bas = satir[0]?.bas == null ? Number.NaN : Number(satir[0].bas);
   return Number.isFinite(bas) ? { baslangicMs: bas, platform: String(satir[0].platform) } : null;
 }

@@ -38,11 +38,16 @@ function kutuAl<T>(ad: string): BayatKutu<T> {
 export interface BayatOnbellek<T> {
   /** Veriyi ver (yukarıdaki kurallarla). Dönen nesne PAYLAŞILIR — çağıran değiştirmemeli. */
   al(): Promise<T>;
+  /** Son kabul edilen veri. Okuma başlatmaz, geçersiz kılındığında boştur. */
+  mevcut(): T | undefined;
   /** Veriyi sil; sonraki `al()` taze veriyi bekler. */
   gecersizKil(): void;
 }
 
-export function bayatOnbellek<T>(ad: string, ttlMs: number, yukle: () => Promise<T>): BayatOnbellek<T> {
+export function bayatOnbellek<T>(
+  ad: string, ttlMs: number, yukle: () => Promise<T>,
+  yayinla?: (yeni: T, onceki: T | undefined) => void,
+): BayatOnbellek<T> {
   const kutu = kutuAl<T>(ad);
   const tazele = (): Promise<T> => {
     if (kutu.ucus) return kutu.ucus;
@@ -50,7 +55,11 @@ export function bayatOnbellek<T>(ad: string, ttlMs: number, yukle: () => Promise
     const p: Promise<T> = yukle()
       .then((data) => {
         // Yükleme sürerken geçersiz kılındıysa bu sonuç ESKİ veridir: çağırana dön ama saklama.
-        if (kutu.nesil === nesil) kutu.v = { at: Date.now(), data };
+        if (kutu.nesil === nesil) {
+          // Geç kalan veya başarısız bir sorgu çalışan bağlantıları kapatmamalı.
+          yayinla?.(data, kutu.v?.data);
+          kutu.v = { at: Date.now(), data };
+        }
         return data;
       })
       .catch((e) => {
@@ -75,6 +84,7 @@ export function bayatOnbellek<T>(ad: string, ttlMs: number, yukle: () => Promise
       }
       return Promise.resolve(v.data);
     },
+    mevcut: () => kutu.v?.data,
     gecersizKil(): void {
       bayatOnbellegiDusur(ad);
     },

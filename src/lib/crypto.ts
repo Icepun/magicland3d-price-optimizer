@@ -1,8 +1,8 @@
 import crypto from "node:crypto";
+import { encryptWithKey, decryptWithKey } from "../../electron/secret-cipher";
 import fs from "node:fs";
 import path from "node:path";
 
-const ALGORITHM = "aes-256-gcm";
 const KEY_FILE = ".trendyol-credentials.key";
 
 function getKeyMaterial(): string {
@@ -26,29 +26,11 @@ function getKey(): Buffer {
 }
 
 export function encryptSecret(value: string): string {
-  const iv = crypto.randomBytes(12);
-  const cipher = crypto.createCipheriv(ALGORITHM, getKey(), iv);
-  const encrypted = Buffer.concat([cipher.update(value, "utf8"), cipher.final()]);
-  const authTag = cipher.getAuthTag();
-
-  return [iv, authTag, encrypted].map((part) => part.toString("base64url")).join(".");
+  return encryptWithKey(value, getKey());
 }
 
 export function decryptSecret(value: string): string {
-  const [ivRaw, authTagRaw, encryptedRaw] = value.split(".");
-  if (!ivRaw || !authTagRaw || !encryptedRaw) return "";
-
-  const decipher = crypto.createDecipheriv(
-    ALGORITHM,
-    getKey(),
-    Buffer.from(ivRaw, "base64url")
-  );
-  decipher.setAuthTag(Buffer.from(authTagRaw, "base64url"));
-
-  return Buffer.concat([
-    decipher.update(Buffer.from(encryptedRaw, "base64url")),
-    decipher.final(),
-  ]).toString("utf8");
+  return decryptWithKey(value, getKey());
 }
 
 export function tryDecryptSecret(value?: string | null): string | null {

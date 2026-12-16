@@ -18,6 +18,13 @@ export function komisyonKuraliSirasi(
 ): number {
   const aScore = categoryMatchScore(a.categoryName, categoryName);
   const bScore = categoryMatchScore(b.categoryName, categoryName);
+  return puanlaKarsilastir(a, aScore, b, bScore);
+}
+
+function puanlaKarsilastir(
+  a: CommissionRuleInput, aScore: number,
+  b: CommissionRuleInput, bScore: number
+): number {
   if (aScore !== bScore) return bScore - aScore;
   if (a.priority !== b.priority) return b.priority - a.priority;
   const aBant = a.maxPrice - a.minPrice;
@@ -34,19 +41,24 @@ export function findCommissionRule(
   /** Verilirse yalnız o pazaryerinin kuralları uyar; verilmezse hepsi (eski davranış). */
   platform?: string
 ): CommissionRuleInput | undefined {
-  const active = rules.filter((r) => {
-    if (!r.isActive) return false;
-    if (platform && komisyonKuraliPlatformu(r) !== platform) return false;
-    if (salePrice < r.minPrice || salePrice > r.maxPrice) return false;
-    if (r.validFrom && date < r.validFrom) return false;
-    if (r.validTo && date > r.validTo) return false;
-    if (r.categoryName && categoryMatchScore(r.categoryName, categoryName) === 0) {
-      return false;
+  // Fiyat motoru her ürün/satır için tek kural ister. Adayları sıralamak yerine
+  // en iyi adayı tut. Kategori puanı her uygun kural için sadece bir kez hesaplanır.
+  let best: CommissionRuleInput | undefined;
+  let bestScore = 0;
+  for (const r of rules) {
+    if (!r.isActive) continue;
+    if (platform && komisyonKuraliPlatformu(r) !== platform) continue;
+    if (salePrice < r.minPrice || salePrice > r.maxPrice) continue;
+    if (r.validFrom && date < r.validFrom) continue;
+    if (r.validTo && date > r.validTo) continue;
+    const score = categoryMatchScore(r.categoryName, categoryName);
+    if (r.categoryName && score === 0) continue;
+    if (!best || puanlaKarsilastir(r, score, best, bestScore) < 0) {
+      best = r;
+      bestScore = score;
     }
-    return true;
-  });
-
-  return active.sort((a, b) => komisyonKuraliSirasi(a, b, categoryName))[0];
+  }
+  return best;
 }
 
 export function calculateCommission(

@@ -1,11 +1,9 @@
 "use client";
 
 import type { CSSProperties, ReactNode } from "react";
-import { ArrowDownRight, ArrowUpRight, Minus } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { AnimatedNumber } from "@/components/ui/animated-number";
-import { formatCurrency, formatNumber, formatPercent } from "@/lib/format";
-import { deltaTone, type StatDelta } from "@/app/reports/reports-view";
+import { formatCurrency, formatNumber } from "@/lib/format";
 
 /** Raporlar'ın bölüm kartı — sırayla belirir (gecikme `sira` ile). */
 export function RaporKart({
@@ -69,43 +67,6 @@ export function Para({ deger, kurus = false, className }: { deger: number; kurus
 /** Akan adet. */
 export function Adet({ deger, className }: { deger: number; className?: string }) {
   return <AnimatedNumber value={deger} className={cn("tabular-nums", className)} format={(n) => formatNumber(Math.round(n))} />;
-}
-
-const TON: Record<"good" | "bad" | "neutral", string> = {
-  good: "bg-emerald-500/12 text-emerald-300 ring-emerald-400/20",
-  bad: "bg-rose-500/12 text-rose-300 ring-rose-400/20",
-  neutral: "bg-white/[0.06] text-muted-foreground ring-white/10",
-};
-
-/** Önceki döneme göre değişim rozeti. `yuksekIyi=false` → artış kötü (gider). */
-export function DegisimRozeti({
-  degisim,
-  yuksekIyi = true,
-  tur = "para",
-  className,
-}: {
-  degisim: StatDelta | null;
-  yuksekIyi?: boolean;
-  tur?: "para" | "adet";
-  className?: string;
-}) {
-  // İki taraf da sıfır: söylenecek bir değişim yok.
-  if (!degisim || (degisim.diff === 0 && degisim.ratio == null)) return null;
-  const ton = deltaTone(degisim.diff, yuksekIyi);
-  const Ok = degisim.diff > 0 ? ArrowUpRight : degisim.diff < 0 ? ArrowDownRight : Minus;
-  const fark = tur === "para" ? formatCurrency(Math.abs(degisim.diff), { decimals: 0 }) : formatNumber(Math.abs(degisim.diff));
-  return (
-    <span
-      className={cn(
-        "inline-flex items-center gap-0.5 rounded-full px-1.5 py-0.5 text-[11px] font-semibold tabular-nums ring-1",
-        TON[ton],
-        className
-      )}
-    >
-      <Ok className="size-3" />
-      {degisim.ratio != null ? formatPercent(Math.abs(degisim.ratio), 0) : fark}
-    </span>
-  );
 }
 
 /** İnce, dolarak gelen yatay çubuk (0–1). */

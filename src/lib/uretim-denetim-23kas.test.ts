@@ -13,7 +13,11 @@ const db = vi.hoisted(() => ({
   filamentSpool: { findMany: vi.fn() },
   appSetting: { findUnique: vi.fn() },
 }));
-vi.mock("@/lib/prisma", () => ({ prisma: db }));
+const canli = vi.hoisted(() => ({
+  printerSnapshot: { findMany: vi.fn(async () => [] as unknown[]) },
+  filamentSpool: { aggregate: vi.fn(async () => ({ _sum: { remainingGrams: 625 }, _count: 1 })) },
+}));
+vi.mock("@/lib/prisma", () => ({ prisma: db, remotePrisma: { ...canli, $queryRawUnsafe: db.$queryRawUnsafe } }));
 vi.mock("@/lib/runtime-schema", () => ({ ensureRuntimeSchema: async () => {} }));
 // Önbellek her çağrıda hesaplasın (testler birbirini etkilemesin).
 vi.mock("@/lib/route-cache", () => ({ swr: (_k: string, _t: number, f: () => Promise<unknown>) => f() }));
@@ -108,6 +112,20 @@ describe("yazıcı kuyruğu", () => {
     db.printerSnapshot.findMany.mockResolvedValue([]);
     db.filamentSpool.findMany.mockResolvedValue([]);
   };
+
+  it("yerel kopya boşken relay'in güncel yazıcı durumunu okur", async () => {
+    kur(60);
+    canli.printerSnapshot.findMany.mockResolvedValueOnce([{
+      printerConfigId: "alt", status: "printing", online: true, etaSec: 1800,
+      productName: "Süren iş", updatedAt: new Date(),
+    }, {
+      printerConfigId: "ust", status: "idle", online: true, etaSec: null, productName: null, updatedAt: new Date(),
+    }]);
+    const q = await computeQueue(5);
+    expect(q.filament).toMatchObject({ remainingGrams: 625, spoolCount: 1 });
+    expect(q.printers[0]).toMatchObject({ online: true, busy: true, currentProductName: "Süren iş" });
+    expect(q.printers[1].jobs.map(j => j.productId)).toEqual(["u1"]);
+  });
 
   it("aynı model yazıcılar dosyayı paylaşır (2× U1), başka model paylaşmaz", async () => {
     kur(60);

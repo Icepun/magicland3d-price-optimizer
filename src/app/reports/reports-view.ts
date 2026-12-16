@@ -455,10 +455,10 @@ export function visibleRangeOptions(
 
 /** Bir tarihin verilen saat dilimindeki "YYYY-MM" anahtarı. Çözülemezse null. */
 export function monthKeyOf(
-  value: string | null | undefined,
+  value: string | number | null | undefined,
   timeZone: string
 ): string | null {
-  if (!value) return null;
+  if (value == null || value === "") return null;
   const date = new Date(value);
   if (Number.isNaN(date.getTime())) return null;
   const parts = zonedParts(date.getTime(), timeZone);

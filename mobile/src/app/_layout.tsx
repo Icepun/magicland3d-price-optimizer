@@ -20,7 +20,7 @@ import { AppQueryProvider } from "@/lib/query";
 import { Backdrop } from "@/components/kit/Backdrop";
 import { UpdateGate } from "@/components/UpdateGate";
 import { getDashboardData } from "@/lib/db/dashboard";
-import { syncFinanceFromCache } from "@/lib/finance-sync";
+import { finansOkumalariniIzle, syncFinanceFromCache } from "@/lib/finance-sync";
 import { refreshChangedStocks } from "@/lib/fresh-stocks";
 import { startPushRegistration } from "@/lib/push";
 import { color } from "@/theme/tokens";
@@ -110,18 +110,19 @@ function SplashGate({ fontsReady }: { fontsReady: boolean }) {
 function FinanceSyncGate() {
   const qc = useQueryClient();
   useEffect(() => {
-    // İlk deneme açılıştan biraz sonra: Panel'in verisi önbelleğe insin.
+    const izlemeyiBirak = finansOkumalariniIzle(qc);
+    // Ekranlar bekçi kurulmadan önce yüklendiyse de geçmişi yaz.
     const ilk = setTimeout(() => void syncFinanceFromCache(qc), 8000);
     const periyot = setInterval(() => void syncFinanceFromCache(qc), 10 * 60_000);
-    // Uygulama öne geldiğinde de dene (arka planda geçen sürede yeni sipariş gelmiş olabilir).
+    // Öne dönüşte eski listeyi hemen yazma. Yukarıdaki dinleyici ağ yanıtını bekler.
     // Aynı anda başka yerde değişen STOKLAR da çekilir: telefon arkadayken masaüstünde ya da
     // siparişle düşen stok, uygulamaya dönünce listede ve varyant grubunda eski kalmasın.
     const sub = AppState.addEventListener("change", (st) => {
       if (st !== "active") return;
-      void syncFinanceFromCache(qc);
       void refreshChangedStocks(qc);
     });
     return () => {
+      izlemeyiBirak();
       clearTimeout(ilk);
       clearInterval(periyot);
       sub.remove();

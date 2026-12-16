@@ -4,11 +4,10 @@ import { z } from "zod";
 import { prisma, remotePrisma } from "@/lib/prisma";
 import { ensureRuntimeSchema } from "@/lib/runtime-schema";
 import { jsonError } from "@/lib/api-error";
-import { dropBambuConns } from "@/core/printers/bambu";
-import { invalidatePrinterConfigs } from "@/core/printers/status-cache";
+import { printerSettings, samePrinterEndpoint } from "@/lib/printer-public";
+import { invalidatePrinterConfigs, yaziciBaglantisiniBirak } from "@/core/printers/status-cache";
 import { bustModelCaches } from "@/lib/cache-busting";
 import { clearMoonrakerCaps, clearMoonrakerPort } from "@/core/printers/moonraker";
-import { wsHostKapat } from "@/core/printers/moonraker-ws";
 import { yaziciModelDosyalariniSil } from "@/lib/model-file-cleanup";
 
 const UpdateSchema = z.object({
@@ -19,7 +18,7 @@ const UpdateSchema = z.object({
   host: z.string().min(1).optional(),
   port: z.coerce.number().int().min(1).max(65535).optional(),
   accent: z.string().nullable().optional(),
-  accessCode: z.string().nullable().optional(),
+  accessCode: z.string().trim().nullable().optional(),
   serial: z.string().nullable().optional(),
   enabled: z.boolean().optional(),
   sortOrder: z.coerce.number().int().optional(),
@@ -31,36 +30,37 @@ export async function PATCH(req: NextRequest, { params }: { params: Promise<{ id
     const { id } = await params;
     const data = UpdateSchema.parse(await req.json());
     const before = await prisma.printerConfig.findUnique({ where: { id } });
-    const updated = await prisma.printerConfig.update({ where: { id }, data });
-    // Bambu MQTT bağlantısını tazele: access code/host/serial değişikliği eski bağlantıda
-    // GEÇERSİZDİ (uygulama yeniden başlatılana dek bayat şifreyle reconnect); disable'da da
-    // zombie reconnect kalmasın. Eski VE yeni kimlikler düşürülür; sonraki sorgu taze kurar.
-    // Panel 15sn'lik yapılandırma önbelleğinden okuyor: geçersiz kılmazsak IP/port değişikliği
-    // 15 saniye boyunca ESKİ adrese sorulur ve kullanıcı "ulaşılamadı" görüp ayarı yanlış
-    // yaptığını sanar. Yetenek tablosu da adrese bağlı → o da unutulur.
+    if (!before) return NextResponse.json({ error: "Yazıcı bulunamadı." }, { status: 404 });
+    if ((data.type ?? before.type) !== "bambu") {
+      data.accessCode = null;
+    } else if (data.accessCode === undefined && !samePrinterEndpoint(before, data)) {
+      if (before.accessCode) {
+        return NextResponse.json({ error: "Bağlantı bilgileri değişti. Bambu erişim kodunu yeniden gir." }, { status: 400 });
+      }
+      data.accessCode = null;
+    }
+    // Eşzamanlı bir bağlantı değişikliği varsa başka cihaza kod yazma.
+    const { host, port, type, serial } = before;
+    const updated = await prisma.printerConfig.update({ where: { id, host, port, type, serial }, data });
     invalidatePrinterConfigs();
-    bustModelCaches(); // Model Kütüphanesi sütunları yazıcı listesinden geliyor
-    // Keşfedilen bağlantı portu da adrese bağlı: eski adresten kalan port yeni adrese
-    // uygulanırsa yazıcı "ulaşılamıyor" görünür.
-    if (before && (before.host !== updated.host || before.port !== updated.port)) {
+    bustModelCaches();
+    // İsim, sıra veya renk değişikliği açık MQTT oturumunu ve bekleyen parça
+    // iptallerini bozmamalı. Gerçek bağlantı değiştiğinde eski ölçümü de bırak.
+    const adresDegisti = before.type !== updated.type || before.host !== updated.host || before.port !== updated.port;
+    const kimlikDegisti = before.type === "bambu" &&
+      (before.serial !== updated.serial || before.accessCode !== updated.accessCode);
+    if (adresDegisti || kimlikDegisti || !updated.enabled) {
+      yaziciBaglantisiniBirak(before);
+    }
+    if (adresDegisti) {
       clearMoonrakerCaps(before.host);
       clearMoonrakerCaps(updated.host);
       clearMoonrakerPort(before.host);
       clearMoonrakerPort(updated.host);
-      // Kalıcı WebSocket de adrese bağlı: kapatılmazsa eski adrese sonsuza dek yeniden
-      // bağlanmaya çalışır ve yeni adres için ikinci bir bağlantı açılır.
-      wsHostKapat(before.host);
-      wsHostKapat(updated.host);
     }
-    // Yazıcı devre dışı bırakıldıysa da bağlantıyı bırak.
-    if (data.enabled === false && updated.type !== "bambu") wsHostKapat(updated.host);
-    if (before?.serial) dropBambuConns(before.host, before.serial);
-    if (updated.type === "bambu" && updated.serial && (data.enabled === false || before?.host !== updated.host || before?.serial !== updated.serial || before?.accessCode !== updated.accessCode)) {
-      dropBambuConns(updated.host, updated.serial);
-    }
-    return NextResponse.json(updated);
+    return NextResponse.json(printerSettings(updated), { headers: { "Cache-Control": "no-store" } });
   } catch (error) {
-    return jsonError(error);
+    return jsonError(error instanceof z.ZodError ? error : new Error("Yazıcı güncellenemedi. Listeyi yenileyip tekrar dene."));
   }
 }
 
@@ -93,16 +93,15 @@ export async function DELETE(req: NextRequest, { params }: { params: Promise<{ i
     await remotePrisma.printerSnapshot.deleteMany({ where: { printerConfigId: id } });
     await remotePrisma.printCommand.deleteMany({ where: { printerConfigId: id } });
     await prisma.printerConfig.delete({ where: { id } });
-    // Panel silinen yazıcıyı 15 saniye daha çizip LAN'da yoklamasın.
     invalidatePrinterConfigs();
-    bustModelCaches(); // Model Kütüphanesi sütunları yazıcı listesinden geliyor
-    if (cfg?.host) {
-      clearMoonrakerCaps(cfg.host);
-      clearMoonrakerPort(cfg.host);
-      wsHostKapat(cfg.host); // silinen yazıcıya yeniden bağlanma denemesi kalmasın
+    bustModelCaches();
+    if (cfg) {
+      yaziciBaglantisiniBirak(cfg);
+      if (cfg.type === "moonraker") {
+        clearMoonrakerCaps(cfg.host);
+        clearMoonrakerPort(cfg.host);
+      }
     }
-    // Silinen Bambu'nun MQTT bağlantısı zombie reconnect yapmasın.
-    if (cfg?.type === "bambu" && cfg.serial) dropBambuConns(cfg.host, cfg.serial);
     return NextResponse.json({ ok: true });
   } catch (error) {
     return jsonError(error);

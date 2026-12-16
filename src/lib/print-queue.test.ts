@@ -248,6 +248,27 @@ describe("bitiş saati", () => {
 });
 
 describe("yazıcılara dağıtım", () => {
+  it.each([
+    ["offline", false, 0],
+    ["paused", true, 0],
+    ["error", true, 0],
+    ["printing", true, 0],
+    ["idle", true, 121_000],
+    ["idle", true, NaN],
+  ] as const)("boş yazıcı dururken %s durumundaki yazıcıya ilk işi vermez (%s, %s)", (status, online, yas) => {
+    const sonuc = buildPrintQueue(girdi({
+      products: [urun("a", 4)],
+      printers: [yazici("p1"), yazici("p2")],
+      modelFiles: ["p1", "p2"].map(printerConfigId => ({ productId: "a", printerConfigId })),
+      snapshots: [
+        { printerConfigId: "p1", status, online, etaSec: null, productName: null, updatedAtMs: SIMDI - yas },
+        { printerConfigId: "p2", status: "idle", online: true, etaSec: null, productName: null, updatedAtMs: SIMDI },
+      ],
+    }));
+    expect(sonuc.printers[1].jobs.map(j => j.productId)).toEqual(["a"]);
+    if (yas !== 0) expect(sonuc.printers[0].online).toBe(false);
+  });
+
   it("iki yazıcıda da basılabilen işler yükü dengeler", () => {
     const sonuc = buildPrintQueue(
       girdi({
@@ -283,6 +304,8 @@ describe("yazıcılara dağıtım", () => {
             productName: "Süren iş",
             updatedAtMs: SIMDI,
           },
+          // Durum satırı olmayan cihazın boş olduğu varsayılamaz.
+          { printerConfigId: "p2", status: "idle", online: true, etaSec: null, productName: null, updatedAtMs: SIMDI },
         ],
       })
     );

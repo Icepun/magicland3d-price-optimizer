@@ -11,7 +11,7 @@
  *  • Hareket azaltma isteyen kullanıcıda kart dönmez, yalnız ilerleme değişince çizilir.
  */
 import { useEffect, useMemo, useRef } from "react";
-import { pencereGizliMi } from "@/lib/pencere-gorunur";
+import { gorunurKareler } from "@/lib/gcode-viz/gorunur-kareler";
 import * as THREE from "three";
 import type { VizPack, YolZamani } from "@/lib/gcode-viz/viz-pack";
 import { buildKartSahnesi, paketOkuyucu } from "@/lib/gcode-viz/kart-sahne";
@@ -101,30 +101,18 @@ export function KartUcBoyut({
     const ro = new ResizeObserver(boyutla);
     ro.observe(kutu);
 
-    let gorunur = true;
-    const io = new IntersectionObserver((e) => { gorunur = e.some((x) => x.isIntersecting); }, { threshold: 0.01 });
-    io.observe(kutu);
-
     const kayboldu = (e: Event) => {
       e.preventDefault();
       geriRef.current.onHata?.();
     };
     tuval.addEventListener("webglcontextlost", kayboldu);
 
-    let raf = 0;
-    let sonCizim = 0;
-    let sonT = performance.now();
     let sonGolge = -Infinity;
     let golgeBekliyor = true;
     let aci = Math.PI / 4;
     let hazir = false;
-    const dongu = (t: number) => {
-      raf = requestAnimationFrame(dongu);
-      if (pencereGizliMi() || !gorunur) { sonT = t; return; }
-      if (t - sonCizim < KARE_ARALIGI) return;
-      const dt = Math.min(0.1, (t - sonT) / 1000);
-      sonT = t;
-      sonCizim = t;
+    const dongu = (t: number, saniye: number) => {
+      const dt = Math.min(0.1, saniye);
       const g = girdiRef.current;
 
       // İlerleme: canlı ölçüm → akan nozul; yoksa katman kilidi; bittiyse tam model.
@@ -160,12 +148,11 @@ export function KartUcBoyut({
         geriRef.current.onHazir?.();
       }
     };
-    raf = requestAnimationFrame(dongu);
+    const durdur = gorunurKareler(dongu, { hedef: kutu, aralikMs: KARE_ARALIGI });
 
     return () => {
-      cancelAnimationFrame(raf);
+      durdur();
       ro.disconnect();
-      io.disconnect();
       tuval.removeEventListener("webglcontextlost", kayboldu);
       sahne.dispose();
       renderer.dispose();

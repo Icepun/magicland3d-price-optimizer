@@ -24,7 +24,7 @@ import { clearPricingQueryCache } from "@/lib/pricing-query-cache";
 /** Boş KDV alanı %0 DEĞİL (kârlar ~%16,7 şişerdi) — "gerekli" hatası. */
 const Schema = z.object({
   vatRate: z.preprocess(
-    (v) => (v === "" || v == null ? undefined : typeof v === "string" ? v.replace(",", ".") : v),
+    (v) => (v == null || (typeof v === "string" && !v.trim()) ? undefined : typeof v === "string" ? v.replace(",", ".") : v),
     z.coerce.number({ message: "KDV oranı gir" }).min(0, "0 ile 100 arasında olmalı").max(100, "0 ile 100 arasında olmalı")
   ),
 });
@@ -68,11 +68,13 @@ export default function SettingsPage() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ vatRate: String(data.vatRate) }),
       }),
-    onSuccess: () => {
+    onSuccess: (_, saved) => {
+      queryClient.setQueryData<Record<string, string>>(["app-settings"], (old) =>
+        old && { ...old, vatRate: String(saved.vatRate) });
       queryClient.invalidateQueries({ queryKey: ["app-settings"] });
       clearPricingQueryCache(queryClient);
       toast.success("KDV oranı kaydedildi");
-      form.reset(form.getValues());
+      form.reset(saved);
     },
     onError: (e) => toast.error(e instanceof Error ? e.message : "Kaydedilemedi"),
   });
@@ -97,17 +99,19 @@ export default function SettingsPage() {
         </CardHeader>
         <CardContent>
           <form
-            onSubmit={form.handleSubmit((d) => saveMutation.mutate(d))}
+            onSubmit={form.handleSubmit((d) => {
+              if (settings && form.formState.isDirty && !saveMutation.isPending) saveMutation.mutate(d);
+            })}
             className="space-y-4"
           >
             <div>
               <Label>KDV Oranı (%)</Label>
               <Input
                 type="number"
-                step="1"
+                step="any"
                 min="0"
                 max="100"
-                disabled={!settings}
+                disabled={!settings || saveMutation.isPending}
                 {...form.register("vatRate")}
               />
               {form.formState.errors.vatRate?.message && (
@@ -225,7 +229,8 @@ function DataManagementCard() {
       <CardContent className="space-y-4">
         <p className="text-xs text-muted-foreground leading-relaxed">
           Ürünlerini, maliyetlerini, kurallarını ve sipariş geçmişini tek dosyaya indirir.
-          Baskı dosyalarının kendisi dahil değildir. Bağlantı şifreleri dosyaya yazılmaz.
+          Baskı dosyaları ve Bambu erişim kodları yedeğe dahil değildir. Kayıtlı Bambu bağlantıları korunur.
+          Yeni bir kurulumda erişim kodunu Yazıcılar sayfasından yeniden gir.
         </p>
 
         <div className="grid grid-cols-2 gap-3">
@@ -290,34 +295,44 @@ interface TursoPublicSettings {
   url: string;
   hasAuthToken: boolean;
   authTokenMasked: string;
+  locked: boolean;
+  pending: boolean;
+  restartRequired: boolean;
   activeMode: "turso" | "local";
 }
 
 function TursoSyncCard() {
   const qc = useQueryClient();
-  const { data } = useQuery<TursoPublicSettings>({
+  const { data, isError, isLoading } = useQuery<TursoPublicSettings>({
     queryKey: ["turso-settings"],
-    queryFn: () => fetchJson("/api/turso/settings"),
+    queryFn: () => fetchJson("/api/turso/settings", { cache: "no-store" }),
   });
 
   const sourceUrl = data?.url ?? "";
-  const [urlDraft, setUrlDraft] = useState({ source: "", value: "" });
-  const url = urlDraft.source === sourceUrl ? urlDraft.value : sourceUrl;
-  const setUrl = (value: string) => setUrlDraft({ source: sourceUrl, value });
+  const [urlDraft, setUrlDraft] = useState<string | null>(null);
+  const url = urlDraft ?? sourceUrl;
   const [authToken, setAuthToken] = useState("");
   const [testResult, setTestResult] = useState<{ ok: boolean; message: string } | null>(null);
+  const changedAddress = url.trim() !== sourceUrl;
+  const keepToken = data?.hasAuthToken && !changedAddress;
+  const unsaved = changedAddress || Boolean(authToken.trim());
+
+  const applySaved = (settings: TursoPublicSettings) => {
+    qc.setQueryData(["turso-settings"], settings);
+    setUrlDraft(null);
+    setAuthToken("");
+    setTestResult(null);
+  };
 
   const save = useMutation({
-    // fetchJson: sunucu reddederse "kaydedildi" denmesin (eskiden hata gövdesi başarı sayılıyordu).
     mutationFn: () =>
-      fetchJson("/api/turso/settings", {
+      fetchJson<TursoPublicSettings>("/api/turso/settings", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ url, authToken: authToken || undefined }),
+        body: JSON.stringify({ url: url.trim(), authToken: authToken.trim() || undefined }),
       }),
-    onSuccess: () => {
-      qc.invalidateQueries({ queryKey: ["turso-settings"] });
-      setAuthToken("");
+    onSuccess: (settings) => {
+      applySaved(settings);
       toast.success("Bilgiler kaydedildi. Test edip uygulamayı yeniden başlat.");
     },
     onError: (e) => toast.error(e instanceof Error ? e.message : "Kaydedilemedi"),
@@ -326,6 +341,7 @@ function TursoSyncCard() {
   const test = useMutation({
     mutationFn: () =>
       fetchJson<{ ok: boolean; message: string }>("/api/turso/test", { method: "POST" }),
+    onMutate: () => setTestResult(null),
     onSuccess: (res) => {
       setTestResult(res);
       if (res.ok) toast.success("Bulut bağlantısı başarılı");
@@ -337,14 +353,15 @@ function TursoSyncCard() {
   });
 
   const disconnect = useMutation({
-    mutationFn: () => fetchJson("/api/turso/settings", { method: "DELETE" }),
-    onSuccess: () => {
-      qc.invalidateQueries({ queryKey: ["turso-settings"] });
-      setUrl("");
-      setTestResult(null);
-      toast.success("Bulut senkron kapatıldı. Yeniden başlatınca veriler bu bilgisayarda tutulur.");
+    mutationFn: () => fetchJson<TursoPublicSettings>("/api/turso/settings", { method: "DELETE" }),
+    onSuccess: (settings) => {
+      applySaved(settings);
+      toast.success("Bulut ayarı kaldırıldı. Yeniden başlatınca veriler bu bilgisayarda tutulur.");
     },
+    onError: (e: Error) => toast.error(e.message),
   });
+
+  const busy = isLoading || save.isPending || test.isPending || disconnect.isPending;
 
   const activeMode = data?.activeMode ?? "local";
 
@@ -370,9 +387,14 @@ function TursoSyncCard() {
           )}
         >
           {activeMode === "turso" ? (
-            <>✓ <strong>Bulut senkron açık</strong> — Mac ve Windows aynı veriyi görüyor.</>
+            <strong>Şu anda bulut veritabanı kullanılıyor.</strong>
           ) : (
-            <>Veriler şu an <strong>yalnızca bu bilgisayarda</strong> tutuluyor. Cihazlar arası senkron için aşağıdaki bilgileri gir.</>
+            <strong>Şu anda yerel veritabanı kullanılıyor.</strong>
+          )}
+          {data?.restartRequired && (
+            <span className="block mt-1">
+              {data.hasAuthToken ? "Yeni bağlantı" : "Yerel veritabanı"} uygulamayı yeniden başlatınca etkinleşir.
+            </span>
           )}
         </div>
 
@@ -386,7 +408,8 @@ function TursoSyncCard() {
           <Label className="text-xs">Veritabanı Adresi</Label>
           <Input
             value={url}
-            onChange={(e) => setUrl(e.target.value)}
+            disabled={busy}
+            onChange={(e) => { setUrlDraft(e.target.value); setTestResult(null); }}
             placeholder="libsql://magicland-hub-xxxx.turso.io"
           />
         </div>
@@ -394,15 +417,24 @@ function TursoSyncCard() {
           <Label className="text-xs">Erişim Anahtarı</Label>
           <Input
             type="password"
+            autoComplete="new-password"
+            disabled={busy}
             value={authToken}
-            onChange={(e) => setAuthToken(e.target.value)}
-            placeholder={data?.hasAuthToken ? data.authTokenMasked : "eyJ..."}
+            onChange={(e) => { setAuthToken(e.target.value); setTestResult(null); }}
+            placeholder={keepToken ? data.authTokenMasked : "eyJ..."}
           />
-          {data?.hasAuthToken && (
-            <p className="text-[10px] text-muted-foreground mt-1">
-              Anahtar kayıtlı. Değiştirmek istemiyorsan boş bırak.
+          {(isError || data?.locked || data?.pending) && (
+            <p role="alert" className="mt-2 text-xs text-amber-500">
+              {isError ? "Turso ayarları okunamadı."
+                : data?.locked ? "Kayıt açılamadı. Sistem anahtar deposunu kontrol et veya erişim anahtarını yeniden gir."
+                : "Kayıt korumalı depoya taşınamadı. Eski dosya anahtarı açık metin olarak içerebilir. Anahtar deposunu ve dosya izinlerini kontrol edip yeniden kaydet."}
             </p>
           )}
+          <p className="mt-1 text-[11px] text-muted-foreground">
+            {changedAddress && data?.hasAuthToken ? "Adres değişti. Yeni veritabanının anahtarını gir."
+              : unsaved ? "Bağlantıyı test etmeden önce değişiklikleri kaydet."
+              : keepToken ? "Anahtar kayıtlı. Değiştirmek istemiyorsan boş bırak." : ""}
+          </p>
         </div>
 
         {testResult && (
@@ -420,14 +452,14 @@ function TursoSyncCard() {
         )}
 
         <div className="grid grid-cols-3 gap-2">
-          <Button size="sm" onClick={() => save.mutate()} disabled={save.isPending || !url}>
+          <Button size="sm" onClick={() => save.mutate()} disabled={busy || !url.trim() || (!keepToken && !authToken.trim())}>
             {save.isPending ? "..." : "Kaydet"}
           </Button>
           <Button
             size="sm"
             variant="outline"
             onClick={() => test.mutate()}
-            disabled={test.isPending}
+            disabled={busy || unsaved || !keepToken}
           >
             {test.isPending ? "Test ediliyor…" : "Test Et"}
           </Button>
@@ -439,7 +471,7 @@ function TursoSyncCard() {
               if (confirm("Bulut senkron kapatılsın mı? Yeniden başlatınca veriler bu bilgisayarda tutulur."))
                 disconnect.mutate();
             }}
-            disabled={disconnect.isPending}
+            disabled={busy || (!sourceUrl && !data?.locked)}
           >
             Kaldır
           </Button>

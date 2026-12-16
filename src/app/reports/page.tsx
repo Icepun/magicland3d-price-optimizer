@@ -5,7 +5,7 @@ import Link from "next/link";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { BarChart3, RefreshCw, RotateCcw } from "lucide-react";
 import { cn } from "@/lib/utils";
-import { fetchJson } from "@/lib/fetch-json";
+import { financeQueryFn } from "@/lib/finance-query";
 import { useDakika, usePageHidden } from "@/lib/client-state";
 import { RaporOzet } from "@/components/reports/rapor-ozet";
 import { RaporTrend } from "@/components/reports/rapor-trend";
@@ -39,7 +39,7 @@ export default function ReportsPage() {
 
   const financeQuery = useQuery<FinanceResponse>({
     queryKey: ["finance-monthly", 12],
-    queryFn: () => fetchJson<FinanceResponse>("/api/finance/monthly?months=12", { cache: "no-store" }),
+    queryFn: financeQueryFn<FinanceResponse>("/api/finance/monthly?months=12"),
     staleTime: 60_000,
     gcTime: 30 * 60_000,
     // Genel varsayılan false; mount'ta bayatlık sorulmazsa düşürülen sorgu eski rakamla dönerdi.
@@ -64,7 +64,7 @@ export default function ReportsPage() {
 
   const dokumQuery = useQuery<KarDokumuYaniti>({
     queryKey: ["finance-dokum", seciliAy],
-    queryFn: () => fetchJson<KarDokumuYaniti>(`/api/finance/monthly?section=dokum&month=${encodeURIComponent(seciliAy ?? "")}`),
+    queryFn: financeQueryFn<KarDokumuYaniti>(`/api/finance/monthly?section=dokum&month=${encodeURIComponent(seciliAy ?? "")}`),
     enabled: Boolean(seciliAy),
     staleTime: 60_000,
     gcTime: 30 * 60_000,
@@ -75,20 +75,21 @@ export default function ReportsPage() {
     [dokumQuery.data, ozet]
   );
   // Döküm aylık özetten ESKİ okunmuşsa (arada sipariş geldi) bir kez yenilenir.
-  const yenilenenDokum = useRef<number>(0);
+  const yenilenenDokum = useRef(new Map<string, number>());
   useEffect(() => {
-    if (!selale?.eskimis || dokumQuery.isFetching) return;
+    if (!seciliAy || !selale?.eskimis || dokumQuery.isFetching) return;
     if (dokumQuery.dataUpdatedAt >= financeQuery.dataUpdatedAt) return;
-    if (yenilenenDokum.current === financeQuery.dataUpdatedAt) return;
-    yenilenenDokum.current = financeQuery.dataUpdatedAt;
-    void dokumQuery.refetch();
-  }, [selale?.eskimis, dokumQuery, financeQuery.dataUpdatedAt]);
+    if (yenilenenDokum.current.get(seciliAy) === financeQuery.dataUpdatedAt) return;
+    yenilenenDokum.current.set(seciliAy, financeQuery.dataUpdatedAt);
+    void queryClient.invalidateQueries({ queryKey: ["finance-dokum", seciliAy], exact: true });
+  }, [selale?.eskimis, dokumQuery.isFetching, dokumQuery.dataUpdatedAt, financeQuery.dataUpdatedAt, queryClient, seciliAy]);
 
   const [hesapAyi, setHesapAyi] = useState<string | null>(null);
 
   const yenile = () => {
     void queryClient.invalidateQueries({ queryKey: ["finance-monthly"] });
     void queryClient.invalidateQueries({ queryKey: ["finance-dokum"] });
+    void queryClient.invalidateQueries({ queryKey: ["products", "profitability"], exact: true });
   };
 
   const tazelik = finance && simdi ? freshnessLine(finance.generatedAt, finance.lastOrderSyncAt, simdi) : null;
@@ -98,6 +99,7 @@ export default function ReportsPage() {
   const baglantiYok = !finance && financeQuery.fetchStatus === "paused";
 
   const ayVerisi = ozet?.ay ?? null;
+  const platformlar = useMemo(() => ayVerisi ? platformSatirlari(ayVerisi) : [], [ayVerisi]);
   const urunAyi = seciliAy ? finance?.products?.byMonth?.[seciliAy] ?? null : null;
   const hazirlik = seciliAy ? finance?.recalcReadiness?.months.find((m) => m.month === seciliAy) : undefined;
   const yenidenHesaplanabilir = hazirlik?.recalculableOrders ?? 0;
@@ -115,14 +117,15 @@ export default function ReportsPage() {
   return (
     <div className="mx-auto w-full max-w-[1400px] space-y-5 p-6 pb-10">
       {/* BAŞLIK */}
-      <header className="flex flex-col gap-4 animate-in fade-in slide-in-from-top-2 duration-500 motion-reduce:animate-none lg:flex-row lg:items-end lg:justify-between">
+      <header className="flex flex-wrap items-end justify-between gap-4 animate-in fade-in slide-in-from-top-2 duration-500 motion-reduce:animate-none">
         <div className="flex items-center gap-3">
-          <span className="grid size-11 place-items-center rounded-2xl bg-gradient-to-br from-[#9B5CFF] to-[#4F8CFF] text-white shadow-[0_12px_30px_-12px_rgba(122,126,255,0.9)]">
+          <span className="grid size-11 shrink-0 place-items-center rounded-2xl bg-gradient-to-br from-[#9B5CFF] to-[#4F8CFF] text-white shadow-[0_12px_30px_-12px_rgba(122,126,255,0.9)]">
             <BarChart3 className="size-5" />
           </span>
           <div>
             <h1 className="text-2xl font-semibold tracking-tight">Raporlar</h1>
             <p className={cn("text-xs", tazelik?.stale ? "text-[#C9D2F2]" : "text-muted-foreground")}>
+              {financeQuery.isRefetchError && <span role="status">Özet güncellenemedi. Son başarılı sonuç gösteriliyor. </span>}
               {tazelik?.text ?? "Satışların, kârın ve giderlerin ay ay özeti."}
             </p>
           </div>
@@ -130,7 +133,7 @@ export default function ReportsPage() {
 
         <div className="flex min-w-0 items-center gap-2">
           {aylar.length > 0 && (
-            <div className="flex min-w-0 gap-1 overflow-x-auto rounded-xl bg-white/[0.04] p-1 ring-1 ring-white/[0.08] [scrollbar-width:none]">
+            <div className="flex min-w-0 flex-wrap gap-1 rounded-xl bg-white/[0.04] p-1 ring-1 ring-white/[0.08]">
               {aylar.slice(-12).map((a) => {
                 const aktif = a.month === seciliAy;
                 return (
@@ -202,7 +205,7 @@ export default function ReportsPage() {
           </Link>
         </div>
       ) : (
-        <div key={seciliAy} className="space-y-5">
+        <div className="space-y-5">
           <RaporOzet ozet={ozet} donem={donem} trend={trend} />
 
           <div className="grid gap-5 xl:grid-cols-5">
@@ -214,15 +217,15 @@ export default function ReportsPage() {
               sira={5}
               className="xl:col-span-3"
             />
-            <RaporPlatformlar satirlar={platformSatirlari(ayVerisi)} sira={6} className="xl:col-span-2" />
+            <RaporPlatformlar satirlar={platformlar} sira={6} className="xl:col-span-2" />
           </div>
 
           <div className="grid gap-5 xl:grid-cols-5">
             <RaporDokum
               selale={selale}
               yukleniyor={dokumQuery.isLoading || dokumQuery.isFetching}
-              hata={dokumQuery.isError && !dokumQuery.data}
-              onYenile={() => void dokumQuery.refetch()}
+              hata={dokumQuery.isError}
+              onYenile={() => void queryClient.invalidateQueries({ queryKey: ["finance-dokum", seciliAy], exact: true })}
               sira={7}
               className="xl:col-span-3"
             />

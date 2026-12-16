@@ -13,6 +13,7 @@ import { computeOrderProfit, getProductMap, type OrderProfit } from "@/lib/order
 import type { Rules } from "@/lib/profit";
 import type { ProductDetail } from "@/lib/db/product-detail";
 import { isPersistableOrderId } from "@core/trendyol-order-id";
+import { orderPrepKind } from "./prep";
 
 /**
  * AYLIK FİNANS GEÇMİŞİNİN YAZILMASI — artık Raporlar EKRANINA bağlı değil.
@@ -66,12 +67,20 @@ export function buildFinanceSnapshots(
       revenue: op.revenue,
       profit: op.profit,
       profitPartial: op.partial,
-      statusKind: iptal ? "cancelled" : "active",
+      // Masaüstünün açık/kargoda/teslim bilgisini genel bir "active" değeriyle ezme.
+      statusKind: iptal ? "cancelled" : orderPrepKind(o),
       currency: o.currency ?? "TRY",
       // Gerçek komisyon bilgisi de yazılır — masaüstünün "platform kaynaklı" kârı korunur.
       profitSource: op.profitSource,
       estimatedCommission: op.estimatedCommission,
       actualCommission: op.actualCommission,
+      cargoContext: op.cargoContext,
+      cargo: op.dokum?.kargo,
+      actualFees: op.actualFees,
+      inputVatCredit: op.dokum?.kdvIadesi,
+      outputVat: op.dokum?.satisKdv,
+      // İade geçmişini eksik verili turda silme.
+      returnLoss: op.dokum?.iade ?? undefined,
       // KALEMLER: ürün bazlı satış geçmişi (`OrderItemSnapshot`). Telefonla çalışılan günlerde
       // masaüstü kapalıysa bu satırlar hiç yazılmıyordu; pazaryeri penceresi kayınca o gün bir
       // daha geri gelmiyor ve "satış hızı" ile ürün kırılımı eksik kalıyordu.
@@ -92,13 +101,27 @@ export function buildFinanceSnapshots(
 
 /** İki senkron arası en kısa süre — aynı veriyi dakikada bir yeniden yazmanın anlamı yok. */
 const MIN_ARALIK_MS = 10 * 60_000;
-let sonCalisma = 0;
-let calisiyor = false;
-/** En son yazılan kümenin parmak izi — veri değişmediyse ağa hiç gidilmez. */
-let sonImza = "";
+const sonYazim = new WeakMap<QueryClient, { zaman: number; imza: string; siparisZamani: number }>();
+const suren = new WeakMap<QueryClient, Promise<void>>();
+const girdiler = ["orders", "match-products", "rules", "settings"];
+
+/** Uzayan açılışta veya bağlantı dönüşünde son başarılı okumanın ardından bir kez dene. */
+export function finansOkumalariniIzle(qc: QueryClient): () => void {
+  let bekleyen: ReturnType<typeof setTimeout> | undefined;
+  const birak = qc.getQueryCache().subscribe(olay => {
+    if (olay.type !== "updated" || olay.action.type !== "success" || olay.action.manual ||
+        !girdiler.includes(String(olay.query.queryKey[0]))) return;
+    clearTimeout(bekleyen);
+    bekleyen = setTimeout(() => void syncFinanceFromCache(qc), 1_500);
+  });
+  return () => {
+    clearTimeout(bekleyen);
+    birak();
+  };
+}
 
 /**
- * Önbellekteki veriyle finans geçmişini yaz. Ağ isteği AÇMAZ, veri yoksa sessizce çıkar.
+ * Önbellekteki veriyle finans geçmişini yaz. Eksik girdileri kendisi indirmez.
  * `zorla` yalnız Raporlar ekranı için: kullanıcı oradayken beklemesin.
  * `zorlaKarYaz` reklam bütçesi değiştiğinde: donmuş kârlar yeni reklam payıyla yeniden yazılır,
  * yoksa Raporlar eski (reklamsız, yüksek) kârı göstermeye devam eder. YALNIZ bütçe aralığındaki
@@ -109,8 +132,20 @@ export async function syncFinanceFromCache(
   qc: QueryClient,
   { zorla = false, zorlaKarYaz = false }: { zorla?: boolean; zorlaKarYaz?: ReklamZorlama | false } = {}
 ): Promise<void> {
-  if (calisiyor) return;
+  // Eşzamanlı tetiklemede önceki yazımı bekle, sonra güncel önbelleği yeniden kontrol et.
+  while (suren.has(qc)) await suren.get(qc)?.catch(() => {});
   const simdi = Date.now();
+  for (const kok of girdiler) {
+    const durum = qc.getQueryState([kok]);
+    // Diskten alınan veri gösterilebilir. Başarılı bir tazelemeden önce geçmişe yazılamaz.
+    if (!durum || durum.isInvalidated || durum.status !== "success" || durum.fetchStatus !== "idle") return;
+  }
+  const siparisZamani = qc.getQueryState(["orders"])!.dataUpdatedAt;
+  // Ekran uzun süre açık kaldığında zamanlayıcı eski bir satışı yeni iadenin üzerine yazmasın.
+  if (simdi - siparisZamani > MIN_ARALIK_MS || siparisZamani > simdi + 60_000) return;
+  const son = sonYazim.get(qc);
+  const sonCalisma = son?.siparisZamani === siparisZamani ? son.zaman : -Infinity;
+  const sonImza = son?.imza;
   if (!zorla && !zorlaKarYaz && simdi - sonCalisma < MIN_ARALIK_MS) return;
 
   const orders = qc.getQueryData<OrdersResult>(["orders"]);
@@ -126,22 +161,26 @@ export async function syncFinanceFromCache(
   const snapshots = buildFinanceSnapshots(orders.orders, products, rules, settings);
   if (snapshots.length === 0) return;
 
-  // Aynı sonuç tekrar yazılmasın: sipariş sayısı + kâr toplamı yeterli bir parmak izi.
-  const imza = `${snapshots.length}:${snapshots.reduce((t, s) => t + (s.profit ?? 0), 0).toFixed(2)}`;
+  // İade zararı ve kutu bilgisi, satış kârı toplamı aynı kalırken değişebilir.
+  const imza = JSON.stringify(snapshots.map(s => [
+    s.platform, s.externalOrderId, s.statusKind, s.revenue, s.profit, s.profitPartial,
+    s.profitSource, s.actualCommission, s.actualFees, s.cargoContext, s.returnLoss, s.items?.length,
+  ]));
   if (!zorla && !zorlaKarYaz && imza === sonImza) {
-    sonCalisma = simdi;
+    sonYazim.set(qc, { zaman: simdi, imza, siparisZamani });
     return;
   }
 
-  calisiyor = true;
+  const istek = syncOrderFinanceSnapshots(snapshots, { zorlaKarYaz });
+  suren.set(qc, istek);
   try {
-    await syncOrderFinanceSnapshots(snapshots, { zorlaKarYaz });
-    sonCalisma = Date.now();
-    sonImza = imza;
+    await istek;
+    sonYazim.set(qc, { zaman: Date.now(), imza, siparisZamani });
     void qc.invalidateQueries({ queryKey: ["monthly-finance"] });
-  } catch {
-    /* ağ hatası — bir sonraki turda yeniden denenir; kullanıcıya gösterilecek bir şey yok */
+  } catch (hata) {
+    // Raporlar ekranının uyarısı çalışsın. Arka plan turunda imza ilerlemez.
+    if (zorla) throw hata;
   } finally {
-    calisiyor = false;
+    suren.delete(qc);
   }
 }

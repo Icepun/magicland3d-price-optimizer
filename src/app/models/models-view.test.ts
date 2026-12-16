@@ -129,6 +129,15 @@ describe("arama", () => {
     expect(searchProduct(urun, "gövde").matchedFileIds).toEqual(["b"]);
   });
 
+  it("etiketli parçanın özgün dosya adını da bulur, aynı parçayı iki kez saymaz", () => {
+    expect(searchProduct(urun, "body").matchedFileIds).toEqual(["b"]);
+    const file = { id: "x", label: "Farlar", originalName: "Farlar E30.gcode" };
+    const model = { name: "BMW", files: [file] };
+    expect(searchProduct(model, "farlar").matchedFileIds).toEqual(["x"]);
+    file.label = "Ön aydınlatma";
+    expect(searchProduct(model, "on aydinlatma").matchedFileIds).toEqual(["x"]);
+  });
+
   it("boş sorgu her ürünü geçirir", () => {
     const hit = searchProduct(urun, "   ");
     expect(hit.matches).toBe(true);

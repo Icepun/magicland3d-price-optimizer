@@ -16,7 +16,7 @@ import type { EtkilenenSiparisler } from "@/lib/order-line-links";
 export function siparisleriTazele(e: EtkilenenSiparisler): void {
   const onbellekleriDusur = () => {
     invalidateOrdersCache();
-    bustCaches(["dashboard:", "finance-monthly:", "products:profitability", "planner-queue:"]);
+    bustCaches(["dashboard:", "finance-monthly:", "products:profitability", "planner-queue:", "satis-hizi:"]);
   };
   onbellekleriDusur();
   if (e.externalOrderIds.length === 0 || e.aylar.length === 0) return;

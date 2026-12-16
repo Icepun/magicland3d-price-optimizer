@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { computeOrderProfit, type OrderProfitInput, type OrderProfitProduct } from "./order-profit";
+import { computeOrderProfit, resolveOrderProfit, gercekKesintiToplami, kdvIadesiKalemleri, type OrderProfitInput, type OrderProfitProduct } from "./order-profit";
 
 /**
  * KISMİ İADE (Berke'nin kararı, 9 Ara 2026: "iade edilen ürünü düş"). İade edilen adet ciroya,
@@ -118,5 +118,55 @@ describe("kısmi iade — sipariş kârı", () => {
       })
     );
     expect(b).toEqual(a);
+  });
+});
+
+describe("Kısmi iade sonrası gidiş kutusu ve gerçek dönüş faturası", () => {
+  it("satış geçmişinden tamamen düşen satırın desisini ikinci hesapta da korur", () => {
+    const g = iadeli();
+    const ilk = computeOrderProfit(g);
+    const tekrar = computeOrderProfit({
+      ...g, lines: [g.lines[0]], kargo: { ...g.kargo, iadeKutusu: ilk.iadeKutusu },
+    });
+    expect(tekrar.cargoDesi).toBe(4);
+    expect(tekrar.cargoCost).toBe(ilk.cargoCost);
+    expect(tekrar.profit).toBe(ilk.profit);
+    expect(computeOrderProfit({ ...g, kargo: { ...g.kargo, iadeKutusu: ilk.iadeKutusu } }).cargoDesi).toBe(4);
+  });
+
+  it("ürün maliyetinden bağımsız olarak bilinen desiyi kullanır", () => {
+    const g = iadeli();
+    g.lines[1].product = urun("b", { desi: 5, productionCostKnown: false });
+    const r = computeOrderProfit(g);
+    expect(r.cargoDesi).toBe(7);
+    expect(r.desiEstimated).toBe(false);
+    g.lines[1].product = urun("b", { desi: null });
+    expect(computeOrderProfit(g).desiEstimated).toBe(true);
+  });
+
+  it("sıfır desili ürün de ilk paketteyken tek ürünün sabit kargosuna dönmez", () => {
+    const g = iadeli();
+    g.lines[0].product!.listing!.cargoCost = 12;
+    g.lines[1].product = urun("b", { desi: 0 });
+    expect(computeOrderProfit(g).cargoDesi).toBe(2);
+  });
+
+  it("yalnız kesinleşmiş kısmi iadede doğrulanan 60 TL dönüş faturasını bir kez düşer", () => {
+    const financial = { actualCommission: 60, settlementRevenue: 300, actualCargo: 120 };
+    const once = resolveOrderProfit(iadeli(), { financial });
+    const fatura = { ...financial, actualReturnCargo: 60 };
+    const r = resolveOrderProfit(iadeli(), { financial: fatura });
+    expect(once.profit! - r.profit!).toBeCloseTo(50);
+    expect(r.inputVatCredit - once.inputVatCredit).toBeCloseTo(10);
+    expect(r.actualReturnCargo).toBe(60);
+    expect(r.cargoCost).toBe(120);
+    expect(gercekKesintiToplami(r)).toBe(180);
+    expect(kdvIadesiKalemleri(r).find(s => s.anahtar === "kargo")?.tutar).toBe(30);
+    for (const noCharge of [
+      resolveOrderProfit(girdi({ orderTotal: 300 }), { financial: fatura }),
+      resolveOrderProfit(iadeli(), { statusKind: "cancelled", financial: fatura }),
+      resolveOrderProfit(iadeli(), { financial: { ...fatura, settlementRevenue: 600 } }),
+      resolveOrderProfit(iadeli(), { financial: { ...fatura, actualReturnCargo: -1 } }),
+    ]) expect(noCharge.actualReturnCargo).toBeNull();
   });
 });

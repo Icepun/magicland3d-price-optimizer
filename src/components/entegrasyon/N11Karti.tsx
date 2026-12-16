@@ -1,13 +1,14 @@
 "use client";
 
 import { useState } from "react";
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { toast } from "sonner";
 import { CheckCircle2, KeyRound, PlugZap, RefreshCw } from "lucide-react";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
+import { useBaglantiAyari } from "./BaglantiFormu";
 import { fetchJson } from "@/lib/fetch-json";
 
 interface N11AcikAyarlar {
@@ -19,10 +20,8 @@ interface N11AcikAyarlar {
 /** n11 bağlantısı: API anahtarı + şifresi (n11 Satıcı Paneli → Hesabım → API Hesapları) ve deneme. */
 export function N11Karti() {
   const qc = useQueryClient();
-  const { data: ayarlar } = useQuery<N11AcikAyarlar>({
-    queryKey: ["n11-settings"],
-    queryFn: () => fetchJson("/api/n11/settings"),
-  });
+  const ayar = useBaglantiAyari<N11AcikAyarlar>("n11");
+  const ayarlar = ayar.data;
   const [anahtar, setAnahtar] = useState("");
   const [sifre, setSifre] = useState("");
   const [sonuc, setSonuc] = useState<{ urun: number; siparis: number } | null>(null);
@@ -36,8 +35,8 @@ export function N11Karti() {
         body: JSON.stringify({ appKey: anahtar || undefined, appSecret: sifre || undefined }),
       }),
     onSuccess: (d) => {
-      qc.setQueryData(["n11-settings"], d);
-      qc.invalidateQueries({ queryKey: ["integrations-status"] });
+      ayar.kaydedildi(d);
+      setEsitleme(null);
       setAnahtar("");
       setSifre("");
       setSonuc(null);
@@ -75,6 +74,7 @@ export function N11Karti() {
       qc.invalidateQueries({ queryKey: ["products"] });
       qc.invalidateQueries({ queryKey: ["dashboard"] });
       qc.invalidateQueries({ queryKey: ["app-settings"] });
+      qc.invalidateQueries({ queryKey: ["integrations-status", "ozet"] });
       qc.invalidateQueries({ queryKey: ["unmatched-listings"] });
     },
     onError: (e: Error) => {
@@ -83,6 +83,8 @@ export function N11Karti() {
     },
   });
 
+  if (ayar.bekleme) return ayar.bekleme;
+  const mesgul = kaydet.isPending || ayar.yenileniyor || dene.isPending || esitle.isPending;
   const hazir = Boolean(ayarlar?.anahtarVar && ayarlar.sifreVar);
   const degisti = anahtar.trim() !== "" || sifre.trim() !== "";
 
@@ -99,7 +101,7 @@ export function N11Karti() {
             )}
           </CardTitle>
           <p className="text-[11px] text-muted-foreground mt-1">
-            n11 Satıcı Paneli → Hesabım → API Hesapları&apos;ndaki anahtar ve şifreyi gir. Bilgiler yalnız bu bilgisayarda saklanır.
+            n11 Satıcı Paneli → Hesabım → API Hesapları&apos;ndaki anahtar ve şifreyi gir. Bulut eşitlemesi açıksa bilgiler diğer cihazlarla şifreli olarak paylaşılır.
           </p>
         </CardHeader>
         <CardContent>
@@ -107,12 +109,13 @@ export function N11Karti() {
             className="space-y-3"
             onSubmit={(e) => {
               e.preventDefault();
-              kaydet.mutate();
+              if (degisti && !mesgul) kaydet.mutate();
             }}
           >
             <div>
               <Label className="text-xs">API Anahtarı</Label>
               <Input
+                disabled={mesgul}
                 value={anahtar}
                 onChange={(e) => setAnahtar(e.target.value)}
                 autoComplete="off"
@@ -123,13 +126,14 @@ export function N11Karti() {
               <Label className="text-xs">API Şifresi</Label>
               <Input
                 type="password"
+                disabled={mesgul}
                 value={sifre}
                 onChange={(e) => setSifre(e.target.value)}
                 autoComplete="new-password"
                 placeholder={ayarlar?.sifreVar ? "•••••••• (kayıtlı)" : "API şifresi"}
               />
             </div>
-            <Button type="submit" size="sm" disabled={kaydet.isPending || !degisti} className="active:scale-[0.98] transition-transform">
+            <Button type="submit" size="sm" disabled={mesgul || !degisti} className="active:scale-[0.98] transition-transform">
               {kaydet.isPending ? "Kaydediliyor…" : "Kaydet"}
             </Button>
           </form>
@@ -137,11 +141,11 @@ export function N11Karti() {
       </Card>
 
       <div className="grid grid-cols-2 gap-3">
-        <Button variant="outline" disabled={dene.isPending || !hazir || degisti} onClick={() => dene.mutate()}>
+        <Button variant="outline" disabled={mesgul || !hazir || degisti} onClick={() => dene.mutate()}>
           <PlugZap className={`h-4 w-4 mr-2 ${dene.isPending ? "animate-spin" : ""}`} />
           {dene.isPending ? "Deneniyor…" : "Bağlantıyı Dene"}
         </Button>
-        <Button variant="outline" disabled={esitle.isPending || !hazir || degisti} onClick={() => esitle.mutate()}>
+        <Button variant="outline" disabled={mesgul || !hazir || degisti} onClick={() => esitle.mutate()}>
           <RefreshCw className={`h-4 w-4 mr-2 ${esitle.isPending ? "animate-spin" : ""}`} />
           {esitle.isPending ? "Eşitleniyor…" : "Ürünleri Eşitle"}
         </Button>
@@ -157,7 +161,7 @@ export function N11Karti() {
         </div>
       )}
 
-      {esitleme && !esitle.isPending && (
+      {esitleme && !degisti && !esitle.isPending && (
         <Card className="border-[#7A7EFF]/40 bg-[#7A7EFF]/5 animate-in fade-in slide-in-from-bottom-2 duration-300">
           <CardContent className="grid grid-cols-3 gap-3 py-4 text-center">
             {([
@@ -179,7 +183,7 @@ export function N11Karti() {
         </Card>
       )}
 
-      {sonuc && (
+      {sonuc && !degisti && !dene.isPending && (
         <Card className="border-green-500/40 bg-green-500/5 animate-in fade-in slide-in-from-bottom-2 duration-300">
           <CardContent className="flex items-start gap-3 py-4">
             <CheckCircle2 className="h-5 w-5 shrink-0 text-green-500 animate-in zoom-in-50 duration-300" />

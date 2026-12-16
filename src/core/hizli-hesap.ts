@@ -10,7 +10,7 @@
  * kullanıcı oranı kendisi girer; boş bırakılırsa platformun varsayılanı (Shopify: Ayarlar'daki oran,
  * pazaryerinde tanımlı kural varsa o) kullanılır.
  */
-import { computePriceLab, computeProfitPreview, type ClientPricingInput } from "./client-pricing";
+import { computeClientPricing, computeProfitPreview, type ClientPricingInput } from "./client-pricing";
 import type { CargoRuleInput, CommissionRuleInput, ExpenseRuleInput, SimulationResult } from "./types";
 import { belowShopifyMinBasket } from "./platform-rules";
 
@@ -36,7 +36,7 @@ export interface HizliHesapGirdi {
 }
 
 export interface HizliHesapBaglam {
-  filaments: Array<{ id: string; costPerGram: number }>;
+  filaments: { id: string; costPerGram: number }[];
   settings: Record<string, string | undefined>;
   commissionRules: CommissionRuleInput[];
   cargoRules: CargoRuleInput[];
@@ -75,7 +75,7 @@ export function hizliHesapla(
 ): HizliHesapSonuc {
   const fiyat = g.fiyat != null && g.fiyat > 0 ? g.fiyat : null;
   const komisyon = g.komisyonPct != null && g.komisyonPct >= 0 ? g.komisyonPct / 100 : null;
-  const desi = g.desi != null && g.desi > 0 ? g.desi : null;
+  const desi = g.desi != null && Number.isFinite(g.desi) && g.desi >= 0 ? g.desi : null;
   const girdi: ClientPricingInput = {
     product: {
       id: SANAL_URUN,
@@ -111,8 +111,9 @@ export function hizliHesapla(
     expenseRules: b.expenseRules,
     adRates: b.adRates,
   };
-  const preview = computeProfitPreview(girdi);
-  const priceLab = secenek.hedefler === false ? null : computePriceLab(girdi);
+  const { preview, priceLab } = secenek.hedefler === false
+    ? { preview: computeProfitPreview(girdi), priceLab: null }
+    : computeClientPricing(girdi);
 
   const sonuc = fiyat != null ? preview.platforms[0]?.result ?? null : null;
   const hedefler = (priceLab?.targets?.[0]?.rows ?? []).map((r) => ({ marj: r.margin, fiyat: r.price }));
@@ -165,7 +166,7 @@ export function fiyatDagilimi(s: SimulationResult): {
  * n11'de %0 da geçerli bir orandır (kampanya — 26 Kas 2026'da tüm ilanlar %0).
  */
 export function sikKomisyonlar(
-  satirlar: Array<{ platform: string; commissionRate: number | null }>,
+  satirlar: { platform: string; commissionRate: number | null }[],
   adet = 5,
 ): Record<"trendyol" | "hepsiburada" | "n11", number[]> {
   const out: Record<"trendyol" | "hepsiburada" | "n11", number[]> = { trendyol: [], hepsiburada: [], n11: [] };

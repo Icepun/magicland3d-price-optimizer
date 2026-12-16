@@ -23,6 +23,8 @@ import {
   fiyatDagilimi, hizliHesapla, sayiOku,
   type HizliHesapBaglam, type HizliHesapGirdi, type HizliPlatform,
 } from "@/core/hizli-hesap";
+import { targetPriceFloor } from "@/core/platform-rules";
+import { ilanGiderSatirlari } from "@/core/ilan-dokumu";
 import type { CargoRuleInput, CommissionRuleInput, ExpenseRuleInput } from "@/core/types";
 
 const ACMA_OLAYI = "hizli-hesap:ac";
@@ -78,7 +80,7 @@ const DILIM: Record<"maliyet" | "komisyon" | "kargo" | "gider" | "kdv" | "kar", 
   maliyet: { ad: "Ürün + paketleme", renk: "oklch(0.62 0.13 278)" },
   komisyon: { ad: "Komisyon", renk: "oklch(0.70 0.15 320)" },
   kargo: { ad: "Kargo", renk: "oklch(0.72 0.12 230)" },
-  gider: { ad: "Hizmet bedeli", renk: "oklch(0.74 0.10 195)" },
+  gider: { ad: "Giderler", renk: "oklch(0.74 0.10 195)" },
   kdv: { ad: "KDV (net)", renk: "oklch(0.55 0.02 270)" },
   kar: { ad: "Net kâr", renk: "oklch(0.74 0.17 155)" },
 };
@@ -189,17 +191,17 @@ function HizliHesapIcerik({ acik, onKapat }: { acik: boolean; onKapat: () => voi
   const filamentler = useMemo(() => filamentQ.data ?? [], [filamentQ.data]);
 
   const baglam = useMemo<HizliHesapBaglam | null>(() => {
-    if (!filamentQ.data || !ayarQ.data || !komisyonQ.data || !kargoQ.data || !giderQ.data) return null;
+    if (!filamentQ.data || !ayarQ.data || !komisyonQ.data || !kargoQ.data || !giderQ.data || !reklamQ.data) return null;
     return {
       filaments: filamentQ.data,
       settings: ayarQ.data,
       commissionRules: komisyonQ.data,
       cargoRules: kargoQ.data,
       expenseRules: giderQ.data,
-      adRates: Object.fromEntries(Object.entries(reklamQ.data?.oranlar ?? {}).map(([p, o]) => [p, o.oran])),
+      adRates: Object.fromEntries(Object.entries(reklamQ.data.oranlar ?? {}).map(([p, o]) => [p, o.oran])),
     };
   }, [filamentQ.data, ayarQ.data, komisyonQ.data, kargoQ.data, giderQ.data, reklamQ.data]);
-  const yukleniyor = !baglam && !(filamentQ.isError || ayarQ.isError || komisyonQ.isError || kargoQ.isError || giderQ.isError);
+  const yukleniyor = !baglam && !(filamentQ.isError || ayarQ.isError || komisyonQ.isError || kargoQ.isError || giderQ.isError || reklamQ.isError);
 
   const shopifyVarsayilan = Number(ayarlar.shopifyCommissionRate ?? 3.2);
   const komisyonMetni = form.komisyon[form.platform];
@@ -224,7 +226,7 @@ function HizliHesapIcerik({ acik, onKapat }: { acik: boolean; onKapat: () => voi
   const kar = useMemo(() => (baglam ? hizliHesapla(girdi, baglam, { hedefler: false }) : null), [girdi, baglam]);
   // Shopify'da sepet minimumunun üstündeki ürünün hedefi de üstünde aranır (ürün ekranıyla aynı kural);
   // başka her durumda fiyat hedefleri etkilemez → fiyat yazarken hedef araması yeniden koşmaz.
-  const hedefFiyat = girdi.platform === "shopify" && (girdi.fiyat ?? 0) >= 150 ? girdi.fiyat : null;
+  const hedefFiyat = targetPriceFloor(girdi.platform, girdi.fiyat) ?? null;
   const { platform, filamentTypeId, gram, saat, desi, firePct, packagingOptionId, nylonLevel, tapeUsed, komisyonPct } = girdi;
   const hedefGirdisi = useMemo<HizliHesapGirdi>(
     () => ({ platform, filamentTypeId, gram, saat, desi, firePct, packagingOptionId, nylonLevel, tapeUsed, komisyonPct, fiyat: hedefFiyat }),
@@ -434,8 +436,8 @@ function HizliHesapIcerik({ acik, onKapat }: { acik: boolean; onKapat: () => voi
                 <button
                   key={h.marj}
                   type="button"
-                  disabled={h.fiyat == null}
-                  onClick={() => h.fiyat != null && set("fiyat", (Math.ceil(h.fiyat * 100) / 100).toFixed(2).replace(".", ","))}
+                  disabled={h.fiyat == null || ertelenmisHedef !== hedefGirdisi}
+                  onClick={() => h.fiyat != null && set("fiyat", h.fiyat.toFixed(2).replace(".", ","))}
                   className="group rounded-lg border border-border/60 px-1.5 py-1.5 text-center transition-all duration-200 hover:-translate-y-0.5 hover:border-primary/50 hover:bg-primary/10 active:scale-95 disabled:opacity-40 motion-safe:animate-in motion-safe:fade-in motion-safe:slide-in-from-bottom-1"
                   style={{ animationDelay: `${i * 40}ms`, animationFillMode: "both" }}
                 >
@@ -462,8 +464,8 @@ function HizliHesapIcerik({ acik, onKapat }: { acik: boolean; onKapat: () => voi
               tutar={sonuc.commissionCost}
             />
             <Satir renk={DILIM.kargo.renk} ad="Kargo" tutar={sonuc.cargoCost} />
-            {sonuc.appliedExpenseRules.filter((x) => x.amount !== 0).map((x) => (
-              <Satir key={x.id} renk={DILIM.gider.renk} ad={x.name} tutar={x.type === "percentage" ? x.amount * sonuc.minOrderQty : x.amount} />
+            {ilanGiderSatirlari(form.platform, sonuc).map((x) => (
+              <Satir key={x.key} renk={DILIM.gider.renk} ad={x.ad} tutar={x.tutar} />
             ))}
             {sonuc.adCost > 0 && <Satir renk={DILIM.gider.renk} ad="Reklam payı" tutar={sonuc.adCost} />}
             <Satir
@@ -488,8 +490,8 @@ function HizliHesapIcerik({ acik, onKapat }: { acik: boolean; onKapat: () => voi
             )}
             {maliyetBiliniyor && kar.desiVarsayildi && <Uyari>Desi girilmedi — 1 desi sayıldı.</Uyari>}
             {kar.kargoFiyatiYok && <Uyari kirmizi>Bu desiye uyan kargo fiyatı yok — kargo ₺0 sayıldı.</Uyari>}
-            {form.platform !== "shopify" && girdi.komisyonPct == null && maliyetBiliniyor && (
-              <Uyari>Komisyonu gir — boşken komisyon kesilmez.</Uyari>
+            {form.platform !== "shopify" && girdi.komisyonPct == null && !sonuc?.appliedCommissionRule && maliyetBiliniyor && (
+              <Uyari>Bu fiyata uyan komisyon kuralı yok. Kâr hesabında komisyon sıfır kabul edildi.</Uyari>
             )}
           </div>
         )}

@@ -1,3 +1,4 @@
+import { reklamCirolari } from "@/core/ad-budget-sql";
 import { prisma } from "@/lib/prisma";
 import {
   TUM_PLATFORMLAR,
@@ -49,6 +50,8 @@ export interface AdSnapshot {
 
 interface Durum {
   v: AdSnapshot | null;
+  bekleyen?: Promise<AdSnapshot>;
+  sonMs?: number;
   /** Son okuma hatasının anı (ms) — kâr yazımları bu süre boyunca bekler. */
   sonHataMs: number | null;
   /** Her `bustAdRateCache()` artırır: bütçe değişirken süren eski okuma önbelleğe yazılmasın. */
@@ -72,6 +75,7 @@ function kayit(): Durum {
 export function bustAdRateCache(): void {
   const d = kayit();
   d.v = null;
+  d.bekleyen = undefined;
   d.nesil += 1;
 }
 
@@ -93,11 +97,32 @@ export function reklamOraniYakindaOkunamadi(simdiMs = Date.now()): boolean {
 export async function adRateSnapshot(): Promise<AdSnapshot> {
   const k = kayit();
   const simdi = Date.now();
-  if (k.v && simdi - k.v.at < TTL_MS) return k.v;
+  if (k.v && simdi >= k.v.at && simdi < (k.sonMs ?? k.v.at + TTL_MS)) return k.v;
+  if (k.bekleyen) return k.bekleyen;
+  const bekleyen = oranlariOku(k, simdi);
+  k.bekleyen = bekleyen;
+  try {
+    return await bekleyen;
+  } finally {
+    if (k.bekleyen === bekleyen) k.bekleyen = undefined;
+  }
+}
+
+async function oranlariOku(k: Durum, simdi: number): Promise<AdSnapshot> {
   const baslangicNesli = k.nesil;
   /** Yalnız okuma sürerken bütçe DEĞİŞMEDİYSE önbelleğe yazılır. */
   const sakla = (snap: AdSnapshot): AdSnapshot => {
-    if (k.nesil === baslangicNesli) k.v = snap;
+    if (k.nesil === baslangicNesli) {
+      k.v = snap;
+      // Planlı bir dönem başlayınca veya bitince eski oranı beş dakika daha gösterme.
+      k.sonMs = simdi + TTL_MS;
+      for (const b of snap.butceler) {
+        const bas = Number(b.validFrom);
+        const bit = b.validTo == null ? Infinity : Number(b.validTo);
+        if (bas > simdi) k.sonMs = Math.min(k.sonMs, bas);
+        if (bit >= simdi) k.sonMs = Math.min(k.sonMs, bit + 1);
+      }
+    }
     return snap;
   };
 
@@ -107,45 +132,25 @@ export async function adRateSnapshot(): Promise<AdSnapshot> {
     const kayitlar = (
       await prisma.$queryRawUnsafe<Array<Record<string, unknown>>>(
         `SELECT "platform","dailyAmount",${dbEpochMs("validFrom")} AS "bas",${dbEpochMs("validTo")} AS "bit"
-           FROM "AdBudget" WHERE "isActive" = 1`
+           FROM "AdBudget" WHERE "isActive" = 1 ORDER BY "bas", "id"`
       )
     ).map((r) => ({
       platform: String(r.platform ?? ""),
       dailyAmount: Number(r.dailyAmount) || 0,
-      validFrom: r.bas == null ? null : Number(r.bas),
+      validFrom: r.bas == null ? NaN : Number(r.bas),
       validTo: r.bit == null ? null : Number(r.bit),
-    }));
+    })).filter(b => Number.isFinite(b.validFrom));
     if (kayitlar.length === 0) return sakla(BOS(simdi));
 
     const butceler: DonemliButce[] = [];
     const bugun: AdSnapshot["bugun"] = new Map();
-    const ms = dbEpochMs("orderedAt");
-
-    for (const b of kayitlar) {
-      if (b.validFrom == null || !Number.isFinite(b.validFrom)) continue; // tarihsiz dönem eşleşemez
+    const cirolar = await reklamCirolari(
+      kayitlar.map(b => ({ platform: b.platform, bas: b.validFrom, bit: b.validTo })),
+      simdi, (sql, args) => prisma.$queryRawUnsafe<Record<string, unknown>[]>(sql, ...args)
+    );
+    for (const [i, b] of kayitlar.entries()) {
       const basMs = b.validFrom;
-      const bitMs = b.validTo ?? simdi;
-      // Dönemin KENDİ cirosu — iptal/iade hariç (ciro getirmediler, pay da taşımazlar).
-      /**
-       * PAYDA: "tüm platformlar" bütçesinde TOPLAM ciro, platform bütçesinde o platformun
-       * cirosu. Marka reklamı tüm satışları besliyor; paydasını tek kanala daraltmak o kanalı
-       * haksız yere ezerdi (ölçüldü: yalnız Shopify'a yüklenince oran %39,9, tümüne
-       * yayılınca %18,1).
-       *
-       * Tarih karşılaştırması `dbEpochMs` ile: kolonda ISO metin ve epoch-ms sayı karışık
-       * bulunabilir; düz `orderedAt >= ?` uyumsuz tipteki satırları sessizce eler (telefonun
-       * aynı sorgusu da böyle).
-       */
-      const tumu = b.platform === TUM_PLATFORMLAR;
-      const satir = await prisma.$queryRawUnsafe<{ ciro: number }[]>(
-        `SELECT COALESCE(SUM(revenueKurus), 0) / 100.0 AS ciro
-           FROM OrderFinanceSnapshot
-          WHERE ${ms} >= ? AND ${ms} <= ?
-            AND (statusKind IS NULL OR statusKind <> 'cancelled')
-            ${tumu ? "" : "AND platform = ?"}`,
-        ...(tumu ? [basMs, bitMs] : [basMs, bitMs, b.platform])
-      );
-      const ciro = Number(satir?.[0]?.ciro) || 0;
+      const ciro = cirolar[i];
       const gun = donemGunSayisi(b.validFrom, b.validTo, simdi);
       const o = reklamOrani({ gunlukTutar: b.dailyAmount, gunSayisi: gun, pencereCirosu: ciro });
 
@@ -175,7 +180,7 @@ export async function adRateSnapshot(): Promise<AdSnapshot> {
     // Reklam oranı okunamadı: sipariş listesi DÜŞMESİN (canlı ekran reklamsız gösterebilir) ama
     // sonuç "bilinmiyor" işaretlenir ve ÖNBELLEĞE GİRMEZ — bir sonraki çağrı yeniden dener.
     console.warn("[reklam-orani] okunamadı:", error instanceof Error ? error.message : error);
-    k.sonHataMs = Date.now();
+    if (k.nesil === baslangicNesli) k.sonHataMs = Date.now();
     return { ...BOS(simdi), bilinmiyor: true };
   }
 }

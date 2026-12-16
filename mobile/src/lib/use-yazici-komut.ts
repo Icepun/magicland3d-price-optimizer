@@ -1,8 +1,13 @@
-import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { useEffect, useState } from "react";
+import { skipToken, useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
 import { Alert } from "react-native";
 
-import { bekleyenKomutuGeriCek, getCommandStatus, sendPrintCommand, type PrintAction } from "@/lib/db/printers";
+import { baskiHedefi } from "@core/printer-command";
+import {
+  bekleyenKomutuGeriCek, getCommandStatus, sendPrintCommand, yeniKomutId,
+  type PrintAction, type PrinterSnapshot,
+} from "@/lib/db/printers";
+import { bitti, durumOku, kilitli, type Takip } from "./yazici-komut-takibi";
+import { komutHedefiGuncel } from "./yazici-tazelik";
 import { color } from "@/theme/tokens";
 
 export const KOMUT_ADI: Record<PrintAction, string> = {
@@ -13,68 +18,78 @@ export const KOMUT_ADI: Record<PrintAction, string> = {
   exclude: "Parça iptali",
 };
 
-/** Masaüstü bu sürede uygulamazsa komut "uygulanmadı" sayılır (masaüstü kapalı/uyuyor). */
-const ZAMAN_ASIMI_MS = 90_000;
+const TAKIP = ["yazici-komut-takibi"] as const;
+type Yazici = Pick<PrinterSnapshot, "printerConfigId" | "name"> & Partial<Pick<PrinterSnapshot, "currentFilename" | "detay">>;
 
-export interface KomutBandi {
-  metin: string;
-  renk: string;
+function bant(k: Takip) {
+  const ad = k.ad;
+  switch (k.durum) {
+    case "done":
+      return { renk: color.good, metin: `✓ ${ad} ${k.eylem === "exclude" ? "yazıcı tarafından onaylandı" : "uygulandı"}` };
+    case "error": {
+      const mesaj = k.hata && !/HTTP|fetch|Error|ECONN|ETIMEDOUT|undefined|null|Failed|JSON|socket/i.test(k.hata)
+        ? k.hata : "Sonuç doğrulanamadı. Yazıcıyı kontrol et.";
+      const uyari = /doğrulanamadı|belirsiz|kontrol et/i.test(mesaj);
+      return { renk: uyari ? color.warn : color.bad, metin: `${uyari ? "⚠" : "✕"} ${ad} · ${mesaj}` };
+    }
+    case "kayip":
+      return { renk: color.warn, metin: `⚠ ${ad} kaydı bulunamadı. Tekrar denemeden önce yazıcıyı kontrol et.` };
+    case "belirsiz":
+      return { renk: color.warn, metin: `⚠ ${ad} için yanıt alınamadı. Durum kontrol ediliyor…` };
+    case "yaziliyor":
+      return { renk: color.accentBright, metin: `⏳ ${ad} gönderiliyor…` };
+    case "pending":
+      return { renk: color.accentBright, metin: `⏳ ${ad} masaüstünü bekliyor…` };
+    case "running":
+      return { renk: color.accentBright, metin: `⏳ ${ad} için yazıcı onayı bekleniyor…` };
+  }
 }
 
-/**
- * YAZICI KOMUTLARI — Yazıcılar listesi ve yazıcı ekranı AYNI mantığı kullanır: iptal onayı,
- * çift gönderim kilidi (komut beklerken düğmeler pasif), 90 sn zaman aşımı ve sonuç bandı.
- * Komut telefondan veritabanına yazılır, LAN'daki masaüstü ~10 sn içinde uygular.
- *
- * `simdi`: ekranın periyodik saati — zaman aşımı veri gelmese de ilerlesin.
- */
-export function useYaziciKomutu(simdi: number) {
+// Ekran sayısından bağımsız, her kimlik için tek takip. Önbellek temizlendiyse işi bırak.
+function takipEt(qc: QueryClient, k: Takip) {
+  const mevcut = () => qc.getQueryData<Takip[]>(TAKIP)?.some(x => x.id === k.id);
+  if (!mevcut()) return;
+  qc.setQueryData<Takip[]>(TAKIP, liste => liste?.map(x => x.id === k.id ? k : x));
+  if (bitti(k)) {
+    setTimeout(() => {
+      qc.setQueryData<Takip[]>(TAKIP, liste => liste?.filter(x => x.id !== k.id));
+    }, k.durum === "done" ? 6000 : 12_000);
+    return;
+  }
+  setTimeout(async () => {
+    if (mevcut()) takipEt(qc, await durumOku(k, getCommandStatus, bekleyenKomutuGeriCek));
+  }, 3000);
+}
+
+/** Yazıcı listesi, ayrıntı ve özel baskılar aynı cihaz kilidini ve sonuçları paylaşır. */
+export function useYaziciKomutu(yaziciId?: string) {
   const qc = useQueryClient();
-  const [gonderilen, setGonderilen] = useState<{ id: string; ad: string; at: number } | null>(null);
-  const zamanAsimi = !!gonderilen && simdi - gonderilen.at > ZAMAN_ASIMI_MS;
-  /**
-   * Zaman aşımında komut GERİ ÇEKİLİR: "geri" = beklerken iptal edildi (masaüstü artık uygulamaz);
-   * "suruyor" = masaüstü çoktan almış → sonucu beklemeye devam edilir.
-   */
-  const [geriCekme, setGeriCekme] = useState<{ id: string; sonuc: "geri" | "suruyor" } | null>(null);
-  const geriCekmeSonucu = geriCekme && gonderilen && geriCekme.id === gonderilen.id ? geriCekme.sonuc : null;
-  const bekle = !!gonderilen && (!zamanAsimi || geriCekmeSonucu === "suruyor");
-  const { data: komut = null } = useQuery({
-    queryKey: ["command-status", gonderilen?.id ?? ""],
-    queryFn: () => getCommandStatus(gonderilen!.id),
-    refetchInterval: bekle ? 3000 : false,
-    enabled: bekle,
-  });
-  const sonuclandi = komut?.status === "done" || komut?.status === "error";
-  useEffect(() => {
-    if (!zamanAsimi || !gonderilen || sonuclandi || geriCekmeSonucu) return;
-    const id = gonderilen.id;
-    void bekleyenKomutuGeriCek(id)
-      .then((geri) => setGeriCekme({ id, sonuc: geri ? "geri" : "suruyor" }))
-      .catch(() => setGeriCekme({ id, sonuc: "geri" }));
-  }, [zamanAsimi, gonderilen, sonuclandi, geriCekmeSonucu]);
-  const vazgecildi = zamanAsimi && geriCekmeSonucu === "geri" && !sonuclandi;
-  useEffect(() => {
-    if (!sonuclandi && !vazgecildi) return;
-    const t = setTimeout(() => setGonderilen(null), vazgecildi ? 12_000 : 6000);
-    return () => clearTimeout(t);
-  }, [sonuclandi, vazgecildi]);
-
-  const mesgul = !!gonderilen && !sonuclandi && !vazgecildi;
-
-  /**
-   * `param`: parça iptalinde yazıcıdaki parça adı. Parça iptalinin onayı seçim kartında sorulur
-   * (hangi parça olduğu orada görünüyor) — burada ikinci kez sorulmaz.
-   */
-  const gonder = (yazici: { printerConfigId: string; name: string }, eylem: PrintAction, param?: string) => {
-    if (mesgul) return;
+  const { data: liste = [] } = useQuery<Takip[]>({ queryKey: TAKIP, queryFn: skipToken, initialData: [] });
+  const gonder = (yazici: Yazici, eylem: PrintAction, param?: string, modelFileId?: string) => {
+    const kontrol = eylem === "pause" || eylem === "resume" || eylem === "cancel";
+    const id = yazici.printerConfigId;
     const yolla = async () => {
+      // React yeniden çizmeden gelen ikinci dokunuş ve diğer ekrandaki onay da bu kilidi görür.
+      const anlik = qc.getQueryData<Takip[]>(TAKIP) ?? [];
+      if (kilitli(anlik, id, kontrol)) return;
+      const son = qc.getQueryData<PrinterSnapshot[]>(["printer-snapshots"])?.find(s => s.printerConfigId === id);
+      if (!komutHedefiGuncel(yazici, son, eylem, Date.now())) {
+        void qc.invalidateQueries({ queryKey: ["printer-snapshots"] });
+        Alert.alert("Komut gönderilmedi", "Yazıcı bilgisi güncel değil veya baskı değişti. Güncel durumu kontrol et.");
+        return;
+      }
+      const k: Takip = {
+        id: yeniKomutId(), yazici: id, ad: `${yazici.name} · ${KOMUT_ADI[eylem]}`,
+        eylem, baslangic: Date.now(), durum: "yaziliyor",
+      };
+      qc.setQueryData(TAKIP, [...anlik.filter(x => x.yazici !== id || !bitti(x)), k]);
+      const hedef = kontrol ? baskiHedefi(yazici.detay?.controlJobKey, yazici.currentFilename) : param;
       try {
-        const id = await sendPrintCommand(yazici.printerConfigId, eylem, undefined, param);
-        setGonderilen({ id, ad: `${yazici.name}: ${KOMUT_ADI[eylem]}`, at: Date.now() });
-        qc.invalidateQueries({ queryKey: ["command-status", id] });
+        await sendPrintCommand(k.id, id, eylem, modelFileId, hedef);
+        takipEt(qc, { ...k, durum: "pending" });
       } catch {
-        Alert.alert("Hata", "Komut gönderilemedi (bağlantı sorunu).");
+        // INSERT başarılı olup yalnız yanıt kaybolmuş olabilir. Asla yeniden INSERT yapma.
+        takipEt(qc, { ...k, durum: "belirsiz" });
       }
     };
     if (eylem === "cancel") {
@@ -87,20 +102,10 @@ export function useYaziciKomutu(simdi: number) {
     }
   };
 
-  let bant: KomutBandi | null = null;
-  if (gonderilen) {
-    const renk =
-      komut?.status === "done" ? color.good : komut?.status === "error" || vazgecildi ? color.bad : color.accentBright;
-    const metin =
-      komut?.status === "done"
-        ? `✓ ${gonderilen.ad} uygulandı`
-        : komut?.status === "error"
-          ? `✕ ${komut.error ?? "Komut başarısız"}`
-          : vazgecildi
-            ? `⚠ ${gonderilen.ad} uygulanmadı — masaüstü kapalı görünüyor.`
-            : `⏳ ${gonderilen.ad} gönderildi — masaüstü uyguluyor…`;
-    bant = { metin, renk };
-  }
-
-  return { gonder, mesgul, bant };
+  const bantlar = liste.filter(k => !yaziciId || k.yazici === yaziciId).map(k => ({ id: k.id, eylem: k.eylem, ...bant(k) }));
+  return {
+    gonder, bantlar,
+    mesgul: (id: string) => kilitli(liste, id, false),
+    kontrolMesgul: (id: string) => kilitli(liste, id, true),
+  };
 }

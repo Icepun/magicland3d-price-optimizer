@@ -83,13 +83,20 @@ eklendiği için toplam hiçbir zaman sıfır olmaz. Tek doğru ölçüt
 
 ## Sürüm çıkarma
 
-```bash
-npm run electron:publish
-```
+Yayın yapmadan masaüstü denetimlerini çalıştırmak için proje kökünde Node 22 ile
+`npm run check:release` kullanılır. Prisma istemcisi ve Next.js rota tipleri üretilir.
+Ardından TypeScript, ESLint ve temiz profil senaryolarını içeren Vitest paketi çalışır.
+`npm run electron:build` mevcut platformun paketini yerelde üretir ve ilk yükü denetler.
 
-Windows ve Mac paketlerini üretip GitHub Releases'a taslak olarak yükler; uygulama oradan
-otomatik güncellenir. Mobil TestFlight dağıtımı `.github/workflows/mobile-testflight.yml`
-üzerinden yürür.
+`package.json` sürümüne karşılık gelen `v*` etiketi gönderildiğinde
+[masaüstü yayın akışı](.github/workflows/release.yml) kontrollerden sonra tek taslak açar.
+Windows ve macOS görevleri kurucuyu veya ZIP dosyasını, fark dosyasını ve güncelleme
+kaydını aynı taslağa yükler. İki platformun altı dosyası doğrulanınca sürüm yayınlanır.
+Yükleme yarıda kalırsa başarısız iş yeniden çalıştırılabilir. Aynı içerik tekrar yüklenmez.
+
+`npm run electron:publish` mevcut platformun paketini GitHub taslağına yükler.
+`GH_TOKEN` veya `GITHUB_TOKEN` gerekir. Komut taslağı yayınlamaz.
+Mobil TestFlight dağıtımı [ayrı iş akışıyla](.github/workflows/mobile-testflight.yml) yürür.
 
 ## Veri güvenliği
 

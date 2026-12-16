@@ -9,14 +9,15 @@
  * Maliyet: parça listesi baskı boyunca değişmez.
  *   • U1: yazıcıdan İŞ BAŞINA bir kez okunur (poligonlu yanıt ~3,8 KB; 10 sn'lik turda her
  *     seferinde istenmez). Liste boş geldiyse (dosyanın başı henüz okunmadı) bir dakika sonra yine denenir.
- *   • Bambu: basılan 3MF'ten (lib/bambu-parts — zaten 6 saat önbellekli).
+ *   • Bambu: gönderilen seçim kaydından ya da kütüphanedeki tam plakadan.
  * Anlık görüntüye yalnız kutular yazılır (poligon değil) — satır baskı boyunca sık yazılıyor.
  */
 import { processSingleton } from "./process-singleton";
-import { fetchMoonrakerObjects } from "./moonraker";
+import { fetchMoonrakerParts } from "./moonraker";
 import { bambuAtlamaGorunumu } from "./bambu";
 import { bambuNesnePoligonlari } from "./bambu-objects";
 import { bambuParcaBilgisi } from "@/lib/bambu-parts";
+import { bambuParcaAnahtari } from "@/lib/bambu-selection-store";
 import { parcalariSirala, type PartPolygon } from "@/app/printers/part-map";
 import type { YaziciParca } from "../printer-detail";
 
@@ -62,27 +63,31 @@ async function onbellekli(anahtar: string, getir: () => Promise<YaziciParca[]>):
 }
 
 export async function moonrakerTelefonParcalari(
-  printerId: string, host: string, port: number, filename: string, iptaller: string[],
+  printerId: string, host: string, port: number, jobKey: string, iptaller: string[],
 ): Promise<{ parcalar: YaziciParca[]; iptalParcalar: string[] }> {
-  const parcalar = await onbellekli(`${printerId}|${filename}`, async () =>
-    telefonParcalari(await fetchMoonrakerObjects(host, port)),
-  );
+  const parcalar = await onbellekli(`${printerId}|${jobKey}`, async () => {
+    const anlik = await fetchMoonrakerParts(host, port);
+    return anlik.jobKey === jobKey ? telefonParcalari(anlik.parts) : [];
+  });
   return { parcalar, iptalParcalar: parcalar.length ? iptaller : [] };
 }
 
 export async function bambuTelefonParcalari(
-  printerId: string, host: string, accessCode: string, serial: string, filename: string,
+  printerId: string, host: string, accessCode: string, serial: string, filename: string, jobKey: string,
 ): Promise<{ parcalar: YaziciParca[]; iptalParcalar: string[]; bekleyenParcalar: string[]; atlanmayanParcalar: string[] }> {
-  const parcalar = await onbellekli(`${printerId}|${filename}`, async () => {
+  const parcalar = await onbellekli(bambuParcaAnahtari(printerId, filename), async () => {
     const bilgi = await bambuParcaBilgisi(printerId, filename);
     return bilgi?.etiketli ? telefonParcalari(bambuNesnePoligonlari(bilgi.nesneler)) : [];
   });
   if (!parcalar.length) return { parcalar, iptalParcalar: [], bekleyenParcalar: [], atlanmayanParcalar: [] };
   const g = bambuAtlamaGorunumu(host, accessCode, serial);
+  // Telefon ham adı ekrana basmadan geri yollar. İş anahtarını önbelleğin
+  // dışında ekle ki eski mobil sürümlerde de tekrar baskı ayırt edilsin.
+  const ad = (id: string | number) => jobKey + ":" + id;
   return {
-    parcalar,
-    iptalParcalar: g.atlanan.map(String),
-    bekleyenParcalar: g.bekleyen.map(String),
-    atlanmayanParcalar: g.atlanmayan.map(String),
+    parcalar: parcalar.map(p => ({ ...p, ad: ad(p.ad) })),
+    iptalParcalar: g.atlanan.map(ad),
+    bekleyenParcalar: g.bekleyen.map(ad),
+    atlanmayanParcalar: g.atlanmayan.map(ad),
   };
 }

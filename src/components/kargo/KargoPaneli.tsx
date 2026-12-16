@@ -10,6 +10,7 @@ import { siparisKimligi } from "@/core/order-line-cost";
 import {
   KARGO_DURUM_ETIKETI,
   kargoIptalEdilebilir,
+  barkodKullanilabilir,
   type KargoGonderiOzeti,
 } from "@/core/kargo-gonderisi";
 import { KargoOlusturDialog } from "./KargoOlusturDialog";
@@ -72,7 +73,7 @@ export function kargoyuSipariseEkle<T extends KargoluSiparis>(
     const onay = onaylar?.[kimlik];
     return onay ? { ...o, kargoOnayi: onay } : o;
   }
-  const gecerli = g.durum !== "iptal";
+  const gecerli = barkodKullanilabilir(g.durum);
   return {
     ...o,
     kargoGonderisi: g,
@@ -129,6 +130,7 @@ export function KargoPaneli({
   const [acik, setAcik] = useState(false);
   const [gecmisAcik, setGecmisAcik] = useState(false);
   const [iptalOnay, setIptalOnay] = useState(false);
+  const [kontrol, setKontrol] = useState<string | null>(null);
   const g = siparis.kargoGonderisi ?? null;
 
   const guncelle = (yeni: KargoGonderiOzeti | null) => {
@@ -150,6 +152,22 @@ export function KargoPaneli({
       void qc.invalidateQueries({ queryKey: KARGO_GONDERILERI_ANAHTARI });
     },
     onError: (e: Error) => toast.error(e.message),
+  });
+
+  const dogrula = useMutation({
+    mutationFn: (paneldeYok: boolean) =>
+      fetchJson<{ gonderi: KargoGonderiOzeti }>("/api/kargo/gonderi", {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ barkod: g?.barkod, paneldeYok }),
+      }),
+    onSuccess: ({ gonderi }) => {
+      guncelle(gonderi);
+      setKontrol(null);
+      toast.success(gonderi.durum === "iptal" ? "Bekleyen kayıt kapatıldı" : "Gönderi doğrulandı");
+    },
+    onError: (e: Error) => toast.error(e.message),
+    onSettled: () => { void qc.invalidateQueries({ queryKey: KARGO_GONDERILERI_ANAHTARI }); },
   });
 
   const iptal = useMutation({
@@ -190,7 +208,29 @@ export function KargoPaneli({
             </button>
           </div>
           {g.metin !== KARGO_DURUM_ETIKETI[g.durum] && <p className="text-[11px] leading-snug text-foreground/85">{g.metin}</p>}
-          <ShopifySatiri g={g} />
+          {g.durum === "dogrulama" ? (
+            <div className="space-y-1.5 text-[11px] leading-snug">
+              <p>HepsiJet yanıtı bekleniyor. Barkod <strong className="select-text">{g.barkod}</strong></p>
+              <button type="button" disabled={dogrula.isPending || yenile.isPending}
+                onClick={() => dogrula.mutate(false)}
+                className="rounded bg-yellow-400/10 px-2 py-1 font-medium text-yellow-300 disabled:opacity-50">
+                {dogrula.isPending ? "Kontrol ediliyor…" : "Barkodu doğrula"}
+              </button>
+              <details className="text-muted-foreground">
+                <summary className="cursor-pointer">HepsiJet panelinde gönderi yoksa</summary>
+                <p className="py-1">En az 10 dakika bekle. Panelde siparişi ve bu barkodu kontrol et. Kayıt varsa kapatma.</p>
+                <label className="flex items-center gap-1">
+                  <input type="checkbox" checked={kontrol === g.barkod} disabled={dogrula.isPending}
+                    onChange={(e) => setKontrol(e.target.checked ? g.barkod : null)} />
+                  Paneli kontrol ettim, gönderi yok
+                </label>
+                <button type="button" disabled={kontrol !== g.barkod || dogrula.isPending || yenile.isPending}
+                  className="mt-1 underline disabled:opacity-40" onClick={() => dogrula.mutate(true)}>
+                  Yeniden kontrol et ve yoksa kaydı kapat
+                </button>
+              </details>
+            </div>
+          ) : <ShopifySatiri g={g} />}
 
           {g.olaylar.length > 0 && (
             <div>
@@ -251,7 +291,7 @@ export function KargoPaneli({
 
       {olusturulabilir && (
         <>
-          {g?.durum === "iptal" && <p className="text-[10px] text-muted-foreground">Önceki kargo iptal edildi.</p>}
+          {g?.durum === "iptal" && <p className="text-[10px] text-muted-foreground">{g.metin === "Panelde gönderi bulunamadı" ? g.metin : "Önceki kargo iptal edildi."}</p>}
           {!g && siparis.kargoOnayi && (
             <p className="flex items-start gap-1 text-[10px] leading-snug text-yellow-300 animate-in fade-in slide-in-from-bottom-1 duration-300">
               <AlertTriangle className="mt-px h-3 w-3 shrink-0" />

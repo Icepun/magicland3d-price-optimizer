@@ -10,7 +10,7 @@
  */
 import { prisma } from "@/lib/prisma";
 import { dbEpochMs, parseDbDate, toDbDate } from "./sqlite-date";
-import { kargoTahmini, fiyatDesisi } from "@/core/kargo-tarife";
+import { kargoTahmini, fiyatDesisi, gecerliIadeKutusu } from "@/core/kargo-tarife";
 import { fazlaDesiBul } from "@/core/kargo-denetim";
 import { tyGecikmeFaturalariOku, type TyGecikmeDurumu, type TyGecikmeFaturasi } from "@/core/trendyol-gecikme";
 import { vatRateOf } from "@/core/vat";
@@ -69,9 +69,20 @@ export async function kargoDenetimiHesapla(gun = 90): Promise<KargoDenetimi> {
       bas
     ),
     prisma.$queryRawUnsafe<Array<Record<string, unknown>>>(
-      `SELECT "platform","externalOrderId","orderNumber","cargoKurus","chargedDesi","parcelNo"
+      // Yalnız incelenen dönemin paketlerini ve numara eşleşmelerini getir.
+      // Faturası eksik kardeş paket de tekillik denetimine dahildir.
+      `WITH aday AS (
+         SELECT "platform","externalOrderId","orderNumber" FROM "OrderFinanceSnapshot"
+          WHERE "platform" IN ('trendyol','hepsiburada') AND "statusKind" <> 'cancelled'
+            AND ${dbEpochMs("orderedAt")} >= ?
+       )
+       SELECT "platform","externalOrderId","orderNumber","cargoKurus","chargedDesi","parcelNo"
          FROM "PlatformOrderFinancial"
-        WHERE "platform" IN ('trendyol','hepsiburada') AND "chargedDesi" IS NOT NULL AND "cargoKurus" IS NOT NULL`
+        WHERE ("platform","externalOrderId") IN (SELECT "platform","externalOrderId" FROM aday)
+           OR ("platform" = 'trendyol' AND "orderNumber" IN (
+              SELECT "orderNumber" FROM aday WHERE "platform" = 'trendyol'
+           ))`,
+      bas
     ),
     prisma.appSetting.findMany(),
   ]);
@@ -81,12 +92,18 @@ export async function kargoDenetimiHesapla(gun = 90): Promise<KargoDenetimi> {
   // Pazaryeri kaydı: kimlikle; Trendyol'da sipariş numarası tekilse numarayla da.
   const kayitByKimlik = new Map<string, Record<string, unknown>>();
   const tyNoSayisi = new Map<string, number>();
+  const tyPaketSayisi = new Map<string, number>();
+  for (const o of ozetler) {
+    if (o.platform !== "trendyol") continue;
+    const no = String(o.orderNumber ?? "").trim();
+    if (no && no !== "—") tyPaketSayisi.set(no, (tyPaketSayisi.get(no) ?? 0) + 1);
+  }
   for (const k of kayitlar) {
     kayitByKimlik.set(`${k.platform}|${k.externalOrderId}`, k);
     if (k.platform === "trendyol") tyNoSayisi.set(String(k.orderNumber), (tyNoSayisi.get(String(k.orderNumber)) ?? 0) + 1);
   }
   const tyByNo = new Map(
-    kayitlar.filter((k) => k.platform === "trendyol" && tyNoSayisi.get(String(k.orderNumber)) === 1).map((k) => [String(k.orderNumber), k])
+    kayitlar.filter((k) => k.platform === "trendyol" && tyNoSayisi.get(String(k.orderNumber)) === 1 && tyPaketSayisi.get(String(k.orderNumber)) === 1).map((k) => [String(k.orderNumber), k])
   );
 
   // ── FAZLA DESİ ────────────────────────────────────────────────────────────────────────────
@@ -98,7 +115,8 @@ export async function kargoDenetimiHesapla(gun = 90): Promise<KargoDenetimi> {
         kayitByKimlik.get(`${o.platform}|${o.externalOrderId}`) ??
         (o.platform === "trendyol" ? tyByNo.get(String(o.orderNumber)) : undefined),
     }))
-    .filter((x): x is { o: Record<string, unknown>; k: Record<string, unknown> } => x.k != null);
+    .filter((x): x is { o: Record<string, unknown>; k: Record<string, unknown> } =>
+      x.k != null && x.k.chargedDesi != null && x.k.cargoKurus != null);
 
   const kalemler = new Map<string, Array<{ productId: string | null; productName: string; quantity: number }>>();
   const kimlikler = [...new Set(adaylar.map((x) => String(x.o.externalOrderId)))];
@@ -110,6 +128,7 @@ export async function kargoDenetimiHesapla(gun = 90): Promise<KargoDenetimi> {
       ...dilim
     );
     for (const s of satirlar) {
+      if (sayi(s.quantity) === 0) continue; // Mobil kayıtta kalan adedi sıfır olan iade satırı.
       const anahtar = `${s.platform}|${s.externalOrderId}`;
       const liste = kalemler.get(anahtar) ?? [];
       liste.push({ productId: s.productId == null ? null : String(s.productId), productName: String(s.productName ?? ""), quantity: sayi(s.quantity) });
@@ -127,11 +146,19 @@ export async function kargoDenetimiHesapla(gun = 90): Promise<KargoDenetimi> {
   for (const { o, k } of adaylar) {
     const satirlar = kalemler.get(`${o.platform}|${o.externalOrderId}`) ?? [];
     if (satirlar.length === 0) continue;
+    const baglam = kargoBaglamiOku(o.cargoContext as string | null);
     let toplam = 0;
+    // Trendyol'da ilk barem tutarı kısmi iadede korunur. Eski kayıtta iade
+    // desisi yoksa veya yalnız tahmin edilebiliyorsa itiraz önermeyelim.
+    if (o.platform === "trendyol" && (baglam?.baremTutari != null || baglam?.iadeKutusu != null)) {
+      const kutu = baglam.iadeKutusu;
+      if (!gecerliIadeKutusu(kutu) || kutu.bilinmeyenAdet > 0) continue;
+      toplam = kutu.desi;
+    }
     let bilinmeyen = false;
     for (const s of satirlar) {
       const d = s.productId ? desiByUrun.get(s.productId) : null;
-      if (d == null || !(s.quantity > 0)) { bilinmeyen = true; break; }
+      if (d == null || !Number.isFinite(d) || d < 0 || !(s.quantity > 0)) { bilinmeyen = true; break; }
       toplam += d * s.quantity;
     }
     // Ürün desisi bilinmiyorsa karşılaştırma yapılamaz (tahmin edilen desiyle itiraz önerilmez).
@@ -140,7 +167,7 @@ export async function kargoDenetimiHesapla(gun = 90): Promise<KargoDenetimi> {
     if (!tarih) continue;
     const bizimDesi = fiyatDesisi(toplam);
     const tutar = sayi(o.revenueKurus) / 100;
-    const tahmin = kargoTahmini(String(o.platform), tutar, bizimDesi, tarih, kargoBaglamiOku(o.cargoContext as string | null));
+    const tahmin = kargoTahmini(String(o.platform), tutar, bizimDesi, tarih, baglam);
     if (!tahmin) continue;
     const gercekKargo = sayi(k.cargoKurus) / 100;
     const tahminiKargo = Math.round(tahmin.fiyat * kdvCarpani * 100) / 100;

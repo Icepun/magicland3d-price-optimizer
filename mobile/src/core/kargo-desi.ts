@@ -17,10 +17,12 @@ export const KARGO_DESI_UST_SINIR = 1000;
 
 /** Girilen değer geçerli bir desi mi (0 < desi ≤ 1000)? Değilse null. Virgül kabul edilir. */
 export function kargoDesiOku(v: unknown): number | null {
-  if (v == null || v === "") return null;
-  const n = typeof v === "number" ? v : Number(String(v).trim().replace(",", "."));
+  if (typeof v !== "number" && typeof v !== "string") return null;
+  if (typeof v === "string" && !/^(?:\d+(?:[.,]\d*)?|[.,]\d+)$/.test(v.trim())) return null;
+  const n = typeof v === "number" ? v : Number(v.trim().replace(",", "."));
   if (!Number.isFinite(n) || n <= 0 || n > KARGO_DESI_UST_SINIR) return null;
-  return Math.round(n * 100) / 100;
+  const yuvarlanmis = Math.round(n * 100) / 100;
+  return yuvarlanmis > 0 ? yuvarlanmis : null;
 }
 
 /** Haritada arama anahtarı — sipariş kimliği kanonik biçime çevrilir (Shopify: "sh-<no>"). */

@@ -6,7 +6,7 @@ import { ensureRuntimeSchema } from "@/lib/runtime-schema";
 import { jsonError } from "@/lib/api-error";
 import { fetchMoonrakerSlots, fetchMoonrakerSlotDebug } from "@/core/printers/moonraker";
 import { getBambuAmsDurumu } from "@/core/printers/bambu";
-import { getBambuStatusCached, getMoonrakerStatusCached } from "@/core/printers/status-cache";
+import { getBambuStatusCached, getMoonrakerStatusCached, readLiveSlots } from "@/core/printers/status-cache";
 
 export const dynamic = "force-dynamic";
 
@@ -26,7 +26,7 @@ function padSlots(read: Slot[], ensure: number): Slot[] {
 /**
  * Son-bilinen slotlar (yazıcı çevrimdışıyken gösterilir). CANLI başarılı okumada yazılır.
  *
- * ARKA PLAN ŞERİDİ: bu uç panel açıkken 5 saniyede bir çağrılıyor. Ana Prisma istemcisi
+ * ARKA PLAN ŞERİDİ: bu uç açık pencerede düzenli olarak çağrılıyor. Ana Prisma istemcisi
  * uzak-HTTP libSQL'de TEK bir mutex kullanıyor — yani buradan atılan her sorgu, kullanıcının
  * açmaya çalıştığı sayfanın sorgularının önüne geçiyordu. Snapshot gecikse de kimse fark etmez.
  */
@@ -47,7 +47,7 @@ async function readSlotSnapshot(id: string): Promise<Slot[] | null> {
 function writeSlotSnapshot(id: string, slots: Slot[]): void {
   if (!slots.length) return; // boş okumayı snapshot'a yazma (son iyi renkleri koru)
   const value = JSON.stringify(slots);
-  // Renkler değişmediyse yazma. Değişmeyen veriyi 5 saniyede bir yazmak, tek yazma şeridini
+  // Renkler değişmediyse yazma. Değişmeyen veriyi tekrar yazmak, tek yazma şeridini
   // boşuna meşgul ediyordu.
   if (sonYazilan.get(id) === value) return;
   sonYazilan.set(id, value);
@@ -68,7 +68,7 @@ export async function GET(req: NextRequest, { params }: { params: Promise<{ id: 
   try {
     await ensureRuntimeSchema();
     const { id } = await params;
-    // Panel bu ucu 5 sn'de bir çağırıyor; yapılandırma neredeyse hiç değişmiyor →
+    // Pencere açıkken bu uç tekrar çağrılıyor; yapılandırma neredeyse hiç değişmiyor →
     // kısa ömürlü önbellek (ayar kaydedilince temizlenir).
     const cfg = await printerCfgCached<NonNullable<Awaited<ReturnType<typeof arkaPrisma.printerConfig.findUnique>>>>(id);
     if (!cfg) return NextResponse.json({ error: "Yazıcı bulunamadı" }, { status: 404 });
@@ -84,7 +84,8 @@ export async function GET(req: NextRequest, { params }: { params: Promise<{ id: 
         return NextResponse.json({ type: "bambu", slots: snap ?? [], fromSnapshot: true });
       }
       // AMS takılı değilse renk ekranı yuva göstermez, baskıyı dış makaradan gönderir.
-      const { slots: read, amsVar, harici } = await getBambuAmsDurumu(cfg.host, cfg.accessCode, cfg.serial);
+      const { slots: read, amsVar, harici } = await readLiveSlots(cfg,
+        () => getBambuAmsDurumu(cfg.host, cfg.accessCode!, cfg.serial!));
       writeSlotSnapshot(id, read);
       return NextResponse.json({ type: "bambu", slots: read, amsVar, harici });
     }
@@ -110,7 +111,8 @@ export async function GET(req: NextRequest, { params }: { params: Promise<{ id: 
       const snap = await readSlotSnapshot(id);
       return NextResponse.json({ type: "moonraker", slots: padSlots(snap ?? [], 4), fromSnapshot: true });
     }
-    const read = await fetchMoonrakerSlots(cfg.host, cfg.port);
+    const { slots: read } = await readLiveSlots(cfg,
+      async () => ({ slots: await fetchMoonrakerSlots(cfg.host, cfg.port) }));
     writeSlotSnapshot(id, read);
     return NextResponse.json({ type: "moonraker", slots: padSlots(read, 4) });
   } catch (error) {

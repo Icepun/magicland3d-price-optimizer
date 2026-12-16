@@ -4,6 +4,14 @@ import { aggregateProductSalesByMonth } from "./finance-product-sales";
 
 const tarih = (s: string) => new Date(`${s}T12:00:00+03:00`);
 
+it("aynı Date nesnesinde saat dilimi veya zaman değişirse ayı yeniden belirler", () => {
+  const an = new Date("2026-11-30T21:30:00.000Z");
+  expect(monthKey(an, "UTC")).toBe("2026-11");
+  expect(monthKey(an, "Europe/Istanbul")).toBe("2026-12");
+  an.setTime(tarih("2026-10-14").getTime());
+  expect(monthKey(an, "Europe/Istanbul")).toBe("2026-10");
+});
+
 describe("Raporlar v10 — ceza, gider kategorileri", () => {
   const aylar = aggregateMonthlyFinance({
     snapshots: [

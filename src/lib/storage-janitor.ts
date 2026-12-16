@@ -2,6 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { remotePrisma } from "./prisma";
+import { nowDbDateSql } from "@/core/sqlite-date";
 import { getR2Config, listModelObjects, deleteObject } from "./r2";
 import { perfYaz } from "./server-perf-log";
 
@@ -42,6 +43,13 @@ export async function runStorageJanitor(): Promise<void> {
       } catch { /* eşzamanlı kullanım/yarış — boşver */ }
     }
   } catch { /* temp okunamadı — kritik değil */ }
+
+  // Otomatik tekrarlar saniyeler içinde biter. Eski işlem kimlikleri sınırsız birikmesin.
+  try {
+    await remotePrisma.$executeRawUnsafe(
+      `DELETE FROM StockOperation WHERE createdAtMs < ${nowDbDateSql("epoch-ms")} - ${7 * 86_400_000}`,
+    );
+  } catch { /* Eski şema veya kesinti. Sonraki açılışta tekrar bakılır. */ }
 
   // 2) R2 orphan süpürme — YALNIZ bulut veritabanına bağlıyken. Ayar dosyası bozulup uygulama yerel
   // veritabanıyla açılırsa o veritabanında kaydı olmayan HER baskı dosyası "sahipsiz" görünür ve

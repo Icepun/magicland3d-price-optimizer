@@ -6,8 +6,11 @@ import {
   type KameraSatiri,
 } from "@core/printer-camera";
 import { yaziciDetayOku, type YaziciDetay } from "@core/printer-detail";
-import { toDbDate } from "@core/sqlite-date";
+import { dbEpochMs, nowDbDateSql } from "@core/sqlite-date";
+import { COMMAND_TTL_MS } from "@core/printer-command";
 import { execute, query } from "@/lib/turso";
+import type { PrintAction } from "../yazici-komut-takibi";
+export type { PrintAction };
 
 /** Masaüstü relay'inin yazdığı canlı yazıcı durumu (telefon bunu okur). */
 export interface PrinterSnapshot {
@@ -235,67 +238,47 @@ export async function getPrintableModels(printerConfigId: string): Promise<Print
   return out;
 }
 
-/** exclude = tek parçayı iptal et (parametre: yazıcıdaki parça adı). */
-export type PrintAction = "start" | "pause" | "resume" | "cancel" | "exclude";
+/** İstekten önce üretilir. Yanıt kaybolsa bile aynı kimlikle sonucu okuyabiliriz. */
+export function yeniKomutId() {
+  return "cmd_" + Date.now().toString(36) + Math.random().toString(36).slice(2, 11);
+}
 
-/** Telefondan komut gönder → masaüstü relay'i ~10sn içinde uygular. Komut id'sini döndürür
- *  (getCommandStatus ile durumu — pending/done/error — izlenebilsin). */
 export async function sendPrintCommand(
-  printerConfigId: string,
-  action: PrintAction,
-  modelFileId?: string,
-  /** exclude: iptal edilecek parçanın yazıcıdaki adı. */
-  param?: string
-): Promise<string> {
-  const id = "cmd_" + Date.now().toString(36) + Math.random().toString(36).slice(2, 9);
-  // `param` kolonu masaüstü v0.19.256 (şema v53) ile geldi — yalnız parça iptalinde yazılır,
-  // diğer komutlar eski masaüstüyle de çalışmaya devam etsin.
-  if (param != null) {
-    await execute(
-      `INSERT INTO PrintCommand (id, printerConfigId, action, modelFileId, param, status, source, createdAt)
-       VALUES (?, ?, ?, ?, ?, 'pending', 'mobile', ?)`,
-      [id, printerConfigId, action, modelFileId ?? null, param, toDbDate(new Date())]
-    );
-    return id;
-  }
+  id: string, printerConfigId: string, action: PrintAction, modelFileId?: string, param?: string,
+): Promise<void> {
+  // Parametresiz başlatma eski şemada da çalışır. Süre iki uçta da aynı sunucu saatine bağlı.
   await execute(
-    `INSERT INTO PrintCommand (id, printerConfigId, action, modelFileId, status, source, createdAt)
-     VALUES (?, ?, ?, ?, 'pending', 'mobile', ?)`,
-    [id, printerConfigId, action, modelFileId ?? null, toDbDate(new Date())]
+    `INSERT INTO PrintCommand (id, printerConfigId, action, modelFileId, ${param != null ? "param," : ""} status, source, createdAt)
+     VALUES (?, ?, ?, ?, ${param != null ? "?," : ""} 'pending', 'mobile', ${nowDbDateSql("iso-text")})`,
+    [id, printerConfigId, action, modelFileId ?? null, ...(param != null ? [param] : [])]
   );
-  return id;
 }
 
 export interface RecentCommand {
   id: string;
   printerConfigId: string;
   action: string;
-  status: string; // pending | done | error
+  status: string; // pending | running | done | error
+  expired: number;
   error: string | null;
   createdAt: string;
 }
 
-/**
- * TEK komutun durumu — birincil anahtarla. Komut gönderen ekranlar yalnız KENDİ komutuna bakıyor;
- * eskiden 3 sn'de bir son 20 komut okunuyordu (createdAt indeksi yok → tablonun tamamı sıralanıyordu).
- */
-/**
- * Telefon "uygulanmadı" deyip vazgeçtiği komutu GERİ ÇEKER: hâlâ bekliyorsa iptal edilir, böylece
- * masaüstü sonradan uyanınca eski iptal/duraklatmayı uygulamaz (yazıcının başında yeni başlatılan
- * baskıyı öldürebiliyordu — denetim, 23 Kas 2026). Masaüstü komutu çoktan aldıysa (çalışıyor/bitti)
- * dokunulmaz → `false`.
- */
+/** Sahiplenme yarışı kaybedilirse veya yazma cevabı kesilirse geri çekildi sayma. */
 export async function bekleyenKomutuGeriCek(id: string): Promise<boolean> {
   const r = await execute(
-    `UPDATE PrintCommand SET status = 'error', error = ?, processedAt = ? WHERE id = ? AND status = 'pending'`,
-    ["Zaman aşımı — telefon vazgeçti, uygulanmadı", toDbDate(new Date()), id]
+    `UPDATE PrintCommand SET status = 'error', error = ?, processedAt = ${nowDbDateSql("iso-text")}
+     WHERE id = ? AND status = 'pending' AND ${dbEpochMs("createdAt")} <= ${nowDbDateSql("epoch-ms")} - ${COMMAND_TTL_MS}`,
+    ["Zaman aşımı. Komut geri çekildi.", id]
   );
-  return Number((r as { rowsAffected?: number } | null | undefined)?.rowsAffected ?? 0) > 0;
+  return r.rowsAffected === 1;
 }
 
 export async function getCommandStatus(id: string): Promise<RecentCommand | null> {
   const satirlar = await query<RecentCommand>(
-    `SELECT id, printerConfigId, action, status, error, createdAt FROM PrintCommand WHERE id = ?`,
+    `SELECT id, printerConfigId, action, status, error, createdAt,
+      (${dbEpochMs("createdAt")} <= ${nowDbDateSql("epoch-ms")} - ${COMMAND_TTL_MS}) AS expired
+     FROM PrintCommand WHERE id = ?`,
     [id]
   );
   return satirlar[0] ?? null;

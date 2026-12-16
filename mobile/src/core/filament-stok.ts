@@ -113,7 +113,7 @@ export function renkCipleri(
   groups: FilamentGroup[],
   esikOf: (g: { key: string }) => number,
   varsayilanEsik: number,
-  temelRenkler: Array<{ key: string; name: string; hex: string; family: string }>,
+  temelRenkler: { key: string; name: string; hex: string; family: string }[],
   izlenenler: WatchedGroup[] = [],
   varsayilanMalzeme = "PLA"
 ): RenkCip[] {

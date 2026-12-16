@@ -315,6 +315,36 @@ function zipYaz(girisler: YazilacakGiris[]): Buffer | null {
   return Buffer.concat([...parcalar, ...dizin, sonKayit]);
 }
 
+/** Seçim hazırlanırken yalnız plaka ve doğrulanmış metaverileri açılır.
+ * Diğer girdiler hiç açılmadan kendi sıkıştırılmış biçimlerinde kalır. */
+export function bambuPlakaArsivi(dosya: Buffer) {
+  const entries = zipGirisleri(dosya);
+  if (!entries || new Set(entries.map((g) => g.ad.toLowerCase())).size !== entries.length) return null;
+  const plates = entries.filter((g) => /\.gcode$/i.test(g.ad));
+  if (plates.length !== 1 || !/^Metadata\/plate_\d+\.gcode$/.test(plates[0].ad)) return null;
+  return {
+    path: plates[0].ad,
+    async read(name: string, limit = 2 * 1024 * 1024) {
+      const g = entries.find((x) => x.ad === name);
+      if (!g || g.acik > limit || (g.yontem !== 0 && g.yontem !== 8)) return null;
+      const raw = hamVeri(dosya, g);
+      if (!raw) return null;
+      const data = g.yontem === 8 ? await inflateRaw(raw, { maxOutputLength: limit }) : raw;
+      return data.length === g.acik && crc32(data) === g.crc ? data : null;
+    },
+    async write(changes: Map<string, Buffer>) {
+      const output: YazilacakGiris[] = [];
+      for (const g of entries) {
+        const data = changes.get(g.ad);
+        const veri = data ? (g.yontem === 8 ? await deflateRaw(data) : data) : hamVeri(dosya, g);
+        if (!veri) return null;
+        output.push({ g, veri, yontem: g.yontem, crc: data ? crc32(data) : g.crc, acik: data?.length ?? g.acik });
+      }
+      return zipYaz(output);
+    },
+  };
+}
+
 /**
  * Yazıcıya gidecek 3MF: seçilmeyen parçaların filamenti kaldırılmış hâli.
  * `gcodeYolu`: plaka gcode'unun zip içindeki adı (örn. `Metadata/plate_1.gcode`).

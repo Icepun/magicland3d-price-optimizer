@@ -13,36 +13,74 @@ on:
       - "v*"
 
 permissions:
-  contents: write
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
 
 env:
-  # prisma generate + next build icin gerekli (repodaki dev.db yeterli)
-  DATABASE_URL: "file:./prisma/dev.db"
+  DATABASE_URL: "file:./test-release.db"
+  MLHUB_DISABLE_BACKGROUND_TASKS: "1"
 
 jobs:
-  # Iki build paralel ayni release'e yazdigi icin, race/duplike olmamasi adina
-  # TASLAK release'i once burada bir kez olusturuyoruz.
-  create-release:
-    runs-on: ubuntu-latest
+  quality:
+    runs-on: windows-latest
     steps:
       - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 22
+      - name: Check release tag
+        run: node -e "if (process.env.GITHUB_REF_NAME !== 'v' + require('./package.json').version) throw Error('Sürüm etiketi uyuşmuyor.')"
+      - name: Restore node_modules
+        id: nm
+        uses: actions/cache/restore@v4
+        with:
+          path: node_modules
+          key: nm-${{ runner.os }}-${{ runner.arch }}-node22-${{ hashFiles('package-lock.json') }}
+      - if: steps.nm.outputs.cache-hit != 'true'
+        run: npm ci
+      - name: TypeScript, ESLint, Vitest and clean profile
+        run: npm run check:release
+
+  create-release:
+    needs: quality
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    outputs:
+      draft: ${{ steps.create.outputs.draft }}
+    steps:
       - name: Ensure draft release exists
+        id: create
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
         run: |
-          TAG="${GITHUB_REF_NAME}"
+          set -euo pipefail
+          TAG="$GITHUB_REF_NAME"
           if ! gh release view "$TAG" >/dev/null 2>&1; then
             gh release create "$TAG" --draft --verify-tag --title "$TAG" \
               --notes "Magicland 3D Hub $TAG"
           fi
+          ID=$(gh release view "$TAG" --json databaseId,isDraft --jq 'select(.isDraft) | .databaseId')
+          [[ "$ID" =~ ^[0-9]+$ ]] || { echo "Yalnız taslak güncellenebilir."; exit 1; }
+          echo "draft=$ID" >> "$GITHUB_OUTPUT"
 
   build-mac:
     needs: create-release
     runs-on: macos-latest # arm64 runner — package.json mac target'i da arm64
-    env:
-      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    permissions:
+      contents: write
+    outputs:
+      assets: ${{ steps.upload.outputs.assets }}
     steps:
       - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@v6
         with:
           node-version: 22
@@ -70,10 +108,10 @@ jobs:
             next-${{ runner.os }}-
       - name: Build
         shell: bash
-        # Tip denetimi yayından önce yerelde yapılıyor (next.config.ts) — burada atlanır.
-        env:
-          TIP_DENETIMI_ATLA: "1"
         run: npm run build || { echo "Derleme onbellekle dustu, onbelleksiz yeniden deneniyor"; rm -rf .next/cache; npm run build; }
+      - run: npm run check:initial-js
+      - name: Verify macOS clean profile
+        run: npx --no-install vitest run src/lib/desktop-package.test.ts
       # electron-builder, self-signed sertifikayi "trusted degil" diye reddedip ad-hoc'a
       # dusuyordu. Burada ozel bir keychain'e import edip kod imzalama icin TRUSTED
       # yapiyoruz; boylece `security find-identity -v -p codesigning` gecerli sayiyor.
@@ -117,25 +155,29 @@ jobs:
       - name: Build app
         run: |
           for i in 1 2 3; do
-            npx electron-builder --mac --publish always && exit 0
+            npx electron-builder --mac --publish never && exit 0
             echo "electron-builder denemesi $i/3 basarisiz"
             [ "$i" -lt 3 ] && sleep $((20 * i))
           done
           exit 1
-      # Guvence: electron-builder bazen latest-mac.yml'i atliyor. Taslaga gh ile
-      # garanti yukle (--clobber: varsa uzerine yaz). gh draft'i tag ile bulur.
-      # continue-on-error: gh yukleyemezse build'i bozma — electron-builder'inki kalir.
-      - name: Ensure latest-mac.yml uploaded
-        continue-on-error: true
-        run: gh release upload "${GITHUB_REF_NAME}" dist/latest-mac.yml --clobber
+      - name: Verify and upload package, blockmap and update manifest
+        id: upload
+        env:
+          DRAFT_ID: ${{ needs.create-release.outputs.draft }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: node scripts/upload-latest-yml.mjs --package
 
   build-windows:
     needs: create-release
     runs-on: windows-latest
-    env:
-      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    permissions:
+      contents: write
+    outputs:
+      assets: ${{ steps.upload.outputs.assets }}
     steps:
       - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@v6
         with:
           node-version: 22
@@ -158,10 +200,8 @@ jobs:
             next-${{ runner.os }}-
       - name: Build
         shell: bash
-        # Tip denetimi yayından önce yerelde yapılıyor (next.config.ts) — burada atlanır.
-        env:
-          TIP_DENETIMI_ATLA: "1"
         run: npm run build || { echo "Derleme onbellekle dustu, onbelleksiz yeniden deneniyor"; rm -rf .next/cache; npm run build; }
+      - run: npm run check:initial-js
       # electron-builder her calismada kendi ikililerini (winCodeSign, nsis, nsis-resources)
       # github.com/.../releases/download adresinden cekiyor ve bu adres kesintili: 12 Agu 2026'da
       # UC AYRI derleme "EOF" ile dustu. Onbellek dolduktan sonra indirme hic yapilmaz.
@@ -179,25 +219,39 @@ jobs:
         shell: pwsh
         run: |
           for ($i = 1; $i -le 3; $i++) {
-            npx electron-builder --win --publish always
+            npx electron-builder --win --publish never
             if ($LASTEXITCODE -eq 0) { exit 0 }
             Write-Host "electron-builder denemesi $i/3 basarisiz (cikis kodu $LASTEXITCODE)"
             if ($i -lt 3) { Start-Sleep -Seconds (20 * $i) }
           }
           exit 1
-      - name: Ensure latest.yml uploaded
-        continue-on-error: true
-        run: gh release upload "${env:GITHUB_REF_NAME}" dist/latest.yml --clobber
+      - name: Verify and upload package, blockmap and update manifest
+        id: upload
+        env:
+          DRAFT_ID: ${{ needs.create-release.outputs.draft }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: node scripts/upload-latest-yml.mjs --package
 
-  # Her iki build de bitince taslagi YAYINLA — tek seferde, tum artifact'lar hazirken.
-  # Boylece electron-updater yeni surumu ancak tam haliyle gorur (404 yaris yok).
   publish:
-    needs: [build-mac, build-windows]
+    needs: [create-release, build-mac, build-windows]
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
-      # Bu job'da checkout yok; gh repo'yu git'ten anlamaya calisip "not a git
-      # repository" hatasi veriyordu. --repo ile repoyu acikca veriyoruz.
-      - name: Publish release
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 22
+      - name: Verify both uploads and publish the same draft
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: gh release edit "${GITHUB_REF_NAME}" --repo "${GITHUB_REPOSITORY}" --draft=false --latest
+          DRAFT_ID: ${{ needs.create-release.outputs.draft }}
+          MAC_ASSETS: ${{ needs.build-mac.outputs.assets }}
+          WIN_ASSETS: ${{ needs.build-windows.outputs.assets }}
+        run: |
+          set -euo pipefail
+          endpoint="repos/$GITHUB_REPOSITORY/releases/$DRAFT_ID"
+          gh api "$endpoint" | node scripts/check-draft.mjs
+          gh api --method PATCH "$endpoint" -F draft=false -f make_latest=true --silent

@@ -9,14 +9,19 @@
  *      `.gcode` adıyla başlar; yazıcı paketi reddederse ham dosya gider; Snapmaker dışında değişiklik yok.
  */
 import http from "node:http";
+import { createHash } from "node:crypto";
 import type { AddressInfo } from "node:net";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { unzipSync } from "fflate";
 
 import { crc32, ufpAdi, ufpPaketle, ufpUygunMu, UFP_MODEL_YOLU } from "./ufp";
 import {
-  clearMoonrakerCaps, clearMoonrakerPort, moonrakerUploadAndPrint, ufpBeklenenYerde, ufpReddedildi,
+  clearMoonrakerCaps, clearMoonrakerPort, moonrakerStartExisting, moonrakerUploadAndPrint, ufpBeklenenYerde, ufpReddedildi,
 } from "./moonraker";
+import { PrintTrace, UnconfirmedPrintStart } from "./print-start";
+import { aktarimSuruyor } from "./transfer-state";
+
+vi.mock("@/lib/prisma", () => ({ prisma: { printerConfig: { updateMany: async () => ({ count: 0 }) } } }));
 
 /** Gerçekçi G-code: sayılar değişen satırlar (sıkışma oranı gerçek dosyalara yakın kalsın). */
 function ornekGcode(baytHedef: number): Buffer {
@@ -87,6 +92,9 @@ describe("yazıcının yanıtı", () => {
   it("paket ağ dışı bir sebeple reddedildiyse ham dosyaya dönülür; ağ kopması bu sayılmaz", () => {
     expect(ufpReddedildi(new Error("Yükleme başarısız (HTTP 400) bad ext"))).toBe(true);
     expect(ufpReddedildi(new Error("Yükleme başarısız (HTTP 500)"))).toBe(true);
+    for (const code of [401, 403, 429, 502, 503, 504]) {
+      expect(ufpReddedildi(new Error(`Yükleme başarısız (HTTP ${code})`))).toBe(false);
+    }
     expect(ufpReddedildi(new Error("Yazıcıyla bağlantı aktarım sırasında koptu."))).toBe(false);
     expect(ufpReddedildi(new Error("Yazıcıda yer yok — eski baskı dosyalarını silip tekrar dene."))).toBe(false);
   });
@@ -110,6 +118,11 @@ let yuklemeler: Yukleme[] = [];
 let kart = new Map<string, Buffer>();
 let ufpReddet = false;
 let scriptler: string[] = [];
+let etkin: string | null;
+let bosDurum: string | undefined;
+let kopar: boolean;
+let yanit: Record<string, unknown>;
+let komut: "kayip" | "bozuk" | "red" | null;
 
 function multipartAyikla(govde: Buffer, sinir: string) {
   const metin = govde.toString("latin1");
@@ -120,7 +133,7 @@ function multipartAyikla(govde: Buffer, sinir: string) {
   const dosyaAdi = /filename="([^"]+)"/.exec(metin)?.[1] ?? "";
   const bas = metin.indexOf("\r\n\r\n", metin.indexOf('name="file"')) + 4;
   const son = metin.lastIndexOf(`\r\n--${sinir}--`);
-  return { dosyaAdi, print: alan("print"), dosya: govde.subarray(bas, son) };
+  return { dosyaAdi, print: alan("print"), checksum: alan("checksum"), dosya: govde.subarray(bas, son) };
 }
 
 beforeEach(async () => {
@@ -128,13 +141,21 @@ beforeEach(async () => {
   kart = new Map();
   ufpReddet = false;
   scriptler = [];
+  etkin = komut = null;
+  bosDurum = "standby";
+  kopar = false;
+  yanit = {};
   sunucu = http.createServer((req, res) => {
     const parcalar: Buffer[] = [];
     req.on("data", (c: Buffer) => parcalar.push(c));
     req.on("end", () => {
       if (req.url !== "/server/files/upload") { res.statusCode = 404; res.end(); return; }
       const sinir = /boundary=(.+)$/.exec(req.headers["content-type"] ?? "")?.[1] ?? "";
-      const { dosyaAdi, print, dosya } = multipartAyikla(Buffer.concat(parcalar), sinir);
+      const { dosyaAdi, print, dosya, checksum } = multipartAyikla(Buffer.concat(parcalar), sinir);
+      if (checksum !== createHash("sha256").update(dosya).digest("hex")) {
+        res.writeHead(422).end();
+        return;
+      }
       yuklemeler.push({ ad: dosyaAdi, bayt: dosya.length, print });
       let kayitAdi = dosyaAdi;
       let icerik = Buffer.from(dosya);
@@ -145,12 +166,19 @@ beforeEach(async () => {
         kayitAdi = dosyaAdi.replace(/\.ufp$/, ".gcode");
       }
       kart.set(kayitAdi, icerik);
+      if (kopar) {
+        res.writeHead(200, { "Content-Length": "500" });
+        res.write("{");
+        setImmediate(() => res.destroy());
+        return;
+      }
       res.setHeader("Content-Type", "application/json");
       res.end(JSON.stringify({
         result: {
           action: "create_file",
           item: { path: kayitAdi, size: icerik.length, root: "gcodes" },
           print_started: print === "true",
+          ...yanit,
         },
       }));
     });
@@ -167,8 +195,11 @@ beforeEach(async () => {
       ok: true, status: 200, json: async () => body, text: async () => JSON.stringify(body),
     }) as unknown as Response;
     if (u.pathname === "/printer/objects/query") {
+      if (u.searchParams.get("print_stats") === "state,filename" && etkin) {
+        return json({ result: { status: { print_stats: { state: "printing", filename: etkin } } } });
+      }
       return json({ result: { status: {
-        print_stats: { state: "standby", filename: null, print_duration: 0, info: {} },
+        print_stats: { state: bosDurum, filename: null, print_duration: 0, info: {} },
         virtual_sdcard: { progress: 0 },
         extruder: { temperature: 25, target: 0 },
         heater_bed: { temperature: 24, target: 0 },
@@ -178,6 +209,9 @@ beforeEach(async () => {
     if (u.pathname === "/printer/gcode/script") {
       const govde = typeof init?.body === "string" ? (JSON.parse(init.body) as { script?: string }) : {};
       scriptler.push(govde.script ?? u.searchParams.get("script") ?? "");
+      if (komut === "kayip") throw new Error("ECONNRESET");
+      if (komut === "bozuk") return new Response("{");
+      if (komut === "red") return new Response("red", { status: 400 });
       return json({ result: "ok" });
     }
     return json({ result: {} });
@@ -187,6 +221,74 @@ beforeEach(async () => {
 afterEach(async () => {
   vi.unstubAllGlobals();
   await new Promise<void>((r) => sunucu.close(() => r()));
+});
+
+describe("başlatma komutu ve aktarım teyidi", () => {
+  const host = "127.0.0.1";
+  const ad = "Parca-9f.gcode";
+  const gonder = (trace = new PrintTrace(), brand = "Elegoo") =>
+    moonrakerUploadAndPrint(host, port, ornekGcode(10000), ad, { brand, trace });
+
+  it.each(["kayip", "bozuk"] as const)("U1 %s yanıtta yalnız aynı dosyayı teyit eder", async durum => {
+    komut = durum;
+    etkin = ad;
+    const trace = new PrintTrace();
+    await moonrakerStartExisting(host, port, ad, "Snapmaker", undefined, undefined, trace);
+    expect(trace.recovered).toBe(true);
+    expect(scriptler).toHaveLength(1);
+  });
+
+  it("aynı ürünün başka imzası yanlış başarı olamaz", async () => {
+    komut = "kayip";
+    etkin = "Parca-9a.gcode";
+    await expect(gonder(undefined, "Snapmaker")).rejects.toThrow(UnconfirmedPrintStart);
+    expect(scriptler).toHaveLength(1);
+    expect(yuklemeler).toHaveLength(1);
+  });
+
+  it("açık ret durum sorgusuyla başarıya çevrilemez", async () => {
+    komut = "red";
+    etkin = ad;
+    await expect(gonder(undefined, "Snapmaker")).rejects.toThrow(/400/);
+    expect(scriptler).toHaveLength(1);
+  });
+
+  it("print=true yanıtı ortada kesilirse aynı işi bulur ve kilidi bırakır", async () => {
+    kopar = true;
+    etkin = ad;
+    const trace = new PrintTrace();
+    await gonder(trace);
+    expect(aktarimSuruyor(host)).toBe(false);
+    expect(trace.recovered).toBe(true);
+    expect(yuklemeler).toHaveLength(1);
+  });
+
+  it("print_started eksikse başka bir iş doğrulama sayılmaz", async () => {
+    etkin = "alt/" + ad;
+    yanit = { print_started: undefined };
+    await expect(gonder()).rejects.toThrow(UnconfirmedPrintStart);
+    expect(yuklemeler).toHaveLength(1);
+  });
+
+  it.each(["Snapmaker", "Elegoo"])("%s kuyruğa aldıysa tekrar başlatmaz", async brand => {
+    yanit = { print_started: false, print_queued: true };
+    await expect(gonder(undefined, brand)).rejects.toThrow(/kuyruğuna/);
+    expect(yuklemeler).toHaveLength(1);
+    expect(scriptler).toHaveLength(0);
+  });
+
+  it("durumsuz yanıtı boşta saymaz", async () => {
+    bosDurum = undefined;
+    await expect(gonder()).rejects.toThrow(/boşta/);
+    expect(yuklemeler).toHaveLength(0);
+  });
+
+  it("U1'de hem paket hem ham dosya hatalıysa başlatmaz", async () => {
+    yanit = { item: { path: ad, size: 1 } };
+    await expect(gonder(undefined, "Snapmaker")).rejects.toThrow(/doğrulanamadı/);
+    expect(yuklemeler).toHaveLength(2);
+    expect(scriptler).toHaveLength(0);
+  });
 });
 
 describe("U1'e aktarım (sahte Moonraker)", () => {
@@ -208,6 +310,23 @@ describe("U1'e aktarım (sahte Moonraker)", () => {
     expect(yukleme.length).toBeGreaterThan(0);
     expect(scriptler.join("\n")).toContain("Sauron Pelerin-1a2b3c.gcode");
   });
+
+  it("U1 yükleme yanıtı kesilirse aynı UFP tekrar gider, tek başlatma komutu çıkar", async () => {
+    kopar = true;
+    const gcode = ornekGcode(512 * 1024);
+    const tekrar = vi.fn(() => { kopar = false; });
+    const trace = new PrintTrace();
+    await moonrakerUploadAndPrint("127.0.0.1", port, gcode, "Parca-9f.gcode", {
+      brand: "Snapmaker", trace, onRetry: tekrar,
+    });
+    expect(tekrar).toHaveBeenCalledOnce();
+    expect(yuklemeler.map(y => y.ad)).toEqual(["Parca-9f.ufp", "Parca-9f.ufp"]);
+    expect(yuklemeler.every(y => y.print === "false")).toBe(true);
+    expect(trace.bytesSent).toBe(yuklemeler[0].bayt * 2);
+    expect(kart.get("Parca-9f.gcode")?.equals(gcode)).toBe(true);
+    expect(scriptler.filter(s => s.includes("Parca-9f.gcode"))).toHaveLength(1);
+    expect(aktarimSuruyor("127.0.0.1")).toBe(false);
+  }, 15_000);
 
   it("yazıcı paketi reddederse aynı istek içinde ham dosya gider ve baskı yine başlar", async () => {
     ufpReddet = true;

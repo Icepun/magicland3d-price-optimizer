@@ -1,15 +1,15 @@
-import { describe, it, expect, beforeEach, afterAll } from "vitest";
+import { describe, it, expect, beforeEach, afterAll, vi } from "vitest";
 import { mkdtempSync, rmSync } from "node:fs";
 import fs from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 
 // Şifreleme anahtarı sabit olsun ki test cwd'ye anahtar dosyası yazmasın.
-process.env.TRENDYOL_CREDENTIAL_KEY = "test-anahtari-turso-settings";
+vi.stubEnv("TRENDYOL_CREDENTIAL_KEY", "test-anahtari-turso-settings");
 
 const tempDir = mkdtempSync(path.join(tmpdir(), "magicland-turso-settings-"));
 const settingsFile = path.join(tempDir, "turso-settings.json");
-process.env.TURSO_SETTINGS_FILE = settingsFile;
+vi.stubEnv("TURSO_SETTINGS_FILE", settingsFile);
 
 const TOKEN = "eyJhbGciOiJFZERTQSIsInR5cCI6IkpXVCJ9.cok-gizli-turso-tokeni.imza";
 const URL = "libsql://ornek-veritabani.turso.io";
@@ -25,12 +25,13 @@ async function readRaw(): Promise<Record<string, string | undefined>> {
 }
 
 beforeEach(async () => {
-  delete process.env.MLHUB_TURSO_PLAINTEXT_BRIDGE;
+  vi.stubEnv("MLHUB_TURSO_PLAINTEXT_BRIDGE", "");
   mod = await import("./turso-settings");
   await writeRaw({});
 });
 
 afterAll(() => {
+  vi.unstubAllEnvs();
   rmSync(tempDir, { recursive: true, force: true });
 });
 
@@ -60,7 +61,7 @@ describe("Turso ayarları — token şifreleme", () => {
     await writeRaw({ url: URL, authToken: TOKEN });
     await mod.getTursoConnection();
 
-    // Düz metin köprüsü kapalıyken bile şifreliden okunabilmeli.
+    // Düz kopya olmadan şifreliden okunabilmeli.
     const raw = await readRaw();
     await writeRaw({ url: raw.url, authTokenEnc: raw.authTokenEnc });
 
@@ -69,10 +70,9 @@ describe("Turso ayarları — token şifreleme", () => {
     expect(conn.url).toBe(URL);
   });
 
-  it("köprü kapalıyken göç düz metin kopyayı dosyadan siler", async () => {
-    process.env.MLHUB_TURSO_PLAINTEXT_BRIDGE = "0";
+  it("eski köprü bayrağı açık kalsa bile düz kopyayı temizler", async () => {
+    vi.stubEnv("MLHUB_TURSO_PLAINTEXT_BRIDGE", "1");
     await writeRaw({ url: URL, authToken: TOKEN });
-
     await mod.getTursoConnection();
 
     const raw = await readRaw();
@@ -81,32 +81,23 @@ describe("Turso ayarları — token şifreleme", () => {
     expect(JSON.stringify(raw)).not.toContain(TOKEN);
   });
 
-  it("kaydetme token'ı şifreli yazar", async () => {
-    process.env.MLHUB_TURSO_PLAINTEXT_BRIDGE = "0";
-
+  it("kaydetme token'ı yalnız şifreli yazar", async () => {
     await mod.saveTursoSettings({ url: URL, authToken: TOKEN });
-
     const raw = await readRaw();
     expect(JSON.stringify(raw)).not.toContain(TOKEN);
     expect((await mod.getTursoConnection()).authToken).toBe(TOKEN);
   });
 
-  it("token boş bırakılırsa mevcut token korunur", async () => {
+  it("aynı adreste boş bırakılan anahtarı korur", async () => {
     await mod.saveTursoSettings({ url: URL, authToken: TOKEN });
-
-    await mod.saveTursoSettings({ url: "libsql://ornek-veritabani-2.turso.io" });
-
-    const conn = await mod.getTursoConnection();
-    expect(conn.url).toBe("libsql://ornek-veritabani-2.turso.io");
-    expect(conn.authToken).toBe(TOKEN);
+    await mod.saveTursoSettings({ url: URL, authToken: "  " });
+    expect((await mod.getTursoConnection()).authToken).toBe(TOKEN);
   });
 
-  it("düz metin köprüsü açıkken main.js'in okuduğu alan korunur", async () => {
+  it("farklı adrese kayıtlı anahtarı taşımaz", async () => {
     await mod.saveTursoSettings({ url: URL, authToken: TOKEN });
-
-    const raw = await readRaw();
-    expect(raw.authToken).toBe(TOKEN);
-    expect(raw.authTokenEnc).toBeTruthy();
+    await expect(mod.saveTursoSettings({ url: "libsql://ornek-veritabani-2.turso.io" })).rejects.toThrow();
+    expect(await mod.getTursoConnection()).toEqual({ url: URL, authToken: TOKEN });
   });
 
   it("çözülemeyen şifreli token varsa token yokmuş gibi davranır", async () => {
@@ -127,7 +118,7 @@ describe("Turso ayarları — token sızıntısı", () => {
 
     expect(JSON.stringify(pub)).not.toContain(TOKEN);
     expect(pub.hasAuthToken).toBe(true);
-    expect(pub.authTokenMasked).toBe(`••••••••${TOKEN.slice(-4)}`);
+    expect(pub.authTokenMasked).toBe("••••••••");
   });
 
   it("maske token'ın baş kısmını göstermez", async () => {

@@ -9,10 +9,15 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 const state = vi.hoisted(() => ({
   tables: {} as Record<string, unknown[]>,
   inFlight: 0,
+  reads: [] as string[],
+  failure: "",
+  pages: null as null | ((sql: string, id?: string) => unknown[]),
   maxInFlight: 0,
 }));
 
 async function fakeRead(table: string): Promise<unknown[]> {
+  state.reads.push(table);
+  if (table === state.failure) throw new Error("veritabanı kesintisi");
   state.inFlight++;
   state.maxInFlight = Math.max(state.maxInFlight, state.inFlight);
   await new Promise((resolve) => setTimeout(resolve, 0));
@@ -28,8 +33,10 @@ function fakeClient() {
         // Satış geçmişi ham SQL ile okunuyor (Prisma istemcisi bu tabloyu üretilmiş
         // istemcide taşımayabiliyor) → sahte istemci de o yolu tanımalı.
         if (model === "$queryRawUnsafe") {
-          return async (sql: string) =>
-            fakeRead(/OrderItemSnapshot/.test(sql) ? "orderItemSnapshot" : "unknownRawTable");
+          return async (sql: string, id?: string) => {
+            if (state.pages && sql.includes("OrderItemSnapshot")) return state.pages(sql, id);
+            return fakeRead(/OrderItemSnapshot/.test(sql) ? "orderItemSnapshot" : "unknownRawTable");
+          };
         }
         return { findMany: () => fakeRead(model) };
       },
@@ -42,6 +49,9 @@ vi.mock("./runtime-schema", () => ({ ensureRuntimeSchema: async () => {} }));
 
 beforeEach(() => {
   state.tables = {};
+  state.reads = [];
+  state.failure = "";
+  state.pages = null;
   state.inFlight = 0;
   state.maxInFlight = 0;
 });
@@ -103,6 +113,53 @@ describe("yedek gövdesi", () => {
     ]);
     expect(payload.metadata.localModelFileMetadataCount).toBe(1);
     expect(payload.metadata.r2ModelReferenceCount).toBe(1);
+  });
+
+  it("sıralı okumada ilk hatadan sonra diğer tabloları sorgulamaz", async () => {
+    state.failure = "product";
+    const { buildBackupPayload } = await import("./backup-payload");
+    await expect(buildBackupPayload({ sequential: true })).rejects.toThrow("veritabanı kesintisi");
+    await new Promise(resolve => setTimeout(resolve, 5));
+    expect(state.reads).toEqual(["variantGroup", "product"]);
+  });
+
+  it("disk için satış geçmişini yalnız yazarken ve önceki son kimlikten itibaren okur", async () => {
+    const { buildFileBackupPayload } = await import("./backup-payload");
+    const { backupJsonChunks } = await import("./backup-file");
+    const tarih = "2026-01-05T09:30:00.000Z";
+    const first = Array.from({ length: 1000 }, (_, i) => ({
+      id: "k'" + String(i).padStart(4, "0"), syncedAt: Date.parse(tarih), orderedAt: tarih,
+    }));
+    const pages = vi.fn((sql: string, id?: string) => {
+      expect(sql).toContain('"platform" <> \'manual\'');
+      expect(sql).toContain('ORDER BY "id" LIMIT 1000');
+      if (id === undefined) return first;
+      expect(sql).toContain('"id" > ?');
+      expect(sql).not.toContain(id);
+      expect(id).toBe("k'0999");
+      return [{ id: "son" }];
+    });
+    state.pages = pages;
+    const payload = await buildFileBackupPayload({ sequential: true });
+    expect(pages).not.toHaveBeenCalled();
+    let text = "";
+    for await (const chunk of backupJsonChunks(payload)) text += chunk;
+    const rows = JSON.parse(text).orderItemSnapshots;
+    expect(pages).toHaveBeenCalledTimes(2);
+    expect(rows).toHaveLength(1001);
+    expect(rows[0]).toEqual({ id: "k'0000", orderedAt: tarih, syncedAt: tarih });
+    expect(rows[999].id).toBe("k'0999");
+    expect(rows[1000].id).toBe("son");
+  });
+
+  it("parçalı yazımda Unicode, satır sonu, tarih, boş dizi ve isteğe bağlı alanlar aynen korunur", async () => {
+    const { backupJsonChunks } = await import("./backup-file");
+    const data = { app: "İzmir", boş: [], yok: undefined, metadata: { text: "a\\b\n\"c" },
+      satirlar: [{ at: new Date(0), item: "🟠ğ".repeat(50_000) }, null, undefined, { record: 3 }], sonrası: [] };
+    const parts: string[] = [];
+    for await (const part of backupJsonChunks(data)) parts.push(part);
+    expect(parts.length).toBeGreaterThan(1);
+    expect(parts.join("")).toEqual(JSON.stringify(data));
   });
 
   it("sıralı modda tabloları tek tek okur (tek kilidi uzun süre tutmaz)", async () => {

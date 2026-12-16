@@ -1,8 +1,12 @@
+import { readFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { defineConfig } from "vitest/config";
 
 export default defineConfig({
+  // Kök testleri mobilin saf işlevlerini de yükler. Temiz masaüstü kurulumunda
+  // Vite'ın her dosya için ayrı tsconfig araması Expo'yu gerektiriyordu.
+  esbuild: { tsconfigRaw: readFileSync(new URL("./tsconfig.json", import.meta.url), "utf8") },
   resolve: {
     alias: {
       "@": path.resolve(fileURLToPath(new URL(".", import.meta.url)), "src"),

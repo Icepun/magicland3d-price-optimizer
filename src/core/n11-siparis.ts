@@ -273,10 +273,10 @@ export function n11SatisOncesiKesintiler(
  * 28 günlük dilimlere bölünür; en yeni dilim önce. Dilimler 1 saat örtüşür, çağıran paket kimliğiyle
  * tekilleştirir.
  */
-export function n11Pencereleri(bitisMs: number, baslangicMs: number): Array<{ baslangic: number; bitis: number }> {
+export function n11Pencereleri(bitisMs: number, baslangicMs: number): { baslangic: number; bitis: number }[] {
   const DILIM = 28 * 86_400_000;
   const ORTUSME = 3_600_000;
-  const out: Array<{ baslangic: number; bitis: number }> = [];
+  const out: { baslangic: number; bitis: number }[] = [];
   let bitis = bitisMs;
   for (let i = 0; i < 12 && bitis > baslangicMs; i++) {
     const bas = Math.max(baslangicMs, bitis - DILIM);

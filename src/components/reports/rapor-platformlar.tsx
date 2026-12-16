@@ -1,25 +1,17 @@
 "use client";
 
-import { useState, type CSSProperties } from "react";
-import { Cell, Pie, PieChart, ResponsiveContainer } from "recharts";
+import { memo, useMemo, useState, type CSSProperties } from "react";
+import { ciroDilimleri } from "./grafik-geometri";
 import { Store } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { formatCompactCurrency, formatCurrency, formatNumber, formatPercent } from "@/lib/format";
 import { usePageHidden, usePrefersReducedMotion } from "@/lib/client-state";
 import { PlatformLogo } from "@/components/PlatformLogo";
 import type { PlatformAnahtari, PlatformSatiri } from "@/app/reports/rapor-gorunum";
+import { PLATFORM_RENGI } from "@/lib/platform-renkleri";
 import { BosDurum, DolanCubuk, RaporKart } from "./rapor-ortak";
 
-/** Marka renkleri yerine uygulamanın paleti (turuncu yok). */
-export const PLATFORM_RENGI: Record<PlatformAnahtari, string> = {
-  trendyol: "#F27A1A", // Trendyol marka turuncusu — Berke: "trendyol her yerde turuncu olmalı"
-  hepsiburada: "#4F8CFF",
-  n11: "#FF44EE", // n11 marka pembesi
-  shopify: "#34D399",
-  manual: "#C9D2F2",
-};
-
-export function RaporPlatformlar({
+export const RaporPlatformlar = memo(function RaporPlatformlar({
   satirlar,
   sira,
   className,
@@ -32,6 +24,7 @@ export function RaporPlatformlar({
   const gizli = usePageHidden();
   const animasyon = !reduce && !gizli;
   const [odak, setOdak] = useState<PlatformAnahtari | null>(null);
+  const dilimler = useMemo(() => ciroDilimleri(satirlar), [satirlar]);
   const toplam = satirlar.reduce((t, s) => t + s.ciro, 0);
   const odakSatiri = satirlar.find((s) => s.platform === odak) ?? null;
 
@@ -50,32 +43,30 @@ export function RaporPlatformlar({
         <div className="@container">
         <div className="flex flex-col gap-5 @[36rem]:flex-row @[36rem]:items-center">
           <div className="relative mx-auto size-40 shrink-0">
-            <ResponsiveContainer width="100%" height="100%">
-              <PieChart>
-                <Pie
-                  data={satirlar}
-                  dataKey="ciro"
-                  nameKey="ad"
-                  innerRadius="68%"
-                  outerRadius="100%"
-                  paddingAngle={satirlar.length > 1 ? 2.5 : 0}
-                  stroke="none"
-                  isAnimationActive={animasyon}
-                  animationDuration={800}
-                  onMouseEnter={(_, i) => setOdak(satirlar[i]?.platform ?? null)}
-                  onMouseLeave={() => setOdak(null)}
-                >
-                  {satirlar.map((s) => (
-                    <Cell
-                      key={s.platform}
-                      fill={PLATFORM_RENGI[s.platform]}
-                      fillOpacity={odak == null || odak === s.platform ? 1 : 0.35}
-                      style={{ transition: "fill-opacity 200ms ease", outline: "none" }}
-                    />
-                  ))}
-                </Pie>
-              </PieChart>
-            </ResponsiveContainer>
+            <svg
+              className={cn("block size-full", animasyon && "animate-in fade-in zoom-in-95 duration-700")}
+              viewBox="0 0 160 160"
+              aria-hidden="true"
+              onMouseLeave={() => setOdak(null)}
+            >
+              <g transform="translate(80 80) scale(1 -1)" fill="none" strokeWidth={24}>
+                {dilimler.length === 0 && <circle r={63} stroke="currentColor" opacity={0.08} />}
+                {dilimler.map(({ satir, pay, baslangic }) => (
+                  <circle
+                    key={satir.platform}
+                    r={63}
+                    pathLength={360}
+                    stroke={PLATFORM_RENGI[satir.platform]}
+                    strokeDasharray={`${pay} ${360 - pay}`}
+                    strokeDashoffset={-baslangic}
+                    strokeOpacity={odak == null || odak === satir.platform ? 1 : 0.35}
+                    style={{ transition: "stroke-opacity 200ms ease" }}
+                    onMouseEnter={() => setOdak(satir.platform)}
+                    onMouseLeave={() => setOdak(null)}
+                  />
+                ))}
+              </g>
+            </svg>
             <div className="pointer-events-none absolute inset-0 grid place-items-center text-center">
               <div className="animate-in fade-in duration-300" key={odak ?? "toplam"}>
                 <p className="text-[10px] uppercase tracking-[0.12em] text-muted-foreground">
@@ -137,4 +128,4 @@ export function RaporPlatformlar({
       )}
     </RaporKart>
   );
-}
+});

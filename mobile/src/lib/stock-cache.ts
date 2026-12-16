@@ -19,6 +19,40 @@ export interface StokDegisimi {
 
 type Stoklu = { id: string; stock: number };
 
+type Yazim = { adet: number; dogrulanan?: number };
+type StokDurumu = {
+  yazilan: Map<string, Yazim>;
+  tur: Set<string> | null;
+  sonSorgu: number;
+  sonDeneme: number;
+  suren: Promise<number> | null;
+};
+const durumlar = new WeakMap<QueryClient, StokDurumu>();
+
+export function stokDurumu(qc: QueryClient): StokDurumu {
+  let durum = durumlar.get(qc);
+  if (!durum) {
+    durum = { yazilan: new Map(), tur: null, sonSorgu: 0, sonDeneme: 0, suren: null };
+    durumlar.set(qc, durum);
+  }
+  return durum;
+}
+
+/** Aynı ürünün sıradaki dokunuşları sürerken önceki yanıt ekrandaki toplamı ezmesin. */
+export function stokYazimiBaslat(qc: QueryClient, id: string, onceki?: number) {
+  const durum = stokDurumu(qc);
+  durum.tur?.add(id);
+  const yazim = durum.yazilan.get(id) ?? { adet: 0, dogrulanan: onceki };
+  durum.yazilan.set(id, yazim);
+  yazim.adet++;
+  return (sonuc?: number) => {
+    if (sonuc !== undefined) yazim.dogrulanan = sonuc;
+    if (--yazim.adet > 0) return null;
+    durum.yazilan.delete(id);
+    return { stock: yazim.dogrulanan };
+  };
+}
+
 export function stoklariYama(qc: QueryClient, items: readonly StokDegisimi[]): number {
   if (items.length === 0) return 0;
   const harita = new Map(items.map((i) => [i.id, i.stock]));
@@ -26,19 +60,33 @@ export function stoklariYama(qc: QueryClient, items: readonly StokDegisimi[]): n
     const yeni = harita.get(p.id);
     return yeni === undefined || yeni === p.stock ? p : { ...p, stock: yeni };
   };
-  for (const kok of ["dashboard-data", "match-products"]) {
-    qc.setQueriesData<Stoklu[] | undefined>({ queryKey: [kok] }, (old) =>
-      Array.isArray(old) ? old.map(yama) : old
-    );
+  // setQueryData stok dışındaki alanların da okuma zamanını ilerletir ve bekleyen
+  // tazelemeyi kaldırır. Yalnız değişen veriyi yayınla, sorgunun durumuna dokunma.
+  function guncelle<T>(kok: string, degistir: (veri: T) => T) {
+    for (const q of qc.getQueryCache().findAll({ queryKey: [kok] })) {
+      const eski = q.state.data as T;
+      if (!eski) continue;
+      const data = degistir(eski);
+      if (data !== eski) q.setState({ data });
+    }
   }
-  qc.setQueriesData<Stoklu | null | undefined>({ queryKey: ["product"] }, (old) =>
-    old && typeof old === "object" && "id" in old ? yama(old) : old
-  );
-  qc.setQueriesData<{ members: Stoklu[] } | null | undefined>({ queryKey: ["variant-group"] }, (old) =>
-    old && Array.isArray(old.members) && old.members.some((m) => harita.has(m.id))
-      ? { ...old, members: old.members.map(yama) }
-      : old
-  );
+  const liste = (eski: Stoklu[]) => {
+    let yeni: Stoklu[] | undefined;
+    for (let i = 0; i < eski.length; i++) {
+      const urun = yama(eski[i]);
+      if (urun === eski[i]) continue;
+      yeni ??= eski.slice();
+      yeni[i] = urun;
+    }
+    return yeni ?? eski;
+  };
+  guncelle("dashboard-data", liste);
+  guncelle("match-products", liste);
+  guncelle<Stoklu>("product", yama);
+  guncelle<{ members: Stoklu[] }>("variant-group", grup => {
+    const members = liste(grup.members);
+    return members === grup.members ? grup : { ...grup, members };
+  });
   return items.length;
 }
 

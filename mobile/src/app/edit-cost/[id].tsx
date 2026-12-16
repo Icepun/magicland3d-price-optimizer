@@ -20,7 +20,8 @@ import { Chip } from "@/components/kit/Chip";
 import { Button, ErrorState, Glass, Input, Money, Screen, Segmented, Shimmer, SubHeader, Tint, Txt } from "@/components/kit";
 import { invalidateProductSuperset } from "@/lib/db/dashboard";
 import { getProductDetail, getVariantGroup } from "@/lib/db/product-detail";
-import { getFilamentTypes, saveProductCostBatch, type CostInput } from "@/lib/db/cost-save";
+import { getFilamentTypes, MaliyetCakismasi, saveProductCostBatch, type CostInput } from "@/lib/db/cost-save";
+import { maliyetDurumu, type MaliyetDurumu } from "@core/cost-snapshot";
 import { getSettingsMap } from "@/lib/db/rules";
 import { parseTrNumber } from "@/lib/number";
 import { color, radius, space } from "@/theme/tokens";
@@ -88,7 +89,11 @@ export default function EditCostScreen() {
   const [desi, setDesi] = useState("");
   const [mode, setMode] = useState<"detailed" | "manual">("detailed");
   const [manualCost, setManualCost] = useState("");
-  const [applyAll, setApplyAll] = useState(false);
+  const [alsoProductIds, setAlsoProductIds] = useState<string[]>([]);
+  const applyAll = alsoProductIds.length > 0;
+  const baslangic = useRef(new Map<string, MaliyetDurumu>());
+  const cakisma = useRef(false);
+  const [cakisti, setCakisti] = useState(false);
   const [status, setStatus] = useState<SaveStatus>("idle");
   const [saveError, setSaveError] = useState<string | null>(null);
   const baselineRef = useRef<string | null>(null);
@@ -106,6 +111,9 @@ export default function EditCostScreen() {
   useEffect(() => {
     if (!product || seededProductIdRef.current === product.id) return;
     seededProductIdRef.current = product.id;
+    baslangic.current = new Map([[product.id, maliyetDurumu(product)]]);
+    cakisma.current = false;
+    setCakisti(false);
     const c = product.cost;
     // Yüklenen değerleri tek nesnede topla → baseline (mount/hydration auto-save'i TETİKLEMESİN;
     // yalnızca kullanıcı bir şey değiştirince kaydedilir). Key sırası `formKey` ile birebir aynı olmalı.
@@ -118,7 +126,7 @@ export default function EditCostScreen() {
       packagingOptionId: c?.packagingOptionId ?? null,
       nylonLevel: ((c?.nylonLevel as NylonLevel) ?? "none") as NylonLevel,
       tapeUsed: !!c?.tapeUsed,
-      desi: product.desi ? String(product.desi) : "",
+      desi: product.desi != null ? String(product.desi) : "",
       manualCost: c?.manualCost != null ? String(c.manualCost) : "",
       ekler: ekFilamentleriOku(c?.ekFilamentlerJson).map((e) => ({
         filamentTypeId: e.filamentTypeId as string | null,
@@ -136,7 +144,7 @@ export default function EditCostScreen() {
     setDesi(v.desi);
     setManualCost(v.manualCost);
     setEkler(v.ekler.map((e) => ({ anahtar: ++ekSayaci.current, ...e })));
-    setApplyAll(false);
+    setAlsoProductIds([]);
     baselineRef.current = JSON.stringify(v);
     setSaveError(null);
     setStatus("idle");
@@ -251,10 +259,19 @@ export default function EditCostScreen() {
     weight,
   ]);
 
-  const alsoProductIds = useMemo(
-    () => (applyAll && variantGroup ? variantGroup.members.map((member) => member.id) : []),
-    [applyAll, variantGroup],
-  );
+  // Grup tekrar okunsa bile kullanıcıya gösterilen üyelerin dışına çıkma.
+  const varyantSec = () => {
+    if (applyAll) { setAlsoProductIds([]); return; }
+    if (!variantGroup?.members.some(m => m.id === id) || variantGroup.members.some(m => !m.maliyet)) {
+      Alert.alert("Grup güncel değil", "Ürünü yeniden açıp varyantları kontrol edin.");
+      void qc.invalidateQueries({ queryKey: ["variant-group"] });
+      return;
+    }
+    for (const member of variantGroup.members) {
+      if (!baslangic.current.has(member.id)) baslangic.current.set(member.id, member.maliyet);
+    }
+    setAlsoProductIds(variantGroup.members.map(m => m.id));
+  };
 
   const currentPayload = useMemo<SavePayload | null>(
     () =>
@@ -321,13 +338,10 @@ export default function EditCostScreen() {
       }
 
       try {
-        // Tek batch round-trip: maliyet + desi + seçildiyse varyant kopyaları.
-        await saveProductCostBatch(
-          id,
-          payload.input,
-          payload.desi,
-          payload.alsoProductIds,
-        );
+        const ids = [...new Set([id, ...payload.alsoProductIds])];
+        const once = ids.map(pid => baslangic.current.get(pid)).filter((m): m is MaliyetDurumu => !!m);
+        const yazilan = await saveProductCostBatch(id, payload.input, payload.desi, payload.alsoProductIds, once);
+        for (const m of yazilan) baslangic.current.set(m.id, m);
         baselineRef.current = payload.key;
         resolveWaiters(payload.key, true);
         if (
@@ -340,6 +354,13 @@ export default function EditCostScreen() {
           void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
         }
       } catch (error) {
+        if (error instanceof MaliyetCakismasi) {
+          cakisma.current = true;
+          if (mountedRef.current) setCakisti(true);
+          const sirada = queuedSaveRef.current as SavePayload | null;
+          if (sirada) resolveWaiters(sirada.key, false);
+          queuedSaveRef.current = null;
+        }
         const message = error instanceof Error ? error.message : "Maliyet kaydedilemedi.";
         resolveWaiters(payload.key, false);
         if (mountedRef.current) {
@@ -354,6 +375,7 @@ export default function EditCostScreen() {
 
   const enqueueSave = useCallback(
     (payload: SavePayload) => {
+      if (cakisma.current) { resolveWaiters(payload.key, false); return; }
       const active = activeSaveRef.current;
       const queued = queuedSaveRef.current;
       if (baselineRef.current === payload.key && !active && !queued) {
@@ -397,7 +419,7 @@ export default function EditCostScreen() {
 
   // Otomatik kaydet — form baseline'dan farklıysa 700ms debounce ile kaydet (Kaydet butonu yok).
   useEffect(() => {
-    if (!product || baselineRef.current == null) return;
+    if (!product || baselineRef.current == null || cakisti) return;
     const activeKey = activeSaveRef.current?.key;
     const queuedKey = queuedSaveRef.current?.key;
     const formIsSettled = formKey === baselineRef.current && !activeKey && !queuedKey;
@@ -416,7 +438,7 @@ export default function EditCostScreen() {
       clearTimeout(statusTimer);
       clearTimeout(saveTimer);
     };
-  }, [enqueueSave, formKey, parsedForm.error, product]);
+  }, [enqueueSave, formKey, parsedForm.error, product, cakisti]);
 
   // Header, Android geri tuşu ve iOS geri hareketi: son geçerli yazma bitmeden ekrandan çıkma.
   useEffect(() => {
@@ -430,6 +452,17 @@ export default function EditCostScreen() {
       // kurulmadan geri çıkışı engellemek varsayılan sıfırları maliyet olarak yazabilirdi.
       if (seededProductIdRef.current !== id || baselineRef.current == null) return;
 
+      if (cakisma.current) {
+        event.preventDefault();
+        Alert.alert("Maliyet değişti", "Buradaki değişiklikleri bırakıp güncel ürüne dönmek istiyor musunuz?", [
+          { text: "Formda kal", style: "cancel" },
+          { text: "Ürüne dön", onPress: () => {
+            allowNextRemoveRef.current = true;
+            navigation.dispatch(event.data.action);
+          } },
+        ]);
+        return;
+      }
       const formIsSettled =
         baselineRef.current === latestFormKeyRef.current &&
         !activeSaveRef.current &&
@@ -452,7 +485,7 @@ export default function EditCostScreen() {
       void saveAndWait(payload).then((success) => {
         if (!success) {
           leavingRef.current = false;
-          Alert.alert("Değişiklik kaydedilemedi", "Bağlantıyı kontrol edip tekrar deneyin.");
+          if (!cakisma.current) Alert.alert("Değişiklik kaydedilemedi", "Bağlantıyı kontrol edip tekrar deneyin.");
           return;
         }
         allowNextRemoveRef.current = true;
@@ -469,7 +502,7 @@ export default function EditCostScreen() {
       mountedRef.current = false;
       const payload = latestPayloadRef.current;
       if (
-        seededProductIdRef.current === id &&
+        !cakisma.current && seededProductIdRef.current === id &&
         baselineRef.current != null &&
         payload &&
         (baselineRef.current !== payload.key || activeSaveRef.current || queuedSaveRef.current)
@@ -479,6 +512,7 @@ export default function EditCostScreen() {
       // Tampon önce boşalır — yoksa liste yeni maliyeti 30 sn boyunca eski veriyle ezerdi.
       invalidateProductSuperset();
       void qc.invalidateQueries({ queryKey: ["product"] });
+      void qc.invalidateQueries({ queryKey: ["variant-group"] });
       void qc.invalidateQueries({ queryKey: ["dashboard-data"] });
       void qc.invalidateQueries({ queryKey: ["match-products"] });
     };
@@ -497,7 +531,7 @@ export default function EditCostScreen() {
     );
   }
 
-  if (productFailed || !product) {
+  if (!product) {
     return (
       <Screen header={<SubHeader title="Maliyet düzenle" />}>
         <ErrorState
@@ -512,6 +546,11 @@ export default function EditCostScreen() {
 
   return (
     <Screen header={<SubHeader title="Maliyet düzenle" subtitle={product.name} />}>
+      {productFailed && (
+        <Txt v="smallStrong" tone="bad" center>
+          Ürün yenilenemedi. Ekrandaki bilgiler güncel olmayabilir.
+        </Txt>
+      )}
       <Segmented
         options={[
           { value: "detailed", label: "Detaylı hesap" },
@@ -642,7 +681,7 @@ export default function EditCostScreen() {
           strong
           onPress={() => {
             void Haptics.selectionAsync().catch(() => {});
-            setApplyAll((v) => !v);
+            varyantSec();
           }}
           style={styles.applyAll}
           accessibilityLabel="Bu maliyeti tüm varyantlara uygula"
@@ -651,7 +690,7 @@ export default function EditCostScreen() {
             {applyAll ? <SymbolView name="checkmark" weight="bold" tintColor={color.onAccent} style={{ width: 13, height: 13 }} /> : null}
           </View>
           <Txt v="bodyStrong" style={{ flex: 1 }}>
-            Bu maliyeti tüm varyantlara uygula ({variantGroup.members.length} ürün)
+            Sonraki maliyet değişikliklerini tüm varyantlara uygula ({applyAll ? alsoProductIds.length : variantGroup.members.length} ürün)
           </Txt>
         </Tint>
       ) : null}
@@ -673,7 +712,9 @@ export default function EditCostScreen() {
             <Txt v="smallStrong" tone="bad" center>
               ⚠ {saveError ?? parsedForm.error ?? "Kaydetme başarısız."}
             </Txt>
-            {saveError && currentPayload ? (
+            {cakisti ? (
+              <Button label="Güncel ürüne dön" size="sm" variant="secondary" onPress={() => navigation.goBack()} />
+            ) : saveError && currentPayload ? (
               <Button label="Tekrar dene" size="sm" variant="secondary" onPress={() => enqueueSave(currentPayload)} />
             ) : null}
           </>

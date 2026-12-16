@@ -1,4 +1,4 @@
-import type { KargoBaglami } from "./kargo-tarife";
+import { gecerliIadeKutusu, type KargoBaglami } from "./kargo-tarife";
 
 /**
  * SİPARİŞİN KARGO BAĞLAMI — pazaryeri siparişinden, tarifenin hangi fiyatı kullanacağını belirleyen
@@ -53,7 +53,7 @@ export function trendyolKargoBaglami(paket: TrendyolKargoPaketi): KargoBaglami {
  * tutara bakar. Süresi bilinmeyen kalem varsa süre bilinmiyor sayılır (tedbirli: desi listesi).
  */
 export function hepsiburadaKargoBaglami(
-  kalemler: ReadonlyArray<{ dispatchDays?: number | null; paidUnitPrice?: number | null; quantity?: number | null }>,
+  kalemler: readonly { dispatchDays?: number | null; paidUnitPrice?: number | null; quantity?: number | null }[],
   firma: string | null | undefined
 ): KargoBaglami {
   let enUzun: number | null = null;
@@ -93,4 +93,19 @@ export function kargoluIadeMi(platform: string, durum: string | null | undefined
   if (platform === "hepsiburada") return HEPSIBURADA_KARGOLU_IADE.has(d);
   if (platform === "n11") return N11_KARGOLU_IADE.has(d);
   return false;
+}
+
+/** Kargo bağlamı → saklanacak metin; boş alanlar atılır (aynı bağlam hep aynı metni üretsin). */
+export function kargoBaglamiYaz(baglam: KargoBaglami | null | undefined): string | null {
+  if (!baglam) return null;
+  const temiz: Record<string, unknown> = {};
+  for (const anahtar of ["firma", "hizliTeslimat", "gecKargolandi", "kargoyaVermeGunu", "baremTutari", "odeyen"] as const) {
+    const deger = baglam[anahtar];
+    if (deger !== undefined && deger !== null && deger !== "") temiz[anahtar] = deger;
+  }
+  if (gecerliIadeKutusu(baglam.iadeKutusu)) {
+    const { adet, desi, bilinmeyenAdet } = baglam.iadeKutusu;
+    temiz.iadeKutusu = { adet, desi, bilinmeyenAdet };
+  }
+  return Object.keys(temiz).length > 0 ? JSON.stringify(temiz) : null;
 }

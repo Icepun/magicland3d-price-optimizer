@@ -44,7 +44,7 @@ vi.mock("@/lib/turso", () => ({
   }),
   writeBatch: vi.fn(async (stmts: Ifade[]) => {
     db.writeBatch.push(stmts);
-    return [];
+    return stmts.map(() => ({ rowsAffected: 1, rows: [] }));
   }),
   batch: vi.fn(async (stmts: Ifade[]) => stmts.map(() => ({ rows: [] }))),
 }));
@@ -96,7 +96,7 @@ type Kurallar = {
   getRules: () => Promise<{ adBudgets: unknown[] } & Record<string, unknown>>;
   kurallarReklamBilinmiyor: (r: unknown) => boolean;
 };
-type SorguIstemcisi = { getQueryData: (k: string[]) => unknown; invalidateQueries: (...a: unknown[]) => unknown };
+type SorguIstemcisi = { getQueryState: () => object; getQueryData: (k: string[]) => unknown; invalidateQueries: (...a: unknown[]) => unknown };
 type Senkron = {
   syncFinanceFromCache: (qc: SorguIstemcisi, o?: { zorla?: boolean; zorlaKarYaz?: ReklamZorlama | false }) => Promise<void>;
 };
@@ -121,8 +121,9 @@ describe("14 · telefon: reklamı durdur dönemin geçmiş payını silmez", () 
     const { stopAdBudget } = await reklam();
     const etki = await stopAdBudget("ab_1");
     const guncelleme = db.execute.find((e) => /UPDATE AdBudget/.test(e.sql))!;
-    expect(guncelleme.sql).toBe("UPDATE AdBudget SET validTo = ? WHERE id = ?");
-    expect(guncelleme.sql).not.toMatch(/isActive/);
+    expect(guncelleme.sql.split(" WHERE ")[0]).toBe("UPDATE AdBudget SET validTo = ?");
+    expect(guncelleme.sql).toContain("WHERE id = ? AND isActive = 1");
+    expect(guncelleme.sql).toContain("validTo IS NULL OR");
     expect(etki).toEqual({ baslangicMs: 1_785_000_000_000, platform: "trendyol" });
   });
 
@@ -293,7 +294,10 @@ describe("15 · telefon: reklam bütçesi okunamazsa kurallar işaretlenir, geç
       rules,
       settings: {},
     });
-    const qc = (v: Record<string, unknown>): SorguIstemcisi => ({ getQueryData: (k) => v[k[0]], invalidateQueries: vi.fn() });
+    const qc = (v: Record<string, unknown>): SorguIstemcisi => ({
+      getQueryState: () => ({ status: "success", fetchStatus: "idle", dataUpdatedAt: Date.now() }),
+      getQueryData: (k) => v[k[0]], invalidateQueries: vi.fn(),
+    });
 
     await syncFinanceFromCache(qc(veri({ adBudgets: [], reklamBilinmiyor: true })), { zorla: true });
     expect(db.sync).toHaveLength(0);

@@ -6,7 +6,7 @@ import Link from "next/link";
 import { useQuery } from "@tanstack/react-query";
 import { Package, Trophy } from "lucide-react";
 import { cn } from "@/lib/utils";
-import { fetchJson } from "@/lib/fetch-json";
+import { financeQueryFn } from "@/lib/finance-query";
 import { thumbUrl } from "@/lib/image";
 import { formatCurrency, formatNumber, formatPercent } from "@/lib/format";
 import { useKaliciSecim } from "@/lib/kalici-secim";
@@ -31,7 +31,7 @@ export function RaporUrunler({
   const [sekme, setSekme] = useKaliciSecim<Sekme>("mlhub.raporlar.urun-sekme", "satan", SEKMELER);
   const karlilik = useQuery({
     queryKey: ["products", "profitability"],
-    queryFn: () => fetchJson<ProductProfitability>("/api/finance/monthly?section=profitability"),
+    queryFn: financeQueryFn<ProductProfitability>("/api/finance/monthly?section=profitability"),
     enabled: sekme === "birim",
     staleTime: 2 * 60_000,
     gcTime: 30 * 60_000,
@@ -68,7 +68,10 @@ export function RaporUrunler({
     >
       <div key={`${sekme}-${ayAdi}`} className="animate-in fade-in duration-300">
         {sekme === "birim" ? (
-          <BirimKarlilik veri={karlilik.data ?? null} yukleniyor={karlilik.isLoading} />
+          <>
+            {karlilik.isRefetchError && <p role="status" className="mb-3 text-xs text-amber-300">Kârlılık güncellenemedi. Önceki liste gösteriliyor.</p>}
+            <BirimKarlilik veri={karlilik.data ?? null} yukleniyor={karlilik.isLoading} />
+          </>
         ) : !ay || (sekme === "satan" ? ay.topSellers : ay.profitLeaders).length === 0 ? (
           <BosDurum ikon={<Package className="size-6" />} metin="Bu ay ürün satışı kayıtlı değil." />
         ) : (

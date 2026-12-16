@@ -219,7 +219,7 @@ describe("eksik girdi uyarıları", () => {
     expect(SAYFA).toContain("Desi girilmedi — kargo 1 desi sayıldı, kâr olduğundan yüksek olabilir.");
     expect(SAYFA).toContain("Bu ürüne uyan kargo fiyatı yok — kargo ₺0 sayıldı, kâr gerçekte daha düşük.");
     // Desi 0 bilinçli bir değerdir → uyarı üretmez, yalnız hiç girilmemişse uyarılır.
-    expect(SAYFA).toContain("costValues.desi == null && product?.desi == null");
+    expect(SAYFA).toContain("costValues ? costValues.desi == null : false");
     // Fiyat Laboratuvarı da aynı varsayımlarla çalışıyor → uyarı orada da görünür.
     expect(SAYFA).toContain("<ProfitAssumptionNotes");
     expect(SAYFA).toContain("cargoRuleMissing={cargoRuleMissingAnywhere}");
@@ -229,7 +229,11 @@ describe("eksik girdi uyarıları", () => {
 /** Tek tıkla 28 ürünün maliyetini değiştiren, geri alınamaz işlem onay ister. */
 describe("tüm varyantlara uygula", () => {
   it("önce onay penceresi açılır, mutasyon doğrudan çalışmaz", () => {
-    expect(SAYFA).toContain("const handleApplyToVariants = useCallback(() => setApplyConfirmOpen(true)");
+    const onay = SAYFA.match(/setApplyDraft\(\{([\s\S]*?)\}\)/)?.[1];
+    expect(onay).toContain("productId: id, values");
+    expect(onay).toContain("memberIds: members.map(m => m.id)");
+    expect(onay).toContain("expectedCosts: members.map(maliyetDurumu)");
+    expect(SAYFA).toContain("applyCostToVariantsMutation.mutate(applyDraft)");
     expect(SAYFA).toContain("Tüm varyantlara uygulansın mı?");
     expect(SAYFA).toContain("hepsine yazılacak. Eski maliyetleri geri getiremezsin.");
   });

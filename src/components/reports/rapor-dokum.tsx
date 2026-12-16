@@ -40,7 +40,10 @@ export function RaporDokum({
       className={className}
     >
       {selale ? (
-        <Govde selale={selale} />
+        <>
+          {hata && <p role="status" className="mb-3 text-xs text-amber-300">Kâr dökümü güncellenemedi. Önceki döküm gösteriliyor.</p>}
+          <Govde selale={selale} />
+        </>
       ) : hata ? (
         <div className="flex flex-col items-center gap-3 py-10 text-sm text-muted-foreground">
           Döküm şu an hesaplanamadı.

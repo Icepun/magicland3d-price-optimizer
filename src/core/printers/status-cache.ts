@@ -14,6 +14,7 @@
  *   4) KONTROL KOMUTU SONRASI (MADDE 6): ilgili yazıcının önbelleği geçersiz kılınır ve kısa süre
  *      (10sn) daha sık yoklanır — kart eski duruma geri zıplamaz.
  */
+import { gucNesli } from "./guc-durumu";
 import { processSingleton } from "./process-singleton";
 import { aktarimSuruyor } from "./transfer-state";
 import { printerCfgCacheClear } from "./config-cache";
@@ -23,11 +24,11 @@ import {
   type MoonrakerStatus, type MoonrakerMeta, type MoonrakerExtras,
 } from "./moonraker";
 import { parseStatus, moonrakerPortu } from "./moonraker";
-import { wsBaslat, wsDurumAl } from "./moonraker-ws";
+import { wsBaslat, wsDurumAl, wsSonDurumMs, wsKapat } from "./moonraker-ws";
 import { mergeMoonrakerExtras } from "./extras-merge";
 import { fileMatchKey, deepFileMatchKey } from "./file-match";
 import { familyMemberIds } from "./printer-family";
-import { getBambuStatus, getBambuAmsSlots, type BambuStatus, type BambuSlot } from "./bambu";
+import { getBambuStatus, getBambuAmsSlots, dropBambuConns, kullanilmayanBambulariKapat, type BambuStatus, type BambuSlot } from "./bambu";
 /**
   * ⚠️ ARKA PLAN ŞERİDİ — bilerek `remotePrisma`.
   *
@@ -68,6 +69,8 @@ const BOOST_FRESH_MS = 700;
 
 interface Entry<T> {
   at: number; value: T; offline: boolean; suspect: boolean; fails: number;
+  /** Son gerçek ölçüm. Hata veya eski değerin yeniden okunması bunu tazelemez. */
+  olcum?: number;
   /** Sayfa açılışı tazelemesi istendi: çevrimdışı olsa da yoklama (bütçeyle) beklenir. */
   zorla?: boolean;
 }
@@ -97,6 +100,24 @@ const inflight = processSingleton("sc_inflight", () => new Map<string, Promise<u
 /** Anahtar → hızlı-yoklama penceresinin bitiş zamanı. */
 const boostUntil = processSingleton("sc_boostUntil", () => new Map<string, number>());
 
+// Dosya eşleşmeleri ve önizlemeler kalır. Yalnız canlı ölçümleri ve bunlara
+// yazabilecek eski istekleri düşür. Aynı süreçte panel ve relay tek kez temizler.
+const sonGuc = processSingleton("sc_sonGuc", () => ({ nesil: gucNesli() }));
+
+function oturumuKontrolEt() {
+  const nesil = gucNesli();
+  if (sonGuc.nesil === nesil) return;
+  sonGuc.nesil = nesil;
+  statusCache.clear();
+  inflight.clear();
+  boostUntil.clear();
+  extrasCache.clear();
+  extrasInflight.clear();
+  bambuSlotsCache.clear();
+  bambuSlotsInflight.clear();
+  liveSlots.clear();
+}
+
 function moonrakerKey(host: string, port: number): string {
   return `m|${host}:${port}`;
 }
@@ -124,28 +145,24 @@ function probeOnce<T>(
   const existing = inflight.get(key);
   if (existing) return existing as Promise<T>;
   const startedAt = Date.now();
-  const p = (async () => {
-    try {
-      const v = await probe();
-      const off = isOffline(v);
-      // HİSTEREZİS: az önce çevrimiçiydi + ilk başarısız yoklama → son-iyi durumu bir kez daha
-      // ver (kart "çevrimdışı" diye titremesin); bir SONRAKİ başarısızlık gerçek çevrimdışı.
-      if (off && prev && !prev.offline && !prev.suspect && startedAt - prev.at < GRACE_MS) {
-        statusCache.set(key, { ...prev, at: Date.now(), suspect: true });
-        return prev.value;
-      }
-      statusCache.set(key, {
-        at: Date.now(),
-        value: v,
-        offline: off,
-        suspect: false,
-        fails: off ? (prev?.offline ? prev.fails + 1 : 1) : 0,
-      });
-      return v;
-    } finally {
-      inflight.delete(key);
+  // Sözün kimliği aynı zamanda yoklamanın sürümüdür. Komut veya daha yeni
+  // WebSocket verisi araya girmişse eski sonuç yeni durumu yazamaz.
+  const p: Promise<T> = probe().then(v => {
+    if (inflight.get(key) !== p) return v;
+    const off = isOffline(v);
+    if (off && prev && !prev.offline && !prev.suspect && startedAt - prev.at < GRACE_MS) {
+      statusCache.set(key, { ...prev, at: Date.now(), suspect: true, zorla: false });
+      return prev.value;
     }
-  })();
+    statusCache.set(key, {
+      at: Date.now(), value: v, offline: off, suspect: false,
+      olcum: off ? prev?.olcum : Date.now() - ((v as { raporYasiMs?: number | null }).raporYasiMs ?? 0),
+      fails: off ? (prev?.offline ? prev.fails + 1 : 1) : 0,
+    });
+    return v;
+  }).finally(() => {
+    if (inflight.get(key) === p) inflight.delete(key);
+  });
   inflight.set(key, p);
   return p;
 }
@@ -157,7 +174,7 @@ async function withCache<T>(
 ): Promise<T> {
   const e = statusCache.get(key) as Entry<T> | undefined;
   const now = Date.now();
-  if (e && now - e.at < freshWindow(key, e)) return e.value;
+  if (e && !e.zorla && now - e.at < freshWindow(key, e)) return e.value;
 
   // ÇEVRİMDIŞI + elde son bilinen durum var → ARKA PLANDA tazele, çağıranı BEKLETME.
   // (Kapalı yazıcının 1.5–3sn'lik zaman aşımı paneli bekletmesin.)
@@ -170,7 +187,22 @@ async function withCache<T>(
   return probeOnce(key, probe, isOffline, e);
 }
 
+// Yapılandırılan port ile cihazda çalışan port farklı olabilir. İki farklı ayar
+// aynı soketi kullanıyorsa sonuncusu ayrılana kadar soketi açık tut.
+const wsAdresleri = processSingleton("sc_wsAdresleri", () => new Map<string, { host: string; port: number }>());
+
+function wsAdresiBirak(key: string) {
+  const eski = wsAdresleri.get(key);
+  if (!eski) return;
+  wsAdresleri.delete(key);
+  for (const diger of wsAdresleri.values()) {
+    if (diger.host === eski.host && diger.port === eski.port) return;
+  }
+  wsKapat(eski.host, eski.port);
+}
+
 export function getMoonrakerStatusCached(host: string, port: number): Promise<MoonrakerStatus> {
+  oturumuKontrolEt();
   /**
    * HIZLI YOL — KALICI BAĞLANTI. Açıksa ve akış tazeyse durum zaten elimizde: sıfır HTTP
    * isteği, sıfır TCP kurulumu. Kullanıcının Fluidd'de sorunsuz çalışmasının sebebi bu;
@@ -201,33 +233,103 @@ export function getMoonrakerStatusCached(host: string, port: number): Promise<Mo
     }
   }
 
+  const key = moonrakerKey(host, port);
   const wsPort = moonrakerPortu(host, port);
+  if (wsAdresleri.get(key)?.port !== wsPort) {
+    wsAdresiBirak(key);
+    wsAdresleri.set(key, { host, port: wsPort });
+  }
   wsBaslat(host, wsPort);
-  const canli = wsDurumAl(host, wsPort);
+  // Komut öncesi veya son HTTP ölçümünden eski WebSocket verisi yeni
+  // yanıtın üstüne yazılmasın. Aynı mesajı tekrar okumak yaşını sıfırlamaz.
+  const onceki = statusCache.get(key);
+  const sonrasi = Math.max((boostUntil.get(key) ?? 0) - BOOST_WINDOW_MS, (onceki?.olcum ?? 0) - 1);
+  const canli = wsDurumAl(host, wsPort, sonrasi);
   if (canli) {
+    const olcum = wsSonDurumMs(host, wsPort);
+    if (onceki?.olcum === olcum && !onceki.suspect && !onceki.offline && !onceki.zorla) {
+      return Promise.resolve(onceki.value as MoonrakerStatus);
+    }
     const durum = parseStatus(canli);
-    // Önbelleği de besle: HTTP yoluna düşülen anlarda "son bilinen durum" taze kalsın.
-    statusCache.set(moonrakerKey(host, port), {
-      at: Date.now(), value: durum, offline: !durum.online, suspect: false, fails: 0,
+    inflight.delete(key);
+    statusCache.set(key, {
+      at: olcum, olcum, value: durum, offline: !durum.online, suspect: false, fails: 0,
     });
     return Promise.resolve(durum);
   }
   return withCache(moonrakerKey(host, port), () => fetchMoonrakerStatus(host, port), (v) => !v.online);
 }
 
+/** Kontrol ve relay çağrılarının önbellek sözleşmesini değiştirmeden, panelin
+ * eski bir yanıtı veya tek başarısızlıktan sonra saklanan değeri tanıması için. */
+type PanelCihaz = Pick<CachedPrinterConfig, "type" | "host" | "port" | "serial">;
+
+function panelKey(c: PanelCihaz) {
+  return c.type === "bambu" ? bambuKey(c.host, c.serial ?? "") : moonrakerKey(c.host, c.port);
+}
+
+type LiveSlots = {
+  slots: { slot: number; color: string; type: string; empty: boolean }[];
+  amsVar?: boolean | null;
+  harici?: { renk: string; tip: string } | null;
+};
+const liveSlots = processSingleton("sc_liveSlotReads", () =>
+  new Map<string, { owner: PanelCihaz; promise: Promise<LiveSlots> }>());
+
+// Yalnız aynı yapılandırmanın devam eden okumasına katıl. Bir sonraki açılış
+// makineyi yeniden okur. Ayar veya filament değiştiyse eski yanıt saklanmamalı.
+export function readLiveSlots(c: PanelCihaz, read: () => Promise<LiveSlots>) {
+  oturumuKontrolEt();
+  const key = panelKey(c);
+  const current = liveSlots.get(key);
+  if (current?.owner === c) return current.promise;
+  const promise = read().then(value => {
+    if (liveSlots.get(key)?.promise !== promise) throw new Error("Yazıcı bilgileri değişti, yuvaları yeniden oku.");
+    return value;
+  }).finally(() => {
+    if (liveSlots.get(key)?.promise === promise) liveSlots.delete(key);
+  });
+  liveSlots.set(key, { owner: c, promise });
+  return promise;
+}
+
+export function panelRaporYasiSn(c: PanelCihaz): number | null {
+  oturumuKontrolEt();
+  const olcum = statusCache.get(panelKey(c))?.olcum;
+  return olcum == null ? null : Math.max(0, Math.floor((Date.now() - olcum) / 1000));
+}
+
+export function panelDurumuGuncel(c: PanelCihaz, value: unknown): boolean {
+  oturumuKontrolEt();
+  const key = panelKey(c);
+  const e = statusCache.get(key);
+  return !!e && e.value === value && !e.zorla && !e.suspect && (e.offline || !inflight.has(key));
+}
+
 export function getBambuStatusCached(host: string, accessCode: string, serial: string): Promise<BambuStatus> {
+  oturumuKontrolEt();
   return withCache(bambuKey(host, serial), () => getBambuStatus(host, accessCode, serial), (v) => !v.online);
 }
 
 /**
- * MADDE 6 — kontrol komutu gönderildi: bu yazıcının önbelleğini AT ve kısa süre daha sık yokla.
- * Aksi halde komuttan hemen önce alınmış durum 4sn daha "taze" sayılıyor, kart eski duruma geri
- * zıplıyordu ("duraklattım, kart yine 'Basıyor' dedi").
+ * Durumu ve sürmekteki sorguların önbelleğe yazma yetkisini kaldır.
+ * Geç kalan sonuç yeni bağlantının durumunun üstüne yazmasın.
  */
-export function bumpPrinterStatus(key: string): void {
+function durumuSil(key: string): void {
   statusCache.delete(key);
+  inflight.delete(key);
+  extrasInflight.delete(key);
+  bambuSlotsInflight.delete(key);
+  liveSlots.delete(key);
   extrasCache.delete(key);
   bambuSlotsCache.delete(key);
+  boostUntil.delete(key);
+}
+
+/** Komuttan sonra eski durumu kullanma, 10 saniye daha sık yokla. */
+export function bumpPrinterStatus(key: string): void {
+  oturumuKontrolEt();
+  durumuSil(key);
   boostUntil.set(key, Date.now() + BOOST_WINDOW_MS);
 }
 
@@ -242,12 +344,20 @@ export function bumpPrinterStatus(key: string): void {
  * Yan bilgiler (ışık ≤15 sn, Bambu slot renkleri ≤60 sn) arka planda tazelenip bir sonraki
  * yoklamada düzeliyor; yazıcının DURUMU etkilenmiyor.
  */
-export function bumpStatusOnly(key: string): void {
+export function bumpStatusOnly(key: string, paylas = false): void {
+  oturumuKontrolEt();
   // Kaydı SİLME, bayat işaretle: silinince sayfa açılışı yoklamayı (sorunlu yazıcıda 5,5 sn)
   // bekliyordu. Bayat + "zorla" → yoklama bütçeyle beklenir; çevrimdışı geri çekilmesi de kırılır.
   const e = statusCache.get(key);
-  if (e) statusCache.set(key, { ...e, at: 0, fails: 0, zorla: true });
+  if (!paylas) inflight.delete(key);
+  if (e) statusCache.set(key, { ...e, fails: 0, zorla: true });
   boostUntil.set(key, Date.now() + BOOST_WINDOW_MS);
+}
+
+/** Panelin açılması durum değiştirmez. Süren okumaya katılabilir. Komutlar ise
+ * komuttan önce başlamış bir okumayı daima geçersiz kılar. */
+export function panelDurumunuTazele(c: PanelCihaz): void {
+  bumpStatusOnly(panelKey(c), true);
 }
 
 export function bumpMoonrakerStatusOnly(host: string, port: number): void {
@@ -268,6 +378,7 @@ export function bumpBambuStatus(host: string, serial: string): void {
 
 /** Testler için: tüm durum önbelleğini sıfırla. */
 export function resetPrinterStatusCache(): void {
+  wsAdresleri.clear();
   statusCache.clear();
   inflight.clear();
   boostUntil.clear();
@@ -275,6 +386,8 @@ export function resetPrinterStatusCache(): void {
   extrasInflight.clear();
   bambuSlotsCache.clear();
   bambuSlotsInflight.clear();
+  metaCache.clear();
+  metaInflight.clear();
   metaHata.clear();
   invalidatePrintFileMatches();
   invalidatePrinterConfigs();
@@ -289,6 +402,7 @@ const extrasCache = processSingleton("sc_extrasCache", () => new Map<string, { a
 const extrasInflight = processSingleton("sc_extrasInflight", () => new Map<string, Promise<MoonrakerExtras>>());
 
 export async function getMoonrakerExtrasCached(host: string, port: number): Promise<MoonrakerExtras> {
+  oturumuKontrolEt();
   const k = moonrakerKey(host, port);
   const hit = extrasCache.get(k);
   if (hit && Date.now() - hit.at < EXTRAS_TTL_MS) return hit.value;
@@ -299,19 +413,13 @@ export async function getMoonrakerExtrasCached(host: string, port: number): Prom
    */
   if (aktarimSuruyor(host)) return hit?.value ?? emptyMoonrakerExtras();
   const running = extrasInflight.get(k);
-  const p = running ?? (async () => {
-    try {
-      // Tek kaçan sorgu BİLİNEN değerleri silmesin: rozetler/çipler/düğmeler 15sn kaybolup
-      // geri gelmemeli, kart yerleşimi zıplamamalı.
-      const merged = mergeMoonrakerExtras(hit?.value, await fetchMoonrakerExtras(host, port));
-      extrasCache.set(k, { at: Date.now(), value: merged });
-      return merged;
-    } catch {
-      return hit?.value ?? emptyMoonrakerExtras();
-    } finally {
-      extrasInflight.delete(k);
-    }
-  })();
+  const p: Promise<MoonrakerExtras> = running ?? fetchMoonrakerExtras(host, port).then(next => {
+    const merged = mergeMoonrakerExtras(hit?.value, next);
+    if (extrasInflight.get(k) === p) extrasCache.set(k, { at: Date.now(), value: merged });
+    return merged;
+  }).catch(() => hit?.value ?? emptyMoonrakerExtras()).finally(() => {
+    if (extrasInflight.get(k) === p) extrasInflight.delete(k);
+  });
   if (!running) extrasInflight.set(k, p);
   // Elde önceki değer varsa BEKLEME: yan bilgiler 15 saniyede bir tazelenir, panelin yanıt
   // süresi bunlara takılmamalı (MADDE 20).
@@ -325,21 +433,17 @@ const bambuSlotsCache = processSingleton("sc_bambuSlotsCache", () => new Map<str
 const bambuSlotsInflight = processSingleton("sc_bambuSlotsInflight", () => new Map<string, Promise<BambuSlot[]>>());
 
 export async function getBambuSlotsCached(host: string, accessCode: string, serial: string): Promise<BambuSlot[]> {
+  oturumuKontrolEt();
   const k = bambuKey(host, serial);
   const hit = bambuSlotsCache.get(k);
   if (hit && Date.now() - hit.at < BAMBU_SLOTS_TTL_MS) return hit.value;
   const running = bambuSlotsInflight.get(k);
-  const p = running ?? (async () => {
-    try {
-      const v = await getBambuAmsSlots(host, accessCode, serial);
-      bambuSlotsCache.set(k, { at: Date.now(), value: v });
-      return v;
-    } catch {
-      return hit?.value ?? [];
-    } finally {
-      bambuSlotsInflight.delete(k);
-    }
-  })();
+  const p: Promise<BambuSlot[]> = running ?? getBambuAmsSlots(host, accessCode, serial).then(v => {
+    if (bambuSlotsInflight.get(k) === p) bambuSlotsCache.set(k, { at: Date.now(), value: v });
+    return v;
+  }).catch(() => hit?.value ?? []).finally(() => {
+    if (bambuSlotsInflight.get(k) === p) bambuSlotsInflight.delete(k);
+  });
   if (!running) bambuSlotsInflight.set(k, p);
   // AMS okuması taze rapor beklerken saniyeler sürebiliyor — elde değer varsa paneli bekletme.
   if (hit) { void p.catch(() => {}); return hit.value; }
@@ -366,7 +470,7 @@ const metaHata = processSingleton("sc_metaHata", () => new Map<string, number>()
 export async function getMoonrakerMetaCached(host: string, port: number, filename: string): Promise<MoonrakerMeta | null> {
   // Aktarım sürerken dosya metası için yazıcıyı meşgul etme (kart görseli bekleyebilir).
   if (aktarimSuruyor(host)) return null;
-  const k = `${host}|${filename}`;
+  const k = `${moonrakerKey(host, port)}|${filename}`;
   const hit = metaCache.get(k);
   if (hit) return hit;
   const sonHata = metaHata.get(k);
@@ -375,23 +479,20 @@ export async function getMoonrakerMetaCached(host: string, port: number, filenam
   // eşzamanlı iki istek bu indirmeyi İKİ KEZ yapmasın.
   const running = metaInflight.get(k);
   if (running) return running;
-  const p = (async () => {
-    try {
-      const m = await fetchMoonrakerMeta(host, port, filename);
-      if (m) {
-        if (metaCache.size > 300) metaCache.clear(); // basit üst sınır — pratikte dolmaz
-        metaCache.set(k, m);
-        metaHata.delete(k);
-      } else {
-        // Taraması gecikmiş olabilir → kalıcı değil, 60 sn sonra yeniden denenir.
-        if (metaHata.size > 300) metaHata.clear();
-        metaHata.set(k, Date.now());
-      }
-      return m;
-    } finally {
-      metaInflight.delete(k);
+  const p: Promise<MoonrakerMeta | null> = fetchMoonrakerMeta(host, port, filename).catch(() => null).then(m => {
+    if (metaInflight.get(k) !== p) return m;
+    if (m) {
+      if (metaCache.size > 300) metaCache.clear();
+      metaCache.set(k, m);
+      metaHata.delete(k);
+    } else {
+      if (metaHata.size > 300) metaHata.clear();
+      metaHata.set(k, Date.now());
     }
-  })();
+    return m;
+  }).finally(() => {
+    if (metaInflight.get(k) === p) metaInflight.delete(k);
+  });
   metaInflight.set(k, p);
   return p;
 }
@@ -427,7 +528,7 @@ export async function getMoonrakerThumbDataUrl(
   host: string, port: number, filename: string, relPath: string,
   maxBytes = SNAPSHOT_IMAGE_MAX_BYTES,
 ): Promise<string | null> {
-  const k = `${host}|${filename}|${maxBytes}`;
+  const k = `${moonrakerKey(host, port)}|${filename}|${maxBytes}`;
   const hit = thumbCache.get(k);
   if (hit) return hit;
   const yokVadesi = thumbYok.get(k);
@@ -482,6 +583,20 @@ export function getPrintFileMatches(): Promise<MatchRow[]> {
   return eslesmeOnbellegi.al();
 }
 
+// Aynı salt okunur dosya listesi panel ve telefon tarafından yüzlerce kez
+// kullanılabilir. Yeni liste ayrı işlenir, eski listeyi bu dizin bellekte tutmaz.
+const dosyaDizinleri = processSingleton("sc_dosyaDizinleri",
+  () => new WeakMap<readonly MatchRow[], ReadonlyMap<string, string>>());
+
+export function dosyaEslesmeDizini(matches: readonly MatchRow[]): ReadonlyMap<string, string> {
+  const onceki = dosyaDizinleri.get(matches);
+  if (onceki) return onceki;
+  const dizin = new Map<string, string>();
+  for (const m of matches) dizin.set(`${m.printerConfigId}::${fileMatchKey(m.filename)}`, m.productId);
+  dosyaDizinleri.set(matches, dizin);
+  return dizin;
+}
+
 /** Eşleştirme yazan herkes çağırır (match modalı / baskı başlatma) → panel yeni eşleşmeyi ANINDA görür. */
 export function invalidatePrintFileMatches(): void {
   eslesmeOnbellegi.gecersizKil();
@@ -518,20 +633,74 @@ export type CachedPrinterConfig = {
  *  başka cihazda (Mac) yapılan değişiklik en geç bu süre + bir tur sonra görünür. */
 const CONFIGS_TTL_MS = 60_000;
 
+/** Ayar değişiminde yalnız ilgili cihaza ait geçici durumu ve bağlantıyı bırak. */
+export function yaziciBaglantisiniBirak(c: PanelCihaz): void {
+  const key = panelKey(c);
+  if (c.type === "bambu" && c.serial) dropBambuConns(c.host, c.serial);
+  else wsAdresiBirak(key);
+  durumuSil(key);
+  if (c.type === "moonraker") {
+    for (const kutu of [metaCache, metaInflight, metaHata, thumbCache, thumbYok]) {
+      for (const k of kutu.keys()) if (k.startsWith(key + "|")) kutu.delete(k);
+    }
+  }
+}
+
+// Uzak bilgisayarda kapatılan veya değiştirilen yazıcı yerel PATCH yolundan
+// geçmez. Sadece geçerli, başarılı bir liste okumasında bağlantıları uzlaştır.
+function baglantilariGuncelle(yeni: CachedPrinterConfig[], onceki: CachedPrinterConfig[] = []) {
+  const etkin = new Map(yeni.map(c => [panelKey(c), c]));
+  kullanilmayanBambulariKapat(yeni);
+  for (const c of onceki) {
+    const devam = etkin.get(panelKey(c));
+    if (!devam || (c.type === "bambu" && c.accessCode !== devam.accessCode)) {
+      if (c.type === "bambu") durumuSil(panelKey(c));
+      else yaziciBaglantisiniBirak(c);
+      printerCfgCacheClear(c.id);
+    }
+  }
+  for (const key of wsAdresleri.keys()) {
+    if (!etkin.has(key)) wsAdresiBirak(key);
+  }
+  for (const key of new Set([
+    ...statusCache.keys(), ...inflight.keys(), ...boostUntil.keys(), ...bambuSlotsCache.keys(),
+    ...extrasCache.keys(), ...extrasInflight.keys(), ...bambuSlotsInflight.keys(), ...liveSlots.keys(),
+  ])) {
+    if (!etkin.has(key)) durumuSil(key);
+  }
+}
+
 const yapilandirmaOnbellegi = bayatOnbellek<CachedPrinterConfig[]>(BAYAT_ONBELLEK.yapilandirmalar, CONFIGS_TTL_MS, async () =>
   (await prisma.printerConfig.findMany({
     where: { enabled: true },
     orderBy: [{ sortOrder: "asc" }, { createdAt: "asc" }],
-  })) as unknown as CachedPrinterConfig[]
+  })) as unknown as CachedPrinterConfig[],
+  baglantilariGuncelle,
 );
 
-export function getEnabledPrinterConfigs(): Promise<CachedPrinterConfig[]> {
-  return yapilandirmaOnbellegi.al();
+export async function getEnabledPrinterConfigs(): Promise<CachedPrinterConfig[]> {
+  // Bir ayar, eski sorgu sürerken kaydedilmiş olabilir. Geç gelen liste ile
+  // artık kapatılmış bir bağlantıyı yeniden açma.
+  await yapilandirmaOnbellegi.al();
+  const kabul = yapilandirmaOnbellegi.mevcut();
+  if (kabul) return kabul;
+  await yapilandirmaOnbellegi.al();
+  const tekrar = yapilandirmaOnbellegi.mevcut();
+  if (!tekrar) throw new Error("Yazıcı ayarları değişiyor. Tekrar dene.");
+  return tekrar;
+}
+
+/** Bekleyen cihaz yanıtı halen aynı etkin yazıcıya mı ait? Yeni sorgu yapmaz. */
+export function yaziciAyariGuncel(c: PanelCihaz & Pick<CachedPrinterConfig, "id" | "accessCode">): boolean {
+  const etkin = yapilandirmaOnbellegi.mevcut()?.find(y => y.id === c.id);
+  return !!etkin && etkin.type === c.type && etkin.host === c.host && etkin.port === c.port &&
+    etkin.serial === c.serial && etkin.accessCode === c.accessCode;
 }
 
 /** Yazıcı ekleme/düzenleme/silme sonrası çağrılmalı — panel yeni yapılandırmayı ANINDA görür. */
 export function invalidatePrinterConfigs(): void {
   yapilandirmaOnbellegi.gecersizKil();
+  liveSlots.clear();
   printerCfgCacheClear(); // tek-yazıcı önbelleği de burada düşer — ayrı çağrı yeri unutulmasın
 }
 

@@ -14,7 +14,7 @@ import {
   type TyGecikmeSonucu,
 } from "@core/trendyol-gecikme";
 import { kusurluIadeleriFaturalarlaEsle, type TyKusurluIade, type TyKusurluSonucu } from "@core/trendyol-kusurlu";
-import type { KargoGonderiOzeti } from "@core/kargo-gonderisi";
+import { barkodKullanilabilir, type KargoGonderiOzeti } from "@core/kargo-gonderisi";
 import { query } from "@/lib/turso";
 import { kargoGonderileriOku } from "@/lib/db/kargo-gonderileri";
 
@@ -168,6 +168,11 @@ async function getOrdersForDays(historyDays: 30 | 60): Promise<OrdersResult> {
 
   // Tarihsiz (null) siparişler masaüstüyle aynı şekilde EN ALTA düşer.
   recent.sort((a, b) => (b.date ?? 0) - (a.date ?? 0));
+  // Yapılandırılmamış kanallar da [] döndürür. Tek açık kaynak çevrimdışıyken bunu
+  // "hiç sipariş yok" diye kaydetme. React Query son listeyi kendi tarihiyle korur.
+  if (!recent.length && errors.length) {
+    throw new Error("Siparişler alınamadı. Bağlantını kontrol edip tekrar dene.");
+  }
   await gecikmeleriEsle(orders);
   return { orders: recent, errors };
 }
@@ -175,7 +180,7 @@ async function getOrdersForDays(historyDays: 30 | 60): Promise<OrdersResult> {
 function kargoyuIsle(o: UnifiedOrder, gonderiler: Record<string, KargoGonderiOzeti>): UnifiedOrder {
   const g = gonderiler[o.id];
   if (!g) return o;
-  const gecerli = g.durum !== "iptal";
+  const gecerli = barkodKullanilabilir(g.durum);
   return {
     ...o,
     kargoGonderisi: g,

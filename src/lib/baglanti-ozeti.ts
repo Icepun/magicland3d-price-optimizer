@@ -43,3 +43,29 @@ export function baglantiDurumu(d: {
       : "iyi";
   return { ton, bagli: true, siparisMetni, esitlemeGun };
 }
+
+export const PLATFORM_ADLARI = ["shopify", "trendyol", "hepsiburada", "n11"] as const;
+
+type SiparisSonucu = { ok: boolean; count?: number; needsAdminToken?: boolean; notConfigured?: boolean };
+export interface PlatformOzeti {
+  bagli: Record<string, boolean | null>;
+  tarihler: Record<string, string> | null;
+  siparis: Record<string, SiparisSonucu> | null;
+  hesapAni: number | null;
+}
+
+/** Yalnız özet kartında gösterilen alanları geçir. */
+export function platformSiparisOzeti(body: Record<string, unknown>) {
+  const sonuc: Record<string, SiparisSonucu> = {};
+  for (const ad of PLATFORM_ADLARI) {
+    const v = body[ad] as Partial<SiparisSonucu> | undefined;
+    if (typeof v?.ok !== "boolean") continue;
+    sonuc[ad] = {
+      ok: v.ok,
+      ...(typeof v.count === "number" && Number.isFinite(v.count) ? { count: v.count } : {}),
+      ...(v.needsAdminToken === true ? { needsAdminToken: true } : {}),
+      ...(v.notConfigured === true ? { notConfigured: true } : {}),
+    };
+  }
+  return sonuc;
+}

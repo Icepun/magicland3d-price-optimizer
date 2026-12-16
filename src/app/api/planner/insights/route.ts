@@ -9,11 +9,12 @@ import { satisHiziSatirlari } from "@/lib/satis-hizi-veri";
  * manuel siparişler dahil, önbellekli), hesap `@/lib/planner-insights`. Bu dosya YALNIZ istek
  * işleyicisi barındırır (Next 16 rota dosyaları başka bir değer dışa açamaz).
  */
-export async function GET() {
+export async function GET(req: Request) {
   try {
     await ensureRuntimeSchema();
     const now = Date.now();
-    const { satirlar, kapsamBaslangicMs } = await satisHiziSatirlari(now);
+    const fresh = new URL(req.url).searchParams.get("fresh") === "1";
+    const { satirlar, kapsamBaslangicMs } = await satisHiziSatirlari(now, fresh);
     return NextResponse.json(deriveSalesInsights(satirlar, kapsamBaslangicMs, now));
   } catch (error) {
     return jsonError(error);

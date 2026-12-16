@@ -1,4 +1,7 @@
 import { prisma } from "@/lib/prisma";
+import { STOK_ZAMANI } from "@/core/stock-sync";
+import { FIYAT_ZAMANI } from "@/core/price-history";
+import { AKTIF_KOMUT } from "@/core/printers/command-queue";
 import {
   canonicalDateSql,
   dbDateStorage,
@@ -152,7 +155,11 @@ let schemaReady: Promise<void> | null = null;
 //      (lib/ortak-kimlik-deposu). Yeni tablo → eski sürümler etkilenmez (yerel dosyayla devam eder).
 // v66: `CargoShipment` — uygulamadan açılan HepsiJet gönderisi (barkod, durum, hareket geçmişi,
 //      Shopify'a yazılma durumu). Müşteri adresi tutulmaz. Yeni tablo → eski sürümler etkilenmez.
-const CURRENT_SCHEMA_VERSION = "67";
+// v68: PrintCommand — masaüstü sahipliği ve yarıda kalmış telefon komutlarının tespiti.
+// v69: Stok değişikliği sayfalama indeksi ve tekrar iletilen yazmalar için StockOperation.
+// v70: Ürün fiyat geçmişi için zaman indeksi ve yalnız aktif telefon komutları için kısmi indeks.
+// v71: Sipariş ve stok bildirimi eşleştirmesi için ürün adı, stok kodları ve ilan barkodu.
+const CURRENT_SCHEMA_VERSION = "71";
 
 /** Kargo kuralı platform/TEX göçü bir kez koştu mu (iç durum; yedekten geri yüklenmez). */
 export const KARGO_PLATFORM_GOCU_ANAHTARI = "gocKargoPlatformTamam";
@@ -172,13 +179,17 @@ function logPerf(msg: string) {
   }
 }
 
-/** İşaretçi YALNIZ paketli uygulamada güvenilir: orada userData ayar dosyası vardır ve DB
- *  kalıcıdır. Test/dev'de ayar dosyası YOKSA işaretçi devre dışı → her zaman uzak kontrol +
- *  migrate. (Test DB'si koşular arası sıfırlanır; kalıcı bir işaretçi migration'ı yanlışlıkla
- *  atlatıp "tablo yok" hatalarına yol açardı.) */
+/** İşaretçi uzak sorgudan tasarruf içindir. Yerel dosya aynı yolda yeniden
+ * oluşmuş olabilir. Sürümünü her başlangıçta doğrudan dosyadan oku. */
 function markerEnabled(): boolean {
-  return Boolean(process.env.TURSO_SETTINGS_FILE || process.env.SHOPIFY_SETTINGS_FILE);
+  return Boolean(process.env.TURSO_DATABASE_URL?.trim() &&
+    (process.env.TURSO_SETTINGS_FILE || process.env.SHOPIFY_SETTINGS_FILE));
 }
+
+const APP_SETTING_DDL = `CREATE TABLE IF NOT EXISTS "AppSetting" (
+  "key" TEXT NOT NULL PRIMARY KEY,
+  "value" TEXT NOT NULL
+)`;
 
 /** Ayar dizinindeki yerel şema işaretçisi. Bu cihazın kurulu sürümü hangi şemayı kurduğunu tutar. */
 function schemaMarkerPath(): string {
@@ -895,6 +906,10 @@ export function ensureRuntimeSchema(): Promise<void> {
       logPerf(`ensureRuntimeSchema FAST-PATH local (${Date.now() - __t0}ms)`);
       return;
     }
+    // Temiz yerel kurulumda sürüm ve kurulum kilidi aynı tabloda tutulur.
+    // İlk iki sorgunun tablo bulunamadı hatasına düşmesini önle.
+    const local = !process.env.TURSO_DATABASE_URL?.trim();
+    if (local) await prisma.$executeRawUnsafe(APP_SETTING_DDL);
     // FAST-PATH #2 — UZAK DAMGA: işaretçi yok/eski (yeni kurulum veya güncelleme
     // sonrası) ama DB'yi başka bir cihaz/bundle zaten migrate etmiş olabilir. Bir
     // okumayla doğrula; güncelse işaretçiyi yaz (sonraki kontroller ağa gitmez).
@@ -988,12 +1003,7 @@ export function ensureRuntimeSchema(): Promise<void> {
       )
     `);
 
-    await bufDDL(`
-      CREATE TABLE IF NOT EXISTS "AppSetting" (
-        "key" TEXT NOT NULL PRIMARY KEY,
-        "value" TEXT NOT NULL
-      )
-    `);
+    if (!local) await bufDDL(APP_SETTING_DDL);
 
     // Kural / şablon / fiyat geçmişi tabloları — eskiden sadece bundled dev.db'de
     // vardı; boş Turso (bulut) DB'de de kurulabilmeleri için burada da yaratılır.
@@ -1402,6 +1412,11 @@ CREATE TABLE IF NOT EXISTS "AdBudget" (
       )
     `);
 
+    // İfade indeksi Prisma şemasında tanımlanamıyor. Tarihleri yerinde dönüştürmeden
+    // hem eski SQLite kayıtlarını hem de ISO tarihli hareketleri aynı sırada oku.
+    await bufDDL(`CREATE INDEX IF NOT EXISTS "PriceHistory_product_time_id_idx"
+      ON "PriceHistory"("productId", ${FIYAT_ZAMANI}, "id")`);
+
     // Filament makara envanteri + kullanım kaydı (v0.12)
     await bufDDL(`
       CREATE TABLE IF NOT EXISTS "FilamentSpool" (
@@ -1462,6 +1477,17 @@ CREATE TABLE IF NOT EXISTS "AdBudget" (
     await ensureColumn("Product", "source", "TEXT NOT NULL DEFAULT 'manual'");
     await ensureColumn("Product", "createdAt", "DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP");
     await ensureColumn("Product", "updatedAt", "DATETIME");
+    // İfade indeksi Prisma şemasında tanımlanamıyor. Stok sorgusuyla aynı ifadeyi kullan.
+    await bufDDL(`CREATE INDEX IF NOT EXISTS "Product_stockTime_id_idx" ON "Product"(${STOK_ZAMANI}, "id")`);
+    await bufDDL(`CREATE TABLE IF NOT EXISTS "StockOperation" (
+      "id" TEXT NOT NULL PRIMARY KEY,
+      "productId" TEXT NOT NULL,
+      "kind" TEXT NOT NULL,
+      "amount" INTEGER NOT NULL,
+      "applied" BOOLEAN NOT NULL DEFAULT false,
+      "createdAtMs" REAL NOT NULL
+    )`);
+    await bufDDL(`CREATE INDEX IF NOT EXISTS "StockOperation_createdAtMs_idx" ON "StockOperation"("createdAtMs")`);
     await ensureColumn("Product", "desi", "REAL");
     await ensureColumn("Product", "weight", "REAL");
     await ensureColumn("Product", "listPrice", "REAL");
@@ -1572,6 +1598,10 @@ CREATE TABLE IF NOT EXISTS "AdBudget" (
       CREATE INDEX IF NOT EXISTS "Listing_externalId_idx" ON "Listing"("externalId")
     `);
     await ensureColumn("Listing", "barcode", "TEXT");
+    await bufDDL(`CREATE INDEX IF NOT EXISTS "Product_sku_idx" ON "Product"("sku")`);
+    await bufDDL(`CREATE INDEX IF NOT EXISTS "Product_name_idx" ON "Product"("name")`);
+    await bufDDL(`CREATE INDEX IF NOT EXISTS "Listing_externalSku_idx" ON "Listing"("externalSku")`);
+    await bufDDL(`CREATE INDEX IF NOT EXISTS "Listing_barcode_idx" ON "Listing"("barcode")`);
 
     // UnmatchedListing — Shopify ana ürününe bağlanmamış Trendyol/HB ürünleri
     await bufDDL(`
@@ -1748,6 +1778,9 @@ CREATE TABLE IF NOT EXISTS "AdBudget" (
         "printerConfigId" TEXT NOT NULL,
         "action" TEXT NOT NULL,
         "modelFileId" TEXT,
+        "param" TEXT,
+        "claimToken" TEXT,
+        "leaseUntilMs" REAL,
         "status" TEXT NOT NULL DEFAULT 'pending',
         "error" TEXT,
         "source" TEXT,
@@ -1760,6 +1793,12 @@ CREATE TABLE IF NOT EXISTS "AdBudget" (
     );
     // v53: telefondan parça iptali — `exclude` komutunun parça adı.
     await ensureColumn("PrintCommand", "param", "TEXT");
+    await ensureColumn("PrintCommand", "claimToken", "TEXT");
+    await ensureColumn("PrintCommand", "leaseUntilMs", "REAL");
+    // Tüm komut geçmişini çoğaltma. Üç saniyelik kontrol için gerekli alanlar
+    // yalnız işlem sürdüğü sürece bu indekste bulunur.
+    await bufDDL(`CREATE INDEX IF NOT EXISTS "PrintCommand_active_idx"
+      ON "PrintCommand"("status", "createdAt", "leaseUntilMs") WHERE ${AKTIF_KOMUT}`);
     // v55: telefondan kargo etiketi (bkz. lib/etiket/telefon-istekleri).
     // v67: entegrasyon bilgilerinin ortak şifreli kopyası (bkz. lib/ortak-kimlik-deposu).
     await bufDDL(`

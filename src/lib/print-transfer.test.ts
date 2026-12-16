@@ -3,6 +3,7 @@
  * (29 Eyl 2026). Sonuç ekrandan bağımsız kaydedilir, başarısızlık kalıcı bildirim olur.
  */
 import fs from "node:fs";
+import { PrintTrace } from "@/core/printers/print-start";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -42,6 +43,21 @@ afterEach(() => {
 const bilgi = { printerId: "u1", printerName: "Snapmaker U1 Alt", label: "LEG_RIGHT.gcode", fileId: "f1" };
 
 describe("baskı gönderimi kara kutusu", () => {
+  it("belirsiz sonucu ayrı bildirir, aşama ve deneme sayılarını kaydeder", async () => {
+    const trace = new PrintTrace();
+    const bitir = baskiAktarimiBaslat({ ...bilgi, trace });
+    trace.enter("yukleme");
+    trace.attempts++;
+    trace.enter("teyit");
+    await bitir({ ok: false, sebep: "Yanıt alınamadı", belirsiz: true });
+    expect(h.bildirimler[0][4]).toContain("kontrol et");
+    const satir = fs.readFileSync(path.join(h.dir, "baski-gunlugu.log"), "utf8").trim().split("\n").at(-1)!;
+    expect(JSON.parse(satir)).toMatchObject({
+      belirsiz: true, sonAsama: "teyit", yuklemeSayisi: 1, asamaMs: { yukleme: expect.any(Number) },
+    });
+    expect(satir).not.toMatch(/accessCode|payload|serial|password/i);
+  });
+
   it("başarısızlık KALICI bildirim + telefona push olur ve günlüğe yazılır", async () => {
     const bitir = baskiAktarimiBaslat(bilgi);
     await bitir({ ok: false, sebep: "Yazıcıyla bağlantı aktarım sırasında koptu. Uzun açıklama…" });

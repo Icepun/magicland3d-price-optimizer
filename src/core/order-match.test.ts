@@ -68,6 +68,19 @@ describe("güven sırası", () => {
 });
 
 describe("belirsiz anahtar kullanılmaz", () => {
+  it("üçüncü ürün ve aynı çıktı değeri, ortak kodu tekil hale getirmez", () => {
+    const ix = urunIndeksiKur(["A", "B", "C", "A"].map(id => urun(id, { sku: "X" })), () => 1);
+    expect(satiriEsle(ix, satir({ skus: ["X"] }), "trendyol")).toBeNull();
+    expect(satiriEsle(ix, satir({ barcodes: ["X"] }), "trendyol")).toBeNull();
+  });
+
+  it("bir ürünün tekrarlı satırlarında ilk değeri korur", () => {
+    const ix = urunIndeksiKur([
+      urun("A", { sku: "X", name: "ilk" }), urun("A", { sku: "x", name: "son" }),
+    ], p => p.name);
+    expect(satiriEsle(ix, satir({ skus: ["x"] }), "n11")).toBe("ilk");
+  });
+
   it("iki ayrı ürüne düşen barkod hiç eşleştirmez (yanlış maliyet yerine eşleşmesiz)", () => {
     const ix = kur([urun("A", { barcode: "ORTAK" }), urun("B", { barcode: "ORTAK" })]);
     expect(satiriEsle(ix, satir({ barcodes: ["ORTAK"] }), "trendyol")).toBeNull();

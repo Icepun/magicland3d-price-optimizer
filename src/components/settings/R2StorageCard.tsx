@@ -29,32 +29,43 @@ type TestState =
 
 /**
  * Cloud Depolama (Cloudflare R2). Model dosyaları buraya yüklenir → tüm cihazlardan (Mac/Win)
- * erişilir, yerel disk şişmez. "Kaydet ve Bağlantıyı Test Et": önce sunucu kimliği doğrular
+ * erişilir, yerel disk şişmez. "Bağlantıyı Test Et ve Kaydet": önce sunucu kimliği doğrular
  * (HeadBucket), sonra tarayıcının gerçek bir CORS round-trip'i yapabildiğini test eder.
  */
 export function R2StorageCard() {
-  const { data: settings } = useQuery<Record<string, string>>({
+  const ayar = useQuery<Record<string, string>>({
     queryKey: ["app-settings"],
-    queryFn: () => fetchJson("/api/settings"),
+    queryFn: ({ signal }) => fetchJson("/api/settings", { signal }),
   });
-  return (
-    <R2StorageForm
-      key={settings ? "loaded" : "loading"}
-      settings={settings ?? {}}
-    />
-  );
+  const anahtar = useQuery<{ erisimAnahtariKayitli: boolean; gizliAnahtarKayitli: boolean }>({
+    queryKey: ["r2-durum"],
+    queryFn: ({ signal }) => fetchJson("/api/storage/r2-durum", { signal }),
+  });
+  if (!ayar.data || !anahtar.data) {
+    return (
+      <p role="status" className="text-sm text-muted-foreground">
+        {ayar.isError || anahtar.isError ? <>
+          Depolama ayarları okunamadı.{" "}
+          <button type="button" className="underline" onClick={() => {
+            if (ayar.isError) void ayar.refetch();
+            if (anahtar.isError) void anahtar.refetch();
+          }}>Tekrar dene</button>
+        </> : "Depolama ayarları yükleniyor…"}
+      </p>
+    );
+  }
+  return <R2StorageForm settings={ayar.data} kayit={anahtar.data} />;
 }
 
-function R2StorageForm({ settings }: { settings: Record<string, string> }) {
+function R2StorageForm({ settings, kayit }: {
+  settings: Record<string, string>;
+  kayit: { erisimAnahtariKayitli: boolean; gizliAnahtarKayitli: boolean };
+}) {
   const qc = useQueryClient();
 
   const [accountId, setAccountId] = useState(settings.r2AccountId ?? "");
   const [bucket, setBucket] = useState(settings.r2Bucket ?? "");
   // Gizli anahtarlar ekrana GELMEZ: boş alan = kayıtlı olan korunur.
-  const { data: kayit } = useQuery<{ erisimAnahtariKayitli: boolean; gizliAnahtarKayitli: boolean }>({
-    queryKey: ["r2-durum"],
-    queryFn: () => fetchJson("/api/storage/r2-durum"),
-  });
   const [accessKeyId, setAccessKeyId] = useState("");
   const [secret, setSecret] = useState("");
   const [busy, setBusy] = useState(false);
@@ -73,39 +84,40 @@ function R2StorageForm({ settings }: { settings: Record<string, string> }) {
     setBusy(true);
     setTest({ kind: "testing" });
     try {
-      // 1. Kaydet
-      const save = await fetch("/api/settings", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          r2AccountId: accountId.trim(),
-          r2Bucket: bucket.trim(),
-          r2AccessKeyId: accessKeyId.trim(),
-          r2SecretKey: secret.trim(),
-        }),
+      const taslak = {
+        r2AccountId: accountId.trim(), r2Bucket: bucket.trim(),
+        r2AccessKeyId: accessKeyId.trim(), r2SecretKey: secret.trim(),
+      };
+      const kaydet = async () => {
+        await fetchJson("/api/settings", {
+          method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(taslak),
+        });
+        void qc.invalidateQueries({ queryKey: ["app-settings"] });
+        void qc.invalidateQueries({ queryKey: ["r2-durum"] });
+        setAccessKeyId("");
+        setSecret("");
+      };
+      if (!taslak.r2AccountId && !taslak.r2Bucket && !taslak.r2AccessKeyId && !taslak.r2SecretKey &&
+          (settings.r2AccountId || settings.r2Bucket)) {
+        if (confirm("Bulut depolama kapatılsın mı? Yeni dosyalar bu bilgisayarda saklanacak.")) {
+          await kaydet();
+          toast.success("Bulut depolama kapatıldı.");
+        }
+        setTest({ kind: "idle" });
+        return;
+      }
+      if (!configured) throw new Error("Hesap, depolama alanı ve anahtarlar gerekli.");
+
+      // Başarısız deneme çalışır durumdaki ayarların üzerine yazmasın.
+      const data = await fetchJson<{ ok: boolean; corsTestUrl: string }>("/api/storage/r2-test", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(taslak), signal: AbortSignal.timeout(30_000),
       });
-      if (!save.ok) throw new Error("Ayarlar kaydedilemedi");
-      qc.invalidateQueries({ queryKey: ["app-settings"] });
-      qc.invalidateQueries({ queryKey: ["r2-durum"] });
-      setAccessKeyId("");
-      setSecret("");
+      if (!data.ok || !data.corsTestUrl) throw new Error("Depolama bağlantısı doğrulanamadı.");
 
-      if (!configured) {
-        setTest({ kind: "error", msg: "Önce 4 alanı da doldur." });
-        return;
-      }
-
-      // 2. Sunucu tarafı: kimlik + bucket
-      const r = await fetch("/api/storage/r2-test", { method: "POST" });
-      const data = (await r.json().catch(() => ({}))) as { ok?: boolean; error?: string; corsTestUrl?: string };
-      if (!r.ok || !data.ok || !data.corsTestUrl) {
-        setTest({ kind: "error", msg: data.error || "Kimlik/bucket doğrulanamadı." });
-        return;
-      }
-
-      // 3. Tarayıcı CORS round-trip (gerçek PUT)
+      // Tarayıcı CORS round-trip (gerçek PUT)
       try {
-        const put = await fetch(data.corsTestUrl, { method: "PUT", body: "ok" });
+        const put = await fetch(data.corsTestUrl, { method: "PUT", body: "ok", signal: AbortSignal.timeout(15_000) });
         if (!put.ok) {
           setTest({ kind: "error", msg: `Tarayıcı yüklemesi reddedildi (HTTP ${put.status}). CORS ayarını kontrol et.` });
           return;
@@ -116,6 +128,7 @@ function R2StorageForm({ settings }: { settings: Record<string, string> }) {
         return;
       }
 
+      await kaydet();
       setTest({ kind: "ok" });
       toast.success("Cloud depolama hazır 🎉");
     } catch (e) {
@@ -142,7 +155,7 @@ function R2StorageForm({ settings }: { settings: Record<string, string> }) {
         </p>
       </CardHeader>
       <CardContent className="space-y-3">
-        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+        <fieldset disabled={busy} onChange={() => setTest({ kind: "idle" })} className="grid min-w-0 grid-cols-1 sm:grid-cols-2 gap-3">
           <div>
             <Label className="text-xs">Account ID</Label>
             <Input value={accountId} onChange={(e) => setAccountId(e.target.value)} placeholder="cloudflare hesap kimliği" className="font-mono text-xs" />
@@ -159,7 +172,7 @@ function R2StorageForm({ settings }: { settings: Record<string, string> }) {
             <Label className="text-xs">Secret Access Key</Label>
             <Input type="password" value={secret} onChange={(e) => setSecret(e.target.value)} placeholder={kayit?.gizliAnahtarKayitli ? "Kayıtlı — değiştirmek için yaz" : "••••••••"} className="font-mono text-xs" />
           </div>
-        </div>
+        </fieldset>
 
         {test.kind === "error" && (
           <div className="flex items-start gap-2 text-xs text-destructive bg-destructive/10 border border-destructive/30 rounded-md px-2.5 py-2">
@@ -177,7 +190,7 @@ function R2StorageForm({ settings }: { settings: Record<string, string> }) {
         <div className="flex items-center gap-2">
           <Button onClick={saveAndTest} disabled={busy} className="gap-2">
             {busy ? <Loader2 className="h-4 w-4 animate-spin" /> : <Cloud className="h-4 w-4" />}
-            Kaydet ve Bağlantıyı Test Et
+            Bağlantıyı Test Et ve Kaydet
           </Button>
           <button
             type="button"

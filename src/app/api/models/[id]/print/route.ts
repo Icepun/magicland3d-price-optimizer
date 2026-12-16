@@ -7,21 +7,49 @@ import { prisma } from "@/lib/prisma";
 import { ensureRuntimeSchema } from "@/lib/runtime-schema";
 import { jsonError } from "@/lib/api-error";
 import { getR2Config, getObjectBytesWithProgress, type R2Config } from "@/lib/r2";
+import { verifyPrintFile } from "@/lib/print-download";
 import { moonrakerUploadAndPrint, moonrakerStartExisting, moonrakerFileSize, moonrakerBaslangictaAtla } from "@/core/printers/moonraker";
 import { yuklenenBoyutOku, yuklenenBoyutYaz } from "@/lib/yuklenen-boyut";
 import { bambuUploadAndPrint, bambuStartExisting, bambuRemoteFileSize, getBambuStatus, getBambuAmsDurumu, bambuRaporBekle, bambuBaslangictaAtla, bambuBitisBeklemesiMs } from "@/core/printers/bambu";
-import { baslatmaKarari, gercektenBasladiMi, TAKILMA_SURESI_MS, type BaslatmaOncesi } from "@/core/printers/bambu-baslatma";
+import { bambuBaslangicTeyidi, type BaslatmaOncesi } from "@/core/printers/bambu-baslatma";
 import { secilmeyenParcalariBosalt } from "@/core/printers/bambu-bosaltma";
 import { amsKarari } from "@/core/printers/ams-karari";
 import { readModelColors, is3mfSliced, readBambuPrintMeta, readModelMeta } from "@/core/printers/model-colors";
 import { tryAcquirePrintLock, releasePrintLock } from "@/core/printers/print-lock";
-import { invalidatePrintFileMatches } from "@/core/printers/status-cache";
+import { bumpBambuStatusOnly, bumpMoonrakerStatusOnly, invalidatePrintFileMatches } from "@/core/printers/status-cache";
 import { buildSignedUploadName } from "@/lib/print-file-signature";
 import { sameFamily } from "@/core/printers/printer-family";
 import { baskiAktarimiBaslat } from "@/lib/print-transfer";
+import { PrintTrace, UnconfirmedPrintStart } from "@/core/printers/print-start";
 import { gorselKaydet, gorselVarMi } from "@/lib/model-gorseli";
+import { isU1, GcodeError } from "@/core/printers/u1-gcode";
+import { takePreparedParts } from "@/lib/prepared-parts";
+import { bambuModel } from "@/core/printers/bambu-selection";
+import { rememberBambuSelection } from "@/lib/bambu-parts";
 
 export const dynamic = "force-dynamic";
+
+function cachedColors(json: string) {
+  try {
+    const info = JSON.parse(json) as ReturnType<typeof readModelColors>;
+    return Array.isArray(info?.colors) && info.colors.every(c => Number.isInteger(c?.index) && c.index >= 0) ? info : null;
+  } catch { return null; }
+}
+
+function cachedPlate(json: string) {
+  try {
+    const plate = JSON.parse(json) as ReturnType<typeof readBambuPrintMeta>;
+    if (!Number.isSafeInteger(plate?.filamentCount) || plate.filamentCount < 0 || plate.filamentCount > 256 ||
+        (plate.plateParam != null && typeof plate.plateParam !== "string")) return null;
+    return plate;
+  } catch { return null; }
+}
+
+function cachedBambuMeta(colorsJson: string, plateJson: string) {
+  const info = cachedColors(colorsJson);
+  const plate = cachedPlate(plateJson);
+  return info && plate ? { colors: info.colors, plate } : null;
+}
 
 /*
  * Yükleme adına içerik kimliği gömülür: "gövde.gcode" + md5 → "gövde-a1b2c3d4e5.gcode"
@@ -50,7 +78,11 @@ export async function POST(req: NextRequest, { params }: { params: Promise<{ id:
   try {
     await ensureRuntimeSchema();
     const { id } = await params; // modelFileId
-    const body = await req.json().catch(() => ({}));
+    const body = await req.json().catch(() => null);
+    if (!body || typeof body !== "object" || Array.isArray(body)) {
+      return NextResponse.json({ error: "Baskı seçenekleri okunamadı." }, { status: 400 });
+    }
+    const optimized = Object.hasOwn(body, "preparedToken");
     const amsMapping: number[] | undefined = Array.isArray(body?.amsMapping)
       ? body.amsMapping.map((n: unknown) => Number(n))
       : undefined;
@@ -73,6 +105,7 @@ export async function POST(req: NextRequest, { params }: { params: Promise<{ id:
       typeof body?.printerId === "string" && body.printerId ? String(body.printerId) : mf.printerConfigId;
     const printer = await prisma.printerConfig.findUnique({ where: { id: hedefId } });
     if (!printer) return NextResponse.json({ error: "Bağlı yazıcı bulunamadı" }, { status: 404 });
+    if (!printer.enabled) return NextResponse.json({ error: "Yazıcı devre dışı." }, { status: 409 });
     if (hedefId !== mf.printerConfigId) {
       const kaynak = await prisma.printerConfig.findUnique({
         where: { id: mf.printerConfigId },
@@ -88,7 +121,15 @@ export async function POST(req: NextRequest, { params }: { params: Promise<{ id:
 
     // Hızlı ön kontroller (dosyasız) — akış öncesi net 4xx.
     let r2cfg: R2Config | null = null;
-    if (mf.r2Key) {
+    const model = mf.fileType === "3mf" ? bambuModel(printer) : undefined;
+    if (optimized) {
+      const external = model && useAms === false && body.amsMapping === undefined;
+      if ((!model && !isU1(printer)) || !skipParts.length || skipParts.length !== body.skipParts.length ||
+          (!external && (!Array.isArray(body.amsMapping) || body.amsMapping.length > (model ? 32 : 16) ||
+          !body.amsMapping.every((n: unknown) => typeof n === "number" && Number.isInteger(n) && n >= -1 && n <= (model ? 15 : 3))))) {
+        return NextResponse.json({ error: "Hazırlanan seçim veya kafa eşleştirmesi geçersiz." }, { status: 409 });
+      }
+    } else if (mf.r2Key) {
       r2cfg = await getR2Config();
       if (!r2cfg) {
         return NextResponse.json({ error: "Bulut depolama (R2) ayarlı değil — Ayarlar → Cloud Depolama'dan gir." }, { status: 400 });
@@ -104,28 +145,41 @@ export async function POST(req: NextRequest, { params }: { params: Promise<{ id:
     if (!tryAcquirePrintLock(printer.id)) {
       return NextResponse.json({ error: "Bu yazıcıda şu an bir baskı başlatılıyor — bitmesini bekle." }, { status: 409 });
     }
+    let prepared: ReturnType<typeof takePreparedParts> | undefined;
+    if (optimized) {
+      try {
+        prepared = takePreparedParts(body.preparedToken, mf, printer.id, skipParts, amsMapping, model, useAms);
+      } catch (e) {
+        releasePrintLock(printer.id);
+        if (e instanceof GcodeError) return NextResponse.json({ error: e.message }, { status: 409 });
+        throw e;
+      }
+    }
 
     const enc = new TextEncoder();
     let tmpToClean: string | null = null;
     // Kara kutu: sonuç ekrandaki akıştan BAĞIMSIZ kaydedilir, başarısızlık kalıcı bildirim olur
     // (kullanıcı başından ayrılmış, pencere yenilenmiş olabilir). Bkz. lib/print-transfer.
+    const trace = new PrintTrace();
     const aktarimBitti = baskiAktarimiBaslat({
+      trace,
       printerId: printer.id,
       printerName: printer.name,
       label: mf.originalName,
       fileId: mf.id,
     });
     let sonHata: string | null = null;
+    let belirsiz = false;
     const stream = new ReadableStream<Uint8Array>({
       async start(controller) {
         const send = (o: Record<string, unknown>) => {
           if (o.stage === "error") sonHata = String(o.message ?? "Baskı başlatılamadı");
           try { controller.enqueue(enc.encode(JSON.stringify(o) + "\n")); } catch { /* akış kapandı */ }
         };
-        let printerErrored = false;
         try {
           let matchFilename = mf.originalName.replace(/\.[^.]+$/, "");
           let reused = false;
+          let moonrakerFilename: string | undefined;
           // Bambu: baskı komutundan hemen önceki durum (durdurulmuş baskının bayat FAILED'ı red sayılmasın).
           let bambuOnceki: BaslatmaOncesi = { gcodeState: null, printError: null };
           send({ stage: "status" });
@@ -150,77 +204,119 @@ export async function POST(req: NextRequest, { params }: { params: Promise<{ id:
             send({ stage: "status" });
           }
 
-          // ── 0) YAZICIDA HAZIR MI? — kimlik: ada gömülü içerik-MD5 + bayt-bayt boyut eşleşmesi.
-          // Bambu'da payload metası (sliced/colors/plate) da DB'de hazır olmalı; eksikse normal yol
-          // (ilk baskı doldurur, sonrakiler atlar). Probe hatası = sessizce normal yola düş.
-          // Bambu'da seçilmeyen parça varsa yazıcıdaki dosya kullanılmaz: o parçaların filamenti
-          // kaldırılmış bir kopya gönderilir (aşağıda, bambu-bosaltma).
-          if (mf.contentMd5 && mf.sizeBytes > 0 && (!isBambu || (mf.sliced === true && mf.colorsJson && mf.plateJson && !atlaIdleri.length))) {
-            try {
-              const upName = buildSignedUploadName(mf.originalName, mf.contentMd5);
-              if (isBambu) {
-                const probe = await bambuRemoteFileSize(printer.host, printer.accessCode!, upName);
-                if (probe.size != null && probe.size === mf.sizeBytes) {
-                  const colors = ((JSON.parse(mf.colorsJson!) as { colors?: { index: number }[] }).colors ?? []);
-                  const isRawGcode = /\.(gcode|gco|g)$/i.test(mf.originalName) && !/\.3mf$/i.test(mf.originalName);
-                  if (!(isRawGcode && colors.length > 1)) {
-                    const karar = amsKarari(amsVar, useAms, colors.length);
-                    if (karar.hata) throw new Error(karar.hata);
-                    if (karar.useAms && Array.isArray(amsMapping) && colors.length) {
-                      for (const c of colors) {
-                        const slot = amsMapping[c.index];
-                        if (slot == null || slot < 0) {
-                          throw new Error("Renk eşleştirmesi eksik: her baskı rengi bir AMS slotuna atanmalı.");
-                        }
-                      }
-                    }
-                    const plate = JSON.parse(mf.plateJson!) as { plateParam: string | null; filamentCount: number };
-                    let bambuMapping = amsMapping;
-                    if (Array.isArray(bambuMapping) && plate.filamentCount > bambuMapping.length) {
-                      bambuMapping = [...bambuMapping];
-                      while (bambuMapping.length < plate.filamentCount) bambuMapping.push(-1);
-                    }
-                    send({ stage: "upload", pct: 100, cached: true }); // yazıcıda hazır — yükleme yok
-                    const r = await bambuStartExisting(printer.host, printer.accessCode!, printer.serial!, upName, {
-                      md5: mf.contentMd5, amsMapping: bambuMapping, useAms: karar.useAms, plateParam: plate.plateParam ?? undefined, prefs,
-                    });
-                    matchFilename = r.matchName;
-                    bambuOnceki = r.onceki;
-                    reused = true;
+          // Yalnız salt okunur dosya sorgusu başarısızsa normal yükleme yapılabilir.
+          // Başlatma çağrılarının hatası hiçbir zaman ikinci bir gönderime düşmez.
+          if (!prepared && mf.contentMd5 && mf.sizeBytes > 0) {
+            const upName = buildSignedUploadName(mf.originalName, mf.contentMd5);
+            trace.enter("dosyaSorgusu");
+            if (isBambu && mf.sliced === true && mf.colorsJson && mf.plateJson && !atlaIdleri.length) {
+              const probe = await bambuRemoteFileSize(printer.host, printer.accessCode!, upName).catch(() => null);
+              if (probe?.size === mf.sizeBytes) {
+                const meta = cachedBambuMeta(mf.colorsJson, mf.plateJson);
+                if (meta) {
+                  const { colors, plate } = meta;
+                  if (/\.(gcode|gco|g)$/i.test(mf.originalName) && colors.length > 1) {
+                    throw new Error("Bambu çok renkli baskı için dilimlenmiş plaka dosyası gerektiriyor.");
                   }
-                }
-              } else {
-                const size = await moonrakerFileSize(printer.host, printer.port, upName);
-                // U1'e giden dosyaya parça iptali komutları ekleniyor (~%0,9 büyür): özgün boyut
-                // tutmaz. Bu adla daha önce yüklenen dosyanın gerçek boyutu da kabul edilir.
-                const yuklenmis = size != null && size !== mf.sizeBytes ? await yuklenenBoyutOku(upName) : null;
-                if (size != null && (size === mf.sizeBytes || size === yuklenmis)) {
+                  const karar = amsKarari(amsVar, useAms, colors.length);
+                  if (karar.hata) throw new Error(karar.hata);
+                  if (karar.useAms && amsMapping) {
+                    for (const c of colors) {
+                      const slot = amsMapping[c.index];
+                      if (!Number.isInteger(slot) || slot < 0) throw new Error("Renk eşleştirmesi eksik. Her renk için bir AMS yuvası seç.");
+                      if (amsDurum?.slots?.some(s => s.slot === slot && s.empty)) throw new Error(`AMS slot ${slot + 1} boş. Dolu bir yuva seç.`);
+                    }
+                  }
+                  const mapping = amsMapping?.slice();
+                  if (mapping) while (mapping.length < plate.filamentCount) mapping.push(-1);
+                  trace.reuse = true;
+                  trace.enter("baslatma");
                   send({ stage: "upload", pct: 100, cached: true });
-                  await moonrakerStartExisting(printer.host, printer.port, upName, printer.brand ?? undefined, prefs, amsMapping);
-                  matchFilename = upName.replace(/\.[^.]+$/, "");
+                  const r = await bambuStartExisting(printer.host, printer.accessCode!, printer.serial!, upName, {
+                    md5: mf.contentMd5, amsMapping: mapping, useAms: karar.useAms, plateParam: plate.plateParam ?? undefined, prefs, trace,
+                  });
+                  matchFilename = r.matchName;
+                  bambuOnceki = r.onceki;
                   reused = true;
                 }
               }
-            } catch (e) {
-              // Kullanıcıya dönmesi gereken hatalar (meşgul/eşleme) yeniden fırlar; probe/ağ hataları
-              // sessizce normal (indir+yükle) yola düşer.
-              if (e instanceof Error && /(meşgul|Renk eşleştirmesi|bağlanılamadı|AMS takılı değil)/.test(e.message)) throw e;
-              reused = false;
+            } else if (!isBambu) {
+              const size = await moonrakerFileSize(printer.host, printer.port, upName).catch(() => null);
+              const yuklenmis = size != null && size !== mf.sizeBytes ? await yuklenenBoyutOku(upName) : null;
+              if (size != null && (size === mf.sizeBytes || size === yuklenmis)) {
+                trace.reuse = true;
+                trace.enter("baslatma");
+                send({ stage: "upload", pct: 100, cached: true });
+                await moonrakerStartExisting(printer.host, printer.port, upName, printer.brand ?? undefined, prefs, amsMapping, trace);
+                moonrakerFilename = upName;
+                matchFilename = upName.replace(/\.[^.]+$/, "");
+                reused = true;
+              }
             }
           }
 
-          if (!reused) {
+          const uploadMoonraker = async (buf: Buffer, upName: string) => {
+            const upload = await moonrakerUploadAndPrint(printer.host, printer.port, buf, upName, {
+              headMapping: amsMapping, prefs, brand: printer.brand, trace,
+              onPack: (pct) => send({ stage: "pack", pct }),
+              onProgress: (pct) => send({ stage: "upload", pct }),
+              onRetry: (deneme, toplam) => send({ stage: "upload", pct: 0, retry: deneme, of: toplam }),
+            });
+            moonrakerFilename = upName;
+            matchFilename = upName.replace(/\.[^.]+$/, "");
+            if (!prepared && upload.yaziciBoyutu != null && upload.yaziciBoyutu !== buf.length) {
+              void yuklenenBoyutYaz(upName, upload.yaziciBoyutu);
+            }
+          };
+          const bambuTekrar = (retry: number, of: number) => send({ stage: "upload", pct: 0, retry, of });
+          if (prepared?.bambu) {
+            const plate = prepared.bambu;
+            const md5 = prepared.md5;
+            const karar = amsKarari(amsVar, useAms, prepared.tools.length);
+            if (karar.hata) throw new Error(karar.hata);
+            if (useAms && !karar.useAms) throw new Error("AMS bağlantısı değişti. Makara seçimini kontrol et.");
+            const mapping = karar.useAms ? Array.from({ length: plate.filamentCount },
+              (_, i) => prepared.tools.includes(i) ? amsMapping![i] : -1) : undefined;
+            const empty = amsDurum?.slots?.find(s => s.empty && mapping?.includes(s.slot));
+            if (empty) throw new Error(`AMS slot ${empty.slot + 1} boş. Dolu bir yuva seç.`);
+            const name = buildSignedUploadName(matchFilename.replace(/\.gcode$/i, "") + "-secim.3mf", prepared.md5);
+            send({ stage: "upload", pct: 0 });
+            const upload = await bambuUploadAndPrint(printer.host, printer.accessCode!, printer.serial!, prepared.bytes, name, {
+              useAms: karar.useAms, amsMapping: mapping, plateParam: plate.plateParam, prefs, trace,
+              md5, onRetry: bambuTekrar,
+              beforeStart: async stem => {
+                const kalici = await rememberBambuSelection(printer.id, stem, plate.info, plate.index, md5);
+                if (!kalici) send({
+                  stage: "warn",
+                  message: "Parça seçimi diske kaydedilemedi. Uygulama kapanırsa bu baskıda parça iptali kullanılamayabilir.",
+                });
+              },
+              onProgress: (pct) => send({ stage: "upload", pct }),
+            });
+            matchFilename = upload.matchName;
+            bambuOnceki = upload.onceki;
+          } else if (prepared) {
+            // Seçime özel G-code özgün dosyanın imzasını, renklerini ve önizlemesini değiştirmez.
+            const name = matchFilename + "-secim.gcode";
+            send({ stage: "upload", pct: 0 });
+            await uploadMoonraker(prepared.bytes, buildSignedUploadName(name, prepared.md5));
+          } else if (!reused) {
             // ── 1) DOSYA — R2: gerçek % ile indir; yerel: async oku
+            trace.enter("indirme");
             let buf: Buffer;
             if (mf.r2Key) {
               send({ stage: "download", pct: 0 });
-              buf = await getObjectBytesWithProgress(mf.r2Key, r2cfg!, (pct) => send({ stage: "download", pct }));
+              buf = await getObjectBytesWithProgress(mf.r2Key, r2cfg!, (pct) => send({ stage: "download", pct }), {
+                expectedSize: mf.sizeBytes,
+                onRetry: (retry, of, pct) => send({ stage: "download", pct, retry, of }),
+              });
             } else {
               buf = await fs.promises.readFile(mf.storedPath);
             }
 
+            trace.enter("paketleme");
             // İçerik kimliği: yükleme adına gömülür + DB'ye yazılır → SONRAKİ baskılar indirme/yükleme atlar.
-            const fileMd5 = crypto.createHash("md5").update(buf).digest("hex");
+            const fileMd5 = await verifyPrintFile(buf, mf.contentMd5);
             const upName = buildSignedUploadName(mf.originalName, fileMd5);
 
             // Geçici parse yolu — SADECE kalıcı meta eksikse yazılır (varsa dosya hiç açılmaz).
@@ -229,8 +325,8 @@ export async function POST(req: NextRequest, { params }: { params: Promise<{ id:
               if (parsePath) return parsePath;
               const safeExt = (mf.fileType || "gcode").replace(/[^a-z0-9]/gi, "") || "gcode";
               const tmp = path.join(os.tmpdir(), `mlprint-${crypto.randomUUID()}.${safeExt}`);
-              await fs.promises.writeFile(tmp, buf);
               tmpToClean = tmp;
+              await fs.promises.writeFile(tmp, buf);
               parsePath = tmp;
               return tmp;
             };
@@ -240,13 +336,12 @@ export async function POST(req: NextRequest, { params }: { params: Promise<{ id:
               persist.contentMd5 = fileMd5;
               persist.sizeBytes = buf.length;
             }
+            let renkler = mf.colorsJson ? cachedColors(mf.colorsJson) : null;
             const getColors = async () => {
-              if (mf.colorsJson) {
-                try { return JSON.parse(mf.colorsJson) as ReturnType<typeof readModelColors>; } catch { /* dosyadan */ }
-              }
-              const info = readModelColors(await ensureParsePath());
-              persist.colorsJson = JSON.stringify(info);
-              return info;
+              if (renkler) return renkler;
+              renkler = readModelColors(await ensureParsePath());
+              persist.colorsJson = JSON.stringify(renkler);
+              return renkler;
             };
 
             send({ stage: "status" });
@@ -299,10 +394,7 @@ export async function POST(req: NextRequest, { params }: { params: Promise<{ id:
 
             if (isBambu) {
               // BambuStudio gibi: ams_mapping'i PROJE filament sayısına -1 ile DOLDUR + gerçek plate yolu.
-              let plate: { plateParam: string | null; filamentCount: number } | null = null;
-              if (mf.plateJson) {
-                try { plate = JSON.parse(mf.plateJson); } catch { /* dosyadan */ }
-              }
+              let plate = mf.plateJson ? cachedPlate(mf.plateJson) : null;
               if (!plate) {
                 plate = readBambuPrintMeta(await ensureParsePath());
                 persist.plateJson = JSON.stringify(plate);
@@ -327,26 +419,16 @@ export async function POST(req: NextRequest, { params }: { params: Promise<{ id:
                 send({ stage: "upload", pct: 0 });
               }
               const r = await bambuUploadAndPrint(printer.host, printer.accessCode!, printer.serial!, gidecek, upName, {
-                amsMapping: bambuMapping, useAms: useAmsEtkin, plateParam: plate.plateParam ?? undefined, prefs,
+                amsMapping: bambuMapping, useAms: useAmsEtkin, plateParam: plate.plateParam ?? undefined, prefs, trace,
+                // Atlanan parçalar dosyayı değiştirmişse gönderilecek baytlar ayrıca doğrulanır.
+                md5: gidecek === buf ? fileMd5 : undefined, onRetry: bambuTekrar,
                 onProgress: (pct) => send({ stage: "upload", pct }),
               });
               matchFilename = r.matchName; // yazıcının raporlayacağı subtask_name = eşleştirme anahtarı
               bambuOnceki = r.onceki;
             } else {
               // Snapmaker: kafa seçimi native MAP_TABLE ile; Elegoo: atomik print=true. Gerçek % raporlanır.
-              const yukleme = await moonrakerUploadAndPrint(printer.host, printer.port, buf, upName, {
-                headMapping: amsMapping, prefs, brand: printer.brand,
-                // U1: dosya önce sıkıştırılır (~3 kat az veri) — bu aşamanın da gerçek yüzdesi var.
-                onPack: (pct) => send({ stage: "pack", pct }),
-                onProgress: (pct) => send({ stage: "upload", pct }),
-                // Bağlantı koptu: yazıcının ağa dönmesi bekleniyor, aktarım baştan yapılacak.
-                onRetry: (deneme, toplam) => send({ stage: "upload", pct: 0, retry: deneme, of: toplam }),
-              });
-              matchFilename = upName.replace(/\.[^.]+$/, "");
-              // Sonraki baskıda "yazıcıda hazır" kısayolu bu boyutu tanısın (beklenmez).
-              if (yukleme.yaziciBoyutu != null && yukleme.yaziciBoyutu !== buf.length) {
-                void yuklenenBoyutYaz(upName, yukleme.yaziciBoyutu);
-              }
+              await uploadMoonraker(buf, upName);
             }
 
             // Önizleme backfill: dosya bu baskı için ZATEN açıldıysa ve kayıtta görsel yoksa çıkar.
@@ -369,83 +451,30 @@ export async function POST(req: NextRequest, { params }: { params: Promise<{ id:
           }
 
           send({ stage: "start" });
-          try {
-            await prisma.printFileProduct.upsert({
-              where: { printerConfigId_filename: { printerConfigId: printer.id, filename: matchFilename } },
-              create: { printerConfigId: printer.id, filename: matchFilename, productId: mf.productId },
-              update: { productId: mf.productId },
-            });
-            invalidatePrintFileMatches(); // panel yeni eşleşmeyi 30sn TTL beklemeden görsün
-          } catch { /* eşleştirme kaydı kritik değil */ }
-
-          // İZLE: yazıcı gerçekten baskıya geçti mi? (Bambu — komut kabul/ret doğrulaması)
-          let confirmed = !isBambu; // Moonraker: upload+start senkron zaten doğrulandı
           if (isBambu) {
-            const deadline = Date.now() + 25000;
-            // Komuttan ÖNCEKİ son rapor damgası: doğrulama yalnız bundan sonrakilere bakar.
-            let sonRapor = Date.now();
-            while (Date.now() < deadline) {
-              // Sabit 1600 ms uyku yerine yazıcının bir sonraki raporunu bekle — A1 saniyede
-              // bir rapor bastığı için tipik bekleme 1,6 sn'den ~0,3-1,0 sn'ye iniyor.
-              sonRapor = await bambuRaporBekle(printer.host, printer.accessCode!, printer.serial!, sonRapor, 1600);
-              const s = await getBambuStatus(printer.host, printer.accessCode!, printer.serial!);
-              // Durdurulan baskıdan kalan FAILED / eski hata kodu bu işin reddi DEĞİL (bambu-baslatma.ts).
-              const karar = baslatmaKarari(bambuOnceki, s);
-              if (karar === "basladi") { confirmed = true; break; } // PREPARE/RUNNING/SLICING → başladı
-              if (karar === "bekle") { send({ stage: "confirm" }); continue; } // hâlâ hazırlanıyor → akışı canlı tut
-              if (s.printError && s.printError !== 0) {
-                // Yazıcının KENDİ açıklaması varsa o yazılır; tahmin ("sık neden…") yalnız kod
-                // tanınmadığında yedek olarak kalır.
-                const aciklama = s.statusReason ?? s.printErrorText;
-                const hex = `0x${(s.printError >>> 0).toString(16).toUpperCase()}`;
-                const hms = s.hmsCodes.length ? ` HMS: ${s.hmsCodes.join(", ")}.` : "";
-                send({
-                  stage: "error",
-                  message: aciklama
-                    ? `Yazıcı baskıyı başlatmadı: ${aciklama}`
-                    : `Yazıcı baskıyı reddetti (hata ${hex}).${hms} Sık neden: eşlenen AMS slotu boş / yanlış filament tipi. Slotların dolu olduğunu + renk eşleşmesini kontrol et.`,
-                });
-                printerErrored = true; break;
-              }
-              send({ stage: "error", message: "Yazıcı baskıyı reddetti (FAILED). HMS kodunu kontrol edin." });
-              printerErrored = true; break;
-            }
-            // HAZIRLIKTA TAKILDI MI? PREPARE "başladı" sayılıyor ama takılan iş de PREPARE'de kalıyor
-            // (10 Ara 2026, A2L). Gerçek başlangıçta tabla saniyeler içinde ısınmaya başlar.
-            if (confirmed) {
-              const takilmaSiniri = Date.now() + TAKILMA_SURESI_MS;
-              let basladi = false;
-              let sonRapor2 = Date.now();
-              while (Date.now() < takilmaSiniri) {
-                const s = await getBambuStatus(printer.host, printer.accessCode!, printer.serial!);
-                if (gercektenBasladiMi(s)) { basladi = true; break; }
-                if (s.printError && s.printError !== 0 && s.printError !== (bambuOnceki.printError ?? 0)) break;
+            trace.enter("teyit");
+            send({ stage: "confirm" });
+            await bambuBaslangicTeyidi(bambuOnceki, matchFilename,
+              () => getBambuStatus(printer.host, printer.accessCode!, printer.serial!),
+              (sonRapor, ms) => {
                 send({ stage: "confirm" });
-                sonRapor2 = await bambuRaporBekle(printer.host, printer.accessCode!, printer.serial!, sonRapor2, 1600);
-              }
-              if (!basladi) {
-                send({ stage: "error", message: "Yazıcı dosyayı aldı ama hazırlıkta takıldı. Karttan iptal edip yeniden başlat." });
-                printerErrored = true;
-                confirmed = false;
-              }
-            }
-            // DÜRÜSTLÜK: doğrulanamadıysa "Başlatıldı" DEME.
-            if (!printerErrored && !confirmed) {
-              send({ stage: "error", message: "Yazıcı 25 saniyede baskıya geçmedi — ekranını kontrol et; komut ulaşmamış olabilir, tekrar dene." });
-              printerErrored = true;
-              // Ret görülmedi, yalnız gecikti: yazıcı birazdan bu işe başlarsa seçilmeyen parçalar yine
-              // atlansın. Sıra yalnız AYNI ad yazıcıda çalışırken kurulur; iş hiç başlamazsa iz bırakmaz.
-              if (skipParts.length) {
-                void bambuBaslangictaAtla(printer.host, printer.accessCode!, printer.serial!, atlaIdleri, {
-                  isAdi: matchFilename, onceki: bambuOnceki, kesinAd: true,
-                }).catch(() => { /* kullanıcı karttan elle iptal edebilir */ });
-              }
-            }
+                return bambuRaporBekle(printer.host, printer.accessCode!, printer.serial!, sonRapor, ms);
+              },
+            );
+            if (bambuOnceki.yayinBelirsiz) trace.recovered = true;
           }
 
-          // BAŞLANGIÇTA PARÇA ATLA — baskı başladı; ilk katmandan önce seçilen parçalar iptal edilir.
+          // Uzak veritabanını beklemek ilk katmandaki iptali geciktirmesin.
+          const eslesme = prisma.printFileProduct.upsert({
+            where: { printerConfigId_filename: { printerConfigId: printer.id, filename: matchFilename } },
+            create: { printerConfigId: printer.id, filename: matchFilename, productId: mf.productId },
+            update: { productId: mf.productId },
+          }).then(() => invalidatePrintFileMatches()).catch(() => { /* eşleştirme kaydı kritik değil */ });
+
+          // BAŞLANGIÇTA PARÇA ATLA — yazıcıdan her parçanın teyidini ayrı bekle.
           // Başarısızlık baskıyı DURDURMAZ: baskı sürüyor, kullanıcı karttan elle iptal edebilir.
-          if (!printerErrored && skipParts.length) {
+          if (!prepared && skipParts.length) {
+            trace.enter("parcalar");
             send({ stage: "parts" });
             const tumuOlmadi = "Baskı başladı ama seçtiğin parçalar iptal edilemedi — karttaki “Parça seç” ile iptal edebilirsin.";
             try {
@@ -457,16 +486,19 @@ export async function POST(req: NextRequest, { params }: { params: Promise<{ id:
                 });
                 if (!r.ok) send({ stage: "warn", message: tumuOlmadi });
               } else {
-                // `sirada`: yazıcı başlangıç hazırlığını (ısınma/tesviye) bitirince uygular — uyarı değil.
+                if (!moonrakerFilename) throw new Error("Başlatılan dosya doğrulanamadı.");
                 const r = await moonrakerBaslangictaAtla(printer.host, printer.port, skipParts, {
+                  filename: moonrakerFilename,
                   onBekle: () => send({ stage: "parts" }),
                 });
-                if (r.bulunamayan.length) {
+                if (r.bulunamayan.length || r.sirada.length) {
                   send({
                     stage: "warn",
-                    message: r.atlanan.length || r.sirada.length
-                      ? "Seçtiğin parçaların bir kısmı iptal edilemedi — karttaki “Parça seç” ile kontrol et."
-                      : tumuOlmadi,
+                    message: [
+                      r.bulunamayan.length && `${r.bulunamayan.length} parça için iptal doğrulanamadı.`,
+                      r.sirada.length && `${r.sirada.length} parça için yazıcıdan onay bekleniyor.`,
+                      "Yazıcı kartındaki “Parça seç” bölümünden kontrol et.",
+                    ].filter(Boolean).join(" "),
                   });
                 }
               }
@@ -475,14 +507,21 @@ export async function POST(req: NextRequest, { params }: { params: Promise<{ id:
             }
           }
 
-          if (!printerErrored) send({ stage: "done" });
+          trace.enter("eslestirme");
+          await eslesme;
+          send({ stage: "done" });
         } catch (e) {
-          send({ stage: "error", message: e instanceof Error ? e.message : String(e) });
+          belirsiz = e instanceof UnconfirmedPrintStart;
+          const message = e instanceof Error ? e.message : String(e);
+          const ek = belirsiz && skipParts.length && !prepared ? " Parça iptallerini de kontrol et." : "";
+          send({ stage: "error", message: message + ek, belirsiz });
         } finally {
           // Sıra ÖNEMLİ: önce temizlik + kilit, EN SON close (guard'sız close fırlayıp temizliği atlıyordu).
           if (tmpToClean) { try { fs.unlinkSync(tmpToClean); } catch { /* geçici dosya temizliği kritik değil */ } tmpToClean = null; }
           releasePrintLock(printer.id);
-          await aktarimBitti(sonHata ? { ok: false, sebep: sonHata } : { ok: true }).catch(() => {});
+          if (isBambu) bumpBambuStatusOnly(printer.host, printer.serial!);
+          else bumpMoonrakerStatusOnly(printer.host, printer.port);
+          await aktarimBitti(sonHata ? { ok: false, sebep: sonHata, belirsiz } : { ok: true }).catch(() => {});
           try { controller.close(); } catch { /* akış zaten kapalı (istemci ayrıldı) */ }
         }
       },

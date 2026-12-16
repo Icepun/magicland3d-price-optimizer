@@ -200,8 +200,10 @@ describe("pencereye bağlı (iyileştirme ekrana ulaşıyor mu?)", () => {
   });
 
   it("3B açıkken onay pencerenin içinde (seçili parça görünür kalır), değilse mini harita", () => {
-    expect(pencere).toMatch(/onayda && seciliParca && ucGorunur/);
-    expect(pencere).toMatch(/onayda && seciliParca && !ucGorunur/);
+    expect(pencere).toMatch(/onayda && secili\.length > 0 && ucGorunur/);
+    expect(pencere).toMatch(/onayda && secili\.length > 0 && !ucGorunur/);
+    expect(pencere).toContain("secili.includes(p.name)");
+    expect(pencere).toContain("onExclude(secili, jobKey)");
   });
 
   it("parça dizisi işçiden ana iş parçacığına taşınır", () => {

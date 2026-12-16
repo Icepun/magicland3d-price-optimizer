@@ -10,7 +10,7 @@
  */
 import { describe, it, expect } from "vitest";
 import { zipSync, strToU8 } from "fflate";
-import { readModelBundleAralikli } from "./model-colors";
+import { readModelBundleAralikli, readModelColorsAralikli } from "./model-colors";
 
 const SLICE_INFO = `<?xml version="1.0"?>
 <config>
@@ -39,6 +39,36 @@ function okuyucu(veri: Buffer) {
     okunanBayt: () => okunan,
   };
 }
+
+describe("baskı penceresinde renk okuma", () => {
+  it("büyük G-code’un ortasını istemeden başlık ve altbilgiyi birleştirir", async () => {
+    const bytes = Buffer.from("; filament_colour = #FF0011\n" + "G1 X0 Y0\n".repeat(150_000) + "\n; filament_type = PETG\n");
+    const input = okuyucu(bytes);
+    const result = await readModelColorsAralikli(input.oku, bytes.length, "gco");
+    expect(result.colors[0]).toMatchObject({ index: 0, hex: "#FF0011", type: "PETG" });
+    expect(input.okunanBayt()).toBe(700_000);
+  });
+
+  it("dilim bilgisi varsa büyük görseli ve plaka G-code’unu okumaz", async () => {
+    const zip = Buffer.from(zipSync({
+      "Metadata/slice_info.config": strToU8(SLICE_INFO),
+      "Metadata/plate_1.gcode": new Uint8Array(2_000_000),
+      "Metadata/plate_1.png": new Uint8Array(1_000_000),
+    }, { level: 0 }));
+    const input = okuyucu(zip);
+    const info = await readModelColorsAralikli(input.oku, zip.length, "3mf");
+    expect(info.colors.map(c => c.hex)).toEqual(["#123456", "#ABCDEF"]);
+    expect(input.okunanBayt()).toBeLessThan(68_000);
+  });
+
+  it.each(["project", "gcode"])("eksik dilim bilgisinde %s kaynağına geçer", async source => {
+    const files: Record<string, Uint8Array> = { "Metadata/plate_2.gcode": strToU8("; filament_colour = #FF0000\n") };
+    if (source === "project") files["Metadata/project_settings.config"] = strToU8('{"filament_colour":["#0000FF"]}');
+    const zip = Buffer.from(zipSync(files));
+    const info = await readModelColorsAralikli(okuyucu(zip).oku, zip.length, "3mf");
+    expect(info.colors[0].hex).toBe(source === "project" ? "#0000FF" : "#FF0000");
+  });
+});
 
 describe("readModelBundleAralikli — 3mf", () => {
   /**

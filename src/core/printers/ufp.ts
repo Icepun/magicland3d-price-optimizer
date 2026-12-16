@@ -65,8 +65,13 @@ export function ufpAdi(gcodeAdi: string): string {
  * Zip yapısı: yerel başlık + ham deflate verisi + merkez dizin + dizin sonu (tek kayıt).
  */
 export async function ufpPaketle(gcode: Buffer, onPct?: (pct: number) => void): Promise<Buffer> {
+  return Buffer.concat(await ufpParcalari(gcode, onPct));
+}
+
+/** Aktarımda paket parçalarını sırayla gönder. Tekrar denemede aynı parçalar kullanılabilir. */
+export async function ufpParcalari(gcode: Buffer, onPct?: (pct: number) => void): Promise<Buffer[]> {
   if (gcode.length >= ZIP32_AZAMI) throw new Error("Dosya zip için fazla büyük");
-  const sikistir = zlib.createDeflateRaw({ level: 6 });
+  const sikistir = zlib.createDeflateRaw({ level: 6, chunkSize: 64 * 1024 });
   const cikti: Buffer[] = [];
   let cikanBayt = 0;
   sikistir.on("data", (c: Buffer) => { cikti.push(c); cikanBayt += c.length; });
@@ -137,5 +142,5 @@ export async function ufpPaketle(gcode: Buffer, onPct?: (pct: number) => void): 
   son.writeUInt32LE(merkezKonum, 16);
 
   onPct?.(100);
-  return Buffer.concat([yerel, ad, ...cikti, merkez, ad, son]);
+  return [yerel, ad, ...cikti, merkez, ad, son];
 }

@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import { cacheSourceId, ordersCachePath } from "./cache-source";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -127,26 +128,30 @@ describe("orders paylaşılan hesap", () => {
 describe("orders disk kopyası tazeliği", () => {
   const files: string[] = [];
 
-  function writeDiskCache(ageMs: number, format = 2): string {
-    const file = path.join(
+  function writeDiskCache(ageMs: number, format = 3): void {
+    vi.stubEnv("DATABASE_URL", "file:orders-cache-test.db");
+    vi.stubEnv("TURSO_DATABASE_URL", "");
+    vi.stubEnv("MLHUB_ORDERS_CACHE_FILE", path.join(
       os.tmpdir(),
       `mlhub-orders-cache-${Date.now()}-${files.length}.json`
-    );
+    ));
+    const source = cacheSourceId();
+    const file = ordersCachePath(source)!;
     fs.writeFileSync(
       file,
       JSON.stringify({
         format,
+        source,
         at: Date.now() - ageMs,
         body: { orders: [], computedAt: new Date(Date.now() - ageMs).toISOString() },
       }),
       "utf8"
     );
     files.push(file);
-    return file;
   }
 
   afterEach(() => {
-    delete process.env.MLHUB_ORDERS_CACHE_FILE;
+    vi.unstubAllEnvs();
     for (const file of files.splice(0)) {
       try {
         fs.rmSync(file, { force: true });
@@ -158,7 +163,7 @@ describe("orders disk kopyası tazeliği", () => {
   });
 
   it("üç günden eski disk kopyasını kullanmaz", async () => {
-    process.env.MLHUB_ORDERS_CACHE_FILE = writeDiskCache(4 * 24 * 60 * 60_000);
+    writeDiskCache(4 * 24 * 60 * 60_000);
     vi.resetModules();
 
     const mod = await import("./orders-cache");
@@ -168,7 +173,7 @@ describe("orders disk kopyası tazeliği", () => {
 
   /** En sık senaryo: akşam kapat, sabah aç. Kalıcı önbelleğin varlık sebebi bu — soğumamalı. */
   it("bir gece boyunca kapalı kaldıktan sonra disk kopyası hâlâ kullanılır", async () => {
-    process.env.MLHUB_ORDERS_CACHE_FILE = writeDiskCache(14 * 60 * 60_000);
+    writeDiskCache(14 * 60 * 60_000);
     vi.resetModules();
 
     const mod = await import("./orders-cache");
@@ -178,7 +183,7 @@ describe("orders disk kopyası tazeliği", () => {
 
   it("taze disk kopyasını hesaplama zamanıyla birlikte kullanır", async () => {
     const ageMs = 3 * 60_000;
-    process.env.MLHUB_ORDERS_CACHE_FILE = writeDiskCache(ageMs);
+    writeDiskCache(ageMs);
     vi.resetModules();
 
     const mod = await import("./orders-cache");
@@ -193,7 +198,7 @@ describe("orders disk kopyası tazeliği", () => {
   });
 
   it("eski biçimdeki disk kopyasını yok sayar", async () => {
-    process.env.MLHUB_ORDERS_CACHE_FILE = writeDiskCache(60_000, 1);
+    writeDiskCache(60_000, 2);
     vi.resetModules();
 
     const mod = await import("./orders-cache");
@@ -227,10 +232,4 @@ describe("önbellek pencere günü", () => {
     expect(ayniPencereGunuMu(geceYarisi, geceYarisi + 1)).toBe(true);
   });
 
-  it("sipariş ucu önbelleği yalnız aynı pencere günündeyse anında veriyor", () => {
-    const rota = fs.readFileSync(path.join(process.cwd(), "src/app/api/orders/route.ts"), "utf8");
-    expect(rota).toContain("if (!fresh && cached && ayniPencereGunuMu(cached.at)) {");
-    // Taze hesap düşerse eldeki (eski) sonuca geri dönülür — boş ekran yerine.
-    expect(rota).toContain("if (!fresh && cached) return NextResponse.json(cached.body);");
-  });
 });

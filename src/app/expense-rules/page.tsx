@@ -19,6 +19,7 @@ import {
 import {
   Dialog,
   DialogContent,
+  DialogDescription,
   DialogHeader,
   DialogTitle,
   DialogFooter,
@@ -30,7 +31,8 @@ import { cn } from "@/lib/utils";
 import { toast } from "sonner";
 import { useForm, Controller, useWatch } from "react-hook-form";
 import { zodResolver } from "@hookform/resolvers/zod";
-import { z } from "zod";
+import type { z } from "zod";
+import { giderFormu as Schema } from "@/lib/satis-gider-kurali";
 import { fetchJson } from "@/lib/fetch-json";
 import { clearPricingQueryCache } from "@/lib/pricing-query-cache";
 
@@ -47,24 +49,12 @@ interface ExpenseRule {
   isActive: boolean;
 }
 
-const Schema = z.object({
-  name: z.string().min(1, "Ad zorunlu"),
-  platform: z.enum(["all", "trendyol", "shopify", "hepsiburada", "n11"]).default("all"),
-  type: z.enum(["fixed", "percentage", "per_order"]),
-  value: z.coerce.number().min(0),
-  categoryName: z.string().optional(),
-  minPrice: z.coerce.number().min(0).default(0),
-  maxPrice: z.coerce.number().min(0).default(999999),
-  priority: z.coerce.number().int().default(10),
-  isActive: z.boolean().default(true),
-});
-
 type FormData = z.infer<typeof Schema>;
 
 const TYPE_LABELS: Record<string, string> = {
-  fixed: "Sipariş Başına (TL)",
+  fixed: "Sipariş başına (TL)",
   percentage: "Yüzdesel (%)",
-  per_order: "Sipariş Başına (TL)",
+  per_order: "Sipariş başına (TL)",
 };
 
 const PLATFORM_BADGE: Record<string, { label: string; cls: string }> = {
@@ -99,9 +89,10 @@ function RuleForm({
   const expenseType = useWatch({ control: form.control, name: "type" });
   const isActive = useWatch({ control: form.control, name: "isActive" });
   const platform = useWatch({ control: form.control, name: "platform" });
+  const hata = Object.values(form.formState.errors)[0]?.message;
 
   return (
-    <form onSubmit={form.handleSubmit(onSubmit)} className="space-y-3">
+    <form noValidate onSubmit={form.handleSubmit(onSubmit)} className="space-y-3">
       <div className="grid grid-cols-2 gap-3">
         <div>
           <Label>Gider Adı *</Label>
@@ -130,12 +121,12 @@ function RuleForm({
             name="type"
             render={({ field }) => (
               <Select value={field.value} onValueChange={field.onChange}>
-                <SelectTrigger>
-                  <SelectValue />
+                <SelectTrigger className="w-full">
+                  <SelectValue>{TYPE_LABELS[expenseType]}</SelectValue>
                 </SelectTrigger>
                 <SelectContent>
                   <SelectItem value="percentage">Yüzdesel (%)</SelectItem>
-                  <SelectItem value="per_order">Sipariş Başına (TL)</SelectItem>
+                  <SelectItem value="per_order">Sipariş başına (TL)</SelectItem>
                 </SelectContent>
               </Select>
             )}
@@ -145,7 +136,7 @@ function RuleForm({
           <Label>
             Değer ({expenseType === "percentage" ? "%" : "TL"}) *
           </Label>
-          <Input type="number" step="0.01" {...form.register("value")} />
+          <Input type="number" step="0.01" {...form.register("value", { valueAsNumber: true })} />
         </div>
       </div>
       <div>
@@ -155,17 +146,17 @@ function RuleForm({
       <div className="grid grid-cols-2 gap-3">
         <div>
           <Label>Min. Fiyat (TL)</Label>
-          <Input type="number" step="0.01" {...form.register("minPrice")} />
+          <Input type="number" step="0.01" {...form.register("minPrice", { valueAsNumber: true })} />
         </div>
         <div>
           <Label>Max. Fiyat (TL)</Label>
-          <Input type="number" step="0.01" {...form.register("maxPrice")} />
+          <Input type="number" step="0.01" {...form.register("maxPrice", { valueAsNumber: true })} />
         </div>
       </div>
       <div className="grid grid-cols-2 gap-3">
         <div>
           <Label>Öncelik</Label>
-          <Input type="number" {...form.register("priority")} />
+          <Input type="number" {...form.register("priority", { valueAsNumber: true })} />
         </div>
         <div className="flex items-center gap-2 pt-5">
           <Switch
@@ -175,6 +166,12 @@ function RuleForm({
           <Label>Aktif</Label>
         </div>
       </div>
+      <p className="text-xs text-muted-foreground">
+        {expenseType === "percentage"
+          ? "Fiyat aralığı ürünün birim satış fiyatına uygulanır."
+          : "Fiyat aralığı sipariş toplamına uygulanır. Gider sipariş başına bir kez alınır."}
+      </p>
+      {hata && <p role="alert" className="text-sm text-destructive">{hata}</p>}
       <DialogFooter>
         <Button type="submit" disabled={isPending}>
           {isPending ? "Kaydediliyor..." : "Kaydet"}
@@ -187,9 +184,10 @@ function RuleForm({
 export default function ExpenseRulesPage() {
   const [open, setOpen] = useState(false);
   const [editing, setEditing] = useState<ExpenseRule | null>(null);
+  const [deleting, setDeleting] = useState<ExpenseRule | null>(null);
   const queryClient = useQueryClient();
 
-  const { data: rules = [], isLoading } = useQuery<ExpenseRule[]>({
+  const { data: rules = [], isLoading, isError, refetch } = useQuery<ExpenseRule[]>({
     queryKey: ["expense-rules"],
     queryFn: () => fetchJson("/api/expense-rules"),
   });
@@ -207,11 +205,11 @@ export default function ExpenseRulesPage() {
       }),
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ["expense-rules"] });
-      clearPricingQueryCache(queryClient);
+      clearPricingQueryCache(queryClient, { ayarlarDokunma: true });
       toast.success("Kural eklendi");
       setOpen(false);
     },
-    onError: () => toast.error("Eklenemedi"),
+    onError: (err) => toast.error(err.message),
   });
 
   const updateMutation = useMutation({
@@ -227,10 +225,11 @@ export default function ExpenseRulesPage() {
       }),
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ["expense-rules"] });
-      clearPricingQueryCache(queryClient);
+      clearPricingQueryCache(queryClient, { ayarlarDokunma: true });
       toast.success("Güncellendi");
       setEditing(null);
     },
+    onError: (err) => toast.error(err.message),
   });
 
   const deleteMutation = useMutation({
@@ -238,9 +237,11 @@ export default function ExpenseRulesPage() {
       fetchJson(`/api/expense-rules/${id}`, { method: "DELETE" }),
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ["expense-rules"] });
-      clearPricingQueryCache(queryClient);
+      clearPricingQueryCache(queryClient, { ayarlarDokunma: true });
+      setDeleting(null);
       toast.success("Silindi");
     },
+    onError: (err) => toast.error(err.message),
   });
 
   return (
@@ -278,6 +279,13 @@ export default function ExpenseRulesPage() {
             </Card>
           ))}
         </div>
+      ) : isError ? (
+        <EmptyState
+          icon={Receipt}
+          title="Satış gider kuralları yüklenemedi"
+          description="Bağlantıyı kontrol edip tekrar deneyin."
+          action={<Button onClick={() => void refetch()} size="sm">Tekrar dene</Button>}
+        />
       ) : rules.length === 0 ? (
         <EmptyState
           icon={Receipt}
@@ -298,7 +306,7 @@ export default function ExpenseRulesPage() {
                 "animate-in fade-in slide-in-from-bottom-2 duration-500",
                 !rule.isActive && "opacity-50"
               )}
-              style={{ animationDelay: `${index * 40}ms`, animationFillMode: "both" }}
+              style={{ animationDelay: `${Math.min(index, 6) * 40}ms`, animationFillMode: "both" }}
             >
               <CardHeader className="pb-2">
                 <div className="flex items-center justify-between">
@@ -326,7 +334,7 @@ export default function ExpenseRulesPage() {
                     <Button variant="ghost" size="icon" className="h-7 w-7" title="Düzenle" onClick={() => setEditing(rule)}>
                       <Pencil className="h-3.5 w-3.5" />
                     </Button>
-                    <Button variant="ghost" size="icon" className="h-7 w-7 text-destructive" title="Sil" onClick={() => deleteMutation.mutate(rule.id)}>
+                    <Button variant="ghost" size="icon" className="h-7 w-7 text-destructive" title="Sil" onClick={() => setDeleting(rule)}>
                       <Trash2 className="h-3.5 w-3.5" />
                     </Button>
                   </div>
@@ -340,7 +348,7 @@ export default function ExpenseRulesPage() {
                       : `${rule.value} TL`}
                   </span>
                   <span>
-                    <span className="text-muted-foreground">Fiyat:</span>{" "}
+                    <span className="text-muted-foreground">{rule.type === "percentage" ? "Birim fiyat" : "Sipariş toplamı"}</span>{" "}
                     {rule.minPrice} — {rule.maxPrice === 999999 ? "∞" : rule.maxPrice} TL
                   </span>
                   {rule.categoryName && (
@@ -353,6 +361,19 @@ export default function ExpenseRulesPage() {
         </div>
       )}
 
+      <Dialog open={!!deleting} onOpenChange={(visible) => { if (!visible) setDeleting(null); }}>
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>Gider kuralı silinsin mi?</DialogTitle>
+            <DialogDescription>“{deleting?.name}” kuralı silinecek. Bu işlem geri alınamaz.</DialogDescription>
+          </DialogHeader>
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setDeleting(null)}>Vazgeç</Button>
+            <Button variant="destructive" disabled={deleteMutation.isPending}
+              onClick={() => deleting && deleteMutation.mutate(deleting.id)}>Kuralı sil</Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
       <Dialog open={open} onOpenChange={setOpen}>
         <DialogContent>
           <DialogHeader>
@@ -376,7 +397,7 @@ export default function ExpenseRulesPage() {
                 ...editing,
                 platform: (editing.platform as "trendyol" | "shopify" | "hepsiburada" | "n11") ?? "all",
                 type: editing.type === "fixed" ? "per_order" : editing.type as "percentage" | "per_order",
-                value: editing.type === "percentage" ? editing.value * 100 : editing.value,
+                value: editing.type === "percentage" ? Number((editing.value * 100).toPrecision(15)) : editing.value,
                 categoryName: editing.categoryName ?? undefined,
               }}
               onSubmit={(d) => updateMutation.mutate({ id: editing.id, data: d })}

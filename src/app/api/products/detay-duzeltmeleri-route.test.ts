@@ -106,6 +106,107 @@ describe("maliyeti tüm varyantlara uygula", () => {
   });
 });
 
+describe("maliyet ve toplu düzenleme tutarlılığı", () => {
+  const apply = (body: unknown) =>
+    applyToVariants(istek("http://localhost/api/products/v1/apply-cost-to-variants", body), ctx("v1"));
+  const bulk = async (body: unknown) => {
+    const { POST } = await import("./bulk-update/route");
+    return POST(istek("http://localhost/api/products/bulk-update", body));
+  };
+
+  it("grup maliyeti için boş veri, geçersiz desi ve %100 üstü fire yazılmaz", async () => {
+    const before = await db.productCost.findMany({ orderBy: { productId: "asc" } });
+    for (const body of [{}, { cost: {} }, { cost: { costMode: "manual", manualCost: 2 }, desi: -1 },
+      { cost: { costMode: "detailed", wasteRate: 1.1 } },
+      { cost: { costMode: "detailed", productId: "v0", filamentWeight: 12 } }]) {
+      expect((await apply(body)).status).toBe(400);
+    }
+    expect(await db.productCost.findMany({ orderBy: { productId: "asc" } })).toEqual(before);
+  });
+
+  it("onaylandıktan sonra grup değişirse yeni üyeye yazmaz", async () => {
+    const before = await db.productCost.findUnique({ where: { productId: "v2" } });
+    const r = await apply({ cost: { costMode: "manual", manualCost: 70 }, memberIds: ["v0", "v1"] });
+    expect(r.status).toBe(409);
+    expect(await db.productCost.findUnique({ where: { productId: "v2" } })).toEqual(before);
+  });
+
+  it("onaylı grupta ayrıntılı maliyeti uygular, kısmi kayıtta mevcut gramajı hesaba katar", async () => {
+    await db.filamentType.create({ data: { id: "pla", name: "PLA-Test", costPerGram: 2 } });
+    const result = await apply({
+      cost: { costMode: "detailed", filamentTypeId: "pla", filamentWeight: 25,
+        ekFilamentler: [{ filamentTypeId: "pla", gram: 5 }], printTimeHours: 0, wasteRate: 0,
+        packagingOptionId: null, nylonLevel: "none", tapeUsed: false },
+      desi: 0, memberIds: ["v2", "v1", "v0"],
+    });
+    expect(result.status).toBe(200);
+    expect((await result.json()).ids.sort()).toEqual(["v0", "v1", "v2"]);
+    const patch = await patchProduct(istek("http://localhost/api/products/v1", {
+      cost: { costMode: "detailed", wasteRate: 0.1 },
+    }), ctx("v1"));
+    expect(patch.ok).toBe(true);
+    expect(await db.productCost.findUnique({ where: { productId: "v1" } })).toMatchObject({
+      filamentWeight: 25, materialCost: 60, wasteRate: 0.1,
+    });
+  });
+
+  it("maliyet yazılamadığında ürün ve fiyat geçmişi de geri alınır", async () => {
+    await db.product.create({ data: {
+      id: "atomic", barcode: "bc-atomic", sku: "a", name: "A", categoryName: "Dekor", currentSalePrice: 20, desi: 2,
+    } });
+    await db.$executeRawUnsafe(`CREATE TRIGGER fail_cost BEFORE INSERT ON "ProductCost"
+      WHEN NEW."productId" = 'atomic' BEGIN SELECT RAISE(ABORT, 'test-cost'); END`);
+    try {
+      const r = await patchProduct(istek("http://localhost/api/products/atomic", {
+        desi: 4, currentSalePrice: 40, cost: { costMode: "manual", manualCost: 15 },
+      }), ctx("atomic"));
+      expect(r.ok).toBe(false);
+      expect(await db.product.findUnique({ where: { id: "atomic" } })).toMatchObject({ desi: 2, currentSalePrice: 20 });
+      expect(await db.priceHistory.count({ where: { productId: "atomic" } })).toBe(0);
+    } finally {
+      await db.$executeRawUnsafe("DROP TRIGGER fail_cost");
+    }
+  });
+
+  it("yerel yazımda ortak ve karışık eski alanlar aynı işlemde karşılaştırılır", async () => {
+    const ids = ["kisa-z", "kisa-a"];
+    await db.product.createMany({ data: ids.map((id, i) => ({
+      id, barcode: id, name: id, sku: id, categoryName: "Önce", currentSalePrice: 10,
+      desi: i === 0 ? null : 0, madeToOrder: false,
+    })) });
+    const degisim = { ids, desi: 2, madeToOrder: true, categoryName: "Kısa istek" };
+    const expected = { desi: [null, 0], madeToOrder: false, categoryName: "Önce" };
+    expect((await bulk({ ...degisim, expected: { ...expected, desi: [0, null] } })).status).toBe(409);
+    expect(await db.product.count({ where: { id: { in: ids }, madeToOrder: true } })).toBe(0);
+    expect(await (await bulk({ ...degisim, expected })).json()).toEqual({ updated: 2 });
+    expect(await db.product.count({ where: {
+      id: { in: ids }, madeToOrder: true, desi: 2, categoryName: "Kısa istek",
+    } })).toBe(2);
+  });
+
+  it("ikinci dilim yazılamazsa ilk 400 ürünün değişikliği de geri alınır", async () => {
+    const ids = Array.from({ length: 401 }, (_, i) => "bulk" + i);
+    await db.product.createMany({ data: ids.map(id => ({
+      id, barcode: "bc-" + id, name: id, sku: id, categoryName: "Önce", currentSalePrice: 10,
+    })) });
+    await db.$executeRawUnsafe(`CREATE TRIGGER fail_chunk BEFORE UPDATE ON "Product"
+      WHEN NEW."id" = 'bulk400' BEGIN SELECT RAISE(ABORT, 'test-chunk'); END`);
+    try {
+      expect((await bulk({ ids, categoryName: "Sonra" })).ok).toBe(false);
+      expect(await db.product.count({ where: { categoryName: "Sonra" } })).toBe(0);
+    } finally {
+      await db.$executeRawUnsafe("DROP TRIGGER fail_chunk");
+    }
+  });
+
+  it("yinelenen ve silinmiş kimlikleri saymaz, 0 desiyi korur", async () => {
+    const r = await bulk({ ids: ["v1", "v1", "yok", "v2"], desi: 0 });
+    expect(r.status).toBe(200);
+    expect(await r.json()).toMatchObject({ updated: 2 });
+    expect(await db.product.count({ where: { id: { in: ["v1", "v2"] }, desi: 0 } })).toBe(2);
+  });
+});
+
 describe("satış geçmişi", () => {
   it("manuel siparişteki bu ürünün adetlerini sayar, başka ürünü saymaz, iptali saymaz", async () => {
     const ortak = {

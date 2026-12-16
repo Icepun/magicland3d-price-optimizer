@@ -4,7 +4,9 @@ import {
   backupsTotalBytes,
   getLastBackupAt,
   isBackupEnabled,
+  KEEP_FILES,
   listBackups,
+  maxTotalBytes,
   runBackupNow,
 } from "@/lib/backup-job";
 
@@ -16,9 +18,10 @@ export async function GET() {
     const backups = listBackups();
     return NextResponse.json({
       enabled: isBackupEnabled(),
-      lastBackupAt: await getLastBackupAt(),
-      keep: 30,
-      totalBytes: backupsTotalBytes(),
+      lastBackupAt: getLastBackupAt(backups),
+      keep: KEEP_FILES,
+      maxBytes: maxTotalBytes(),
+      totalBytes: backupsTotalBytes(backups),
       backups,
     });
   } catch (e) {

@@ -27,6 +27,11 @@ const Schema = z.object({
   isActive: z.boolean().optional(),
 });
 
+const kuralDegisti = () => NextResponse.json(
+  { error: "Komisyon dönemi değişmiş. Listeyi yenileyip geçerli kuralı düzenle." },
+  { status: 409 }
+);
+
 const bulunamadi = () => NextResponse.json({ error: "Kural bulunamadı — silinmiş olabilir" }, { status: 404 });
 
 /** Bu ayın kayıtlı kârları da değişikliği görsün (Panel/Raporlar ↔ Siparişler aynı rakam). */
@@ -51,6 +56,13 @@ export async function PATCH(
     await ensureRuntimeSchema();
     const { id } = await params;
     const { isActive, ...data } = Schema.parse(await req.json());
+    const hasChanges = Object.keys(data).length > 0;
+    if (isActive === undefined && !hasChanges) {
+      return NextResponse.json({ error: "Düzenlenecek alan gerekli." }, { status: 400 });
+    }
+    if (isActive !== undefined && hasChanges) {
+      return NextResponse.json({ error: "Kural düzenleme ve açma/kapatma ayrı yapılmalı." }, { status: 400 });
+    }
     const eski = await prisma.commissionRule.findUnique({ where: { id } });
     if (!eski) return bulunamadi();
     // Yalnız biri değişse de aralık geçerli kalmalı (yalnız değişen alanlar gönderiliyor).
@@ -62,28 +74,31 @@ export async function PATCH(
     const degisiklik = data.categoryName !== undefined ? { ...data, categoryName: data.categoryName || null } : data;
 
     // Aç/kapa.
-    if (isActive === false && Object.keys(data).length === 0) {
+    if (isActive === false) {
       const plan = komisyonKuraliSilmePlani(eski, an);
       if (plan.tur === "sil") await prisma.commissionRule.delete({ where: { id } });
       else await prisma.commissionRule.update({ where: { id }, data: { validTo: plan.validTo } });
       buAyiTazele([eskiPlatform], an);
       return NextResponse.json({ ok: true, silindi: plan.tur === "sil" });
     }
-    if (isActive === true && Object.keys(data).length === 0) {
+    if (isActive === true) {
       if (kuralYururlukte(eski, an)) return NextResponse.json(eski);
       const rule = await prisma.commissionRule.create({ data: komisyonKuraliYenidenAcmaPlani(eski, an) });
       buAyiTazele([eskiPlatform], an);
       return NextResponse.json(rule);
     }
 
+    // Eski formun tekrar gönderilmesi geçmişteki oranı değiştirmemeli.
+    if (!kuralYururlukte(eski, an)) return kuralDegisti();
+    const where = { id, isActive: true, validTo: eski.validTo };
     const plan = komisyonKuraliGuncellemePlani(eski, degisiklik, an);
     let rule;
     if (plan.tur === "yerinde") {
-      rule = await prisma.commissionRule.update({ where: { id }, data: plan.veri });
+      rule = await prisma.commissionRule.update({ where, data: plan.veri });
     } else {
       // Tek parça: eski dönem kapanır + yeni dönem açılır (biri düşerse ikisi de yazılmaz).
       const [, yeni] = await prisma.$transaction([
-        prisma.commissionRule.update({ where: { id }, data: { validTo: plan.kapat.validTo } }),
+        prisma.commissionRule.update({ where, data: { validTo: plan.kapat.validTo } }),
         prisma.commissionRule.create({ data: plan.yeni }),
       ]);
       rule = yeni;
@@ -91,6 +106,11 @@ export async function PATCH(
     buAyiTazele([eskiPlatform, komisyonKuraliPlatformu(rule)], an);
     return NextResponse.json(rule);
   } catch (error) {
+    const code = (error as { code?: string })?.code;
+    if (code === "P2025") return kuralDegisti();
+    if (code === "P2002") {
+      return NextResponse.json({ error: "Bu kural bu ay zaten yeniden açılmış. Listeyi yenile." }, { status: 409 });
+    }
     return jsonError(error, 400);
   }
 }

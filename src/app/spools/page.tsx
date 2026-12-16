@@ -28,7 +28,7 @@ import {
   alisverisListesi, bolumlere, filamentStokDurumu, filtrele,
   type RenkCip, type StokFiltre,
 } from "./spools-view";
-import { pencereGizliMi } from "@/lib/pencere-gorunur";
+import { usePageHidden } from "@/lib/client-state";
 
 /**
  * FİLAMENT — KAPALI MAKARA STOĞU.
@@ -62,7 +62,7 @@ const BIRINCIL = "h-9 gap-2 rounded-xl border-0 bg-gradient-to-br from-[#8B6CFF]
 /** "Ne kadar yeter" kutusunun üzerine gelince görünen kısa açıklama. */
 function tuketimAciklamasi(t: FilamentTuketimi): string {
   return [
-    `Son ${t.olculenGun} günde ~${formatNumber(t.toplamGram / 1000, 1)} kg filament kullanıldı`,
+    `Son ${t.olculenGun} günün satışlarına göre tahmini tüketim ~${formatNumber(t.toplamGram / 1000, 1)} kg`,
     `günde ~${formatNumber(t.gunlukGram, 0)} g`,
     `elde ~${formatNumber(t.stokGram / 1000, 1)} kg`,
     t.gramsizAdet > 0 ? `${formatNumber(t.gramsizAdet, 0)} satışta gramaj girilmemiş` : null,
@@ -104,34 +104,55 @@ function emptiedGroup(group: FilamentGroup): FilamentGroup {
   };
 }
 
+function stokYenile(qc: ReturnType<typeof useQueryClient>) {
+  // Gün tahmini zaten güncel makara listesinden türetiliyor. Satışları tekrar tarama.
+  for (const key of ["spools", "panel-bugun", "planner-queue", "notifications"]) {
+    void qc.invalidateQueries({ queryKey: [key] });
+  }
+}
+
 export default function SpoolsPage() {
   const qc = useQueryClient();
+  const gizli = usePageHidden();
 
   const { data, isLoading, isError, isFetching, refetch } = useQuery<Spool[]>({
     queryKey: ["spools"],
-    queryFn: () => fetchJson("/api/spools"),
+    queryFn: ({ signal }) => fetchJson("/api/spools", { signal }),
     // Telefondan eklenen/silinen makara da görünsün: girişte tazele, açıkken dakikada bir yokla
     // (pencere gizliyken yoklama durur). Eskiden sayfa açık kaldıkça eski sayıları gösteriyordu.
     staleTime: 60_000,
-    refetchOnMount: true,
-    refetchInterval: () => (pencereGizliMi() ? false : 60_000),
+    refetchOnMount: "always",
+    refetchInterval: gizli ? false : 60_000,
   });
-  const { data: settings } = useQuery<Record<string, string>>({
+  const { data: settings, isFetching: ayarYukleniyor, isError: ayarHatasi } = useQuery<Record<string, string>>({
     queryKey: ["app-settings"],
     queryFn: () => fetchJson("/api/settings"),
     staleTime: 5 * 60_000,
   });
   // Satış hızından "elimdeki filament kaç gün yeter" (renk bazında veri yok; bkz. filament-tuketim).
-  // AYRI anahtar: ["spools"] düşünce (her makara yazmasında) bu satış taraması yeniden koşmasın.
-  const { data: tuketim, isError: tuketimHatasi } = useQuery<FilamentTuketimi>({
+  const { data: tahmin, isError: tuketimHatasi, isFetching: tahminYukleniyor } = useQuery<FilamentTuketimi>({
     queryKey: ["spools-tuketim"],
-    queryFn: () => fetchJson("/api/spools/tuketim"),
-    staleTime: 10 * 60_000,
+    queryFn: ({ client, queryKey, signal }) =>
+      fetchJson(client.getQueryState(queryKey)?.isInvalidated ? "/api/spools/tuketim?fresh=1" : "/api/spools/tuketim", { signal }),
+    staleTime: 2 * 60_000,
+    refetchInterval: gizli ? false : 5 * 60_000,
   });
   /** Veri hiç gelmediyse ekran "her şey bitti" DEMEZ — hata + Tekrar dene gösterir. */
   const veriYok = isError && !data;
+  const yenileniyor = isFetching || tahminYukleniyor || ayarYukleniyor;
+  const yenile = () => {
+    void refetch();
+    void qc.invalidateQueries({ queryKey: ["spools-tuketim"] });
+    void qc.invalidateQueries({ queryKey: ["app-settings"] });
+  };
 
   const spools = useMemo(() => (Array.isArray(data) ? data : []), [data]);
+  const tuketim = useMemo(() => {
+    if (!tahmin || !data) return null;
+    const stokGram = spools.reduce((sum, s) => sum + Math.max(0, s.remainingGrams), 0);
+    const kacGun = tahmin.hazir && tahmin.gunlukGram > 0 ? stokGram / tahmin.gunlukGram : null;
+    return { ...tahmin, stokGram, kacGun };
+  }, [tahmin, data, spools]);
   const [search, setSearch] = useState("");
   const [filtre, setFiltre] = useState<StokFiltre>("hepsi");
 
@@ -145,10 +166,17 @@ export default function SpoolsPage() {
   const mutedGroups = ayar.mutedGroups;
   const ciplerHam = useMemo(() => (veriYok ? [] : durum.cipler), [veriYok, durum]);
   const ozet = durum.ozet;
-  const bolumler = useMemo(
-    () => bolumlere(filtrele(ciplerHam, filtre, search)),
-    [ciplerHam, filtre, search]
-  );
+  // Özet sahip olunan renkleri sayar. Filtrede hiç alınmamış veya izlenen renkler
+  // de görünür. Rozetler, arama metni dahil tam olarak açılacak listeyi saysın.
+  const renkListeleri = useMemo(() => {
+    const hepsi = search.trim() ? filtrele(ciplerHam, "hepsi", search) : ciplerHam;
+    return {
+      hepsi,
+      azalan: filtrele(hepsi, "azalan", ""),
+      biten: filtrele(hepsi, "biten", ""),
+    };
+  }, [ciplerHam, search]);
+  const bolumler = useMemo(() => bolumlere(renkListeleri[filtre]), [renkListeleri, filtre]);
   const bos = isLoading || veriYok;
 
   const [adding, setAdding] = useState<Partial<AddPrefill> | null>(null);
@@ -218,8 +246,7 @@ export default function SpoolsPage() {
       toast.success("Makara silindi");
     },
     onSettled: () => {
-      void qc.invalidateQueries({ queryKey: ["spools"] });
-      void qc.invalidateQueries({ queryKey: ["spools-tuketim"] }); // elde kalan gram değişti
+      stokYenile(qc);
     },
   });
 
@@ -252,7 +279,11 @@ export default function SpoolsPage() {
           </span>
           <div className="min-w-0">
             <h1 className="text-2xl font-semibold tracking-tight">Filament</h1>
-            <p className="text-xs text-muted-foreground">Stoktaki kapalı makaralar — azalanı görüp sipariş ver.</p>
+            <p className="text-xs text-muted-foreground">
+              {isError || tuketimHatasi || ayarHatasi
+                ? "Bazı bilgiler güncellenemedi. Son kayıtlar eski olabilir."
+                : "Stoktaki kapalı makaralar — azalanı görüp sipariş ver."}
+            </p>
           </div>
         </div>
         <div className="flex items-center gap-2">
@@ -260,6 +291,10 @@ export default function SpoolsPage() {
             value={threshold}
             onChange={(v) => saveSetting.mutate({ [KEY_THRESHOLD]: String(v) })}
           />
+          <Button size="icon" variant="outline" className="size-9 rounded-xl" disabled={yenileniyor} onClick={yenile}
+            title="Filament stoklarını ve tahmini yenile" aria-label="Filament stoklarını ve tahmini yenile">
+            <RefreshCw className={cn("size-4", yenileniyor && "animate-spin")} />
+          </Button>
           <Button size="sm" className={BIRINCIL} onClick={() => setAdding({})}>
             <Plus className="h-4 w-4" /> Makara Ekle
           </Button>
@@ -328,9 +363,9 @@ export default function SpoolsPage() {
         <div className="flex items-center gap-1.5">
           {/* Eşiği 0 yapma numarasının yerine GERÇEK filtre: "sadece bitenler" eşiği bozmadan görülür. */}
           {([
-            ["hepsi", "Hepsi", ozet.renk],
-            ["azalan", "Azalan", ozet.azalan],
-            ["biten", "Biten", ozet.biten],
+            ["hepsi", "Hepsi", renkListeleri.hepsi.length],
+            ["azalan", "Azalan ve biten", renkListeleri.azalan.length],
+            ["biten", "Biten", renkListeleri.biten.length],
           ] as Array<[StokFiltre, string, number]>).map(([k, l, n]) => (
             <FilterChip key={k} active={filtre === k} onClick={() => setFiltre(k)}>
               {l}
@@ -358,8 +393,8 @@ export default function SpoolsPage() {
           <AlertTriangle className="h-8 w-8 text-rose-300/80" />
           <p className="font-medium">Makaralar yüklenemedi</p>
           <p className="text-sm text-muted-foreground">Bağlantını kontrol edip tekrar dene.</p>
-          <Button variant="outline" size="sm" className="gap-1.5 rounded-xl" disabled={isFetching} onClick={() => void refetch()}>
-            <RefreshCw className={cn("h-3.5 w-3.5", isFetching && "animate-spin")} /> Tekrar dene
+          <Button variant="outline" size="sm" className="gap-1.5 rounded-xl" disabled={yenileniyor} onClick={yenile}>
+            <RefreshCw className={cn("h-3.5 w-3.5", yenileniyor && "animate-spin")} /> Tekrar dene
           </Button>
         </div>
       ) : (
@@ -657,8 +692,7 @@ function AddSpoolDialog({ prefill, onClose }: { prefill: Partial<AddPrefill>; on
         }),
       }),
     onSuccess: (res: { count: number }) => {
-      qc.invalidateQueries({ queryKey: ["spools"] });
-      qc.invalidateQueries({ queryKey: ["spools-tuketim"] });
+      stokYenile(qc);
       toast.success(`${formatNumber(res.count, 0)} makara eklendi`);
       if (keepOpenRef.current) {
         keepOpenRef.current = false;
@@ -671,6 +705,7 @@ function AddSpoolDialog({ prefill, onClose }: { prefill: Partial<AddPrefill>; on
     },
     onError: (e: Error) => {
       keepOpenRef.current = false;
+      stokYenile(qc);
       toast.error(e.message);
     },
   });
@@ -1057,16 +1092,20 @@ function EditSpoolDialog({ spool, onClose }: { spool: Spool; onClose: () => void
           colorHex,
           totalGrams: toplamG,
           remainingGrams: kalanG,
+          expectedRemainingGrams: spool.remainingGrams,
+          expectedTotalGrams: spool.totalGrams,
           spoolCost: fiyat,
         }),
       }),
     onSuccess: () => {
-      qc.invalidateQueries({ queryKey: ["spools"] });
-      qc.invalidateQueries({ queryKey: ["spools-tuketim"] });
+      stokYenile(qc);
       toast.success("Makara güncellendi");
       onClose();
     },
-    onError: (e: Error) => toast.error(e.message),
+    onError: (e: Error) => {
+      void qc.invalidateQueries({ queryKey: ["spools"] });
+      toast.error(e.message);
+    },
   });
 
   return (

@@ -10,9 +10,13 @@ export type ListeSatiri<T> =
   | { tur: "gun"; anahtar: string; etiket: string; adet: number }
   | { tur: "siparis"; siparis: T };
 
-function gunAnahtari(ms: number): string {
-  // en-CA → YYYY-MM-DD
-  return new Intl.DateTimeFormat("en-CA", { timeZone: TZ, year: "numeric", month: "2-digit", day: "2-digit" }).format(ms);
+const gunTakvimi = new Intl.DateTimeFormat("sv-SE", {
+  timeZone: TZ, year: "numeric", month: "2-digit", day: "2-digit",
+});
+const gunAdi = new Intl.DateTimeFormat("tr-TR", { timeZone: "UTC", day: "numeric", month: "long", weekday: "long" });
+
+export function gunAnahtari(ms: number): string {
+  return gunTakvimi.format(ms);
 }
 
 export function gunEtiketi(anahtar: string, nowMs: number): string {
@@ -21,9 +25,7 @@ export function gunEtiketi(anahtar: string, nowMs: number): string {
   if (anahtar === bugun) return "Bugün";
   if (anahtar === dun) return "Dün";
   const [y, m, d] = anahtar.split("-").map(Number);
-  return new Intl.DateTimeFormat("tr-TR", { timeZone: "UTC", day: "numeric", month: "long", weekday: "long" }).format(
-    Date.UTC(y, m - 1, d, 12)
-  );
+  return gunAdi.format(Date.UTC(y, m - 1, d, 12));
 }
 
 export function gunlereBol<T extends { date?: string | null }>(siparisler: readonly T[], nowMs: number): ListeSatiri<T>[] {

@@ -46,7 +46,8 @@ describe("mobil reklam payı — masaüstüyle aynı kârı üretmeli", () => {
   });
 
   it("Fiyat Lab simulatePrice'a adRate geçiyor", () => {
-    const src = oku("mobile/src/lib/price-lab.ts");
+    expect(oku("mobile/src/lib/price-lab.ts")).toContain("computeResolvedPriceLab(");
+    const src = oku("mobile/src/core/client-pricing.ts");
     const { toplam, adRateli } = simulatePriceCagrilari(src);
     expect(toplam).toBeGreaterThan(0);
     expect(adRateli).toBe(toplam);

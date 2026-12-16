@@ -4,6 +4,7 @@ import { prisma } from "@/lib/prisma";
 import { getUserDataDir } from "@/lib/storage";
 import { pushToAllDevices } from "@/lib/push-notify";
 import { toDbDate } from "@/lib/sqlite-date";
+import type { PrintTrace } from "@/core/printers/print-start";
 
 /**
  * BASKI GÖNDERİMİNİN KARA KUTUSU — "baskıyı başlattım, gidip baktım, başlamamış, ekranda da bir
@@ -77,8 +78,8 @@ export function kisaSebep(mesaj: string): string {
 }
 
 /** "Baskı başlamadı" — kalıcı bildirim + telefona push (tür: baskı sorunu). */
-export async function baskiBaslamadiBildir(printerName: string, label: string, sebep: string): Promise<void> {
-  const title = "Baskı başlamadı ⚠️";
+export async function baskiBaslamadiBildir(printerName: string, label: string, sebep: string, belirsiz = false): Promise<void> {
+  const title = belirsiz ? "Baskı başlangıcını kontrol et ⚠️" : "Baskı başlamadı ⚠️";
   const body = `${printerName} — ${label} · ${kisaSebep(sebep)}`;
   try {
     await prisma.$executeRawUnsafe(
@@ -95,7 +96,7 @@ export async function baskiBaslamadiBildir(printerName: string, label: string, s
   await pushToAllDevices(title, body, { tur: "baski-sorun" }).catch(() => {});
 }
 
-export type AktarimSonucu = { ok: true } | { ok: false; sebep: string };
+export type AktarimSonucu = { ok: true } | { ok: false; sebep: string; belirsiz?: boolean };
 
 /**
  * Gönderim başladı. Dönen fonksiyon sonuçla BİR KEZ çağrılır (sonraki çağrılar yok sayılır).
@@ -106,6 +107,7 @@ export function baskiAktarimiBaslat(bilgi: {
   printerName: string;
   label: string;
   fileId: string;
+  trace?: PrintTrace;
 }): (sonuc: AktarimSonucu) => Promise<void> {
   const basla = Date.now();
   baskiGunlugu({ olay: "basladi", yazici: bilgi.printerName, dosya: bilgi.label, fileId: bilgi.fileId });
@@ -131,9 +133,10 @@ export function baskiAktarimiBaslat(bilgi: {
       yazici: bilgi.printerName,
       dosya: bilgi.label,
       sureSn: Math.round((Date.now() - basla) / 1000),
-      ...(sonuc.ok ? {} : { sebep: sonuc.sebep }),
+      ...bilgi.trace?.result(),
+      ...(sonuc.ok ? {} : { sebep: sonuc.sebep, belirsiz: !!sonuc.belirsiz }),
     });
-    if (!sonuc.ok) await baskiBaslamadiBildir(bilgi.printerName, bilgi.label, sonuc.sebep);
+    if (!sonuc.ok) await baskiBaslamadiBildir(bilgi.printerName, bilgi.label, sonuc.sebep, sonuc.belirsiz);
   };
 }
 
@@ -149,7 +152,7 @@ export async function yarimKalanAktarimlariBildir(): Promise<number> {
   yarimYaz(kayitlar);
   for (const [, k] of eskiler) {
     baskiGunlugu({ olay: "yarida-kaldi", yazici: k.printerName, dosya: k.label });
-    await baskiBaslamadiBildir(k.printerName, k.label, "Uygulama kapandığı için gönderim yarıda kaldı — tekrar başlat.");
+    await baskiBaslamadiBildir(k.printerName, k.label, "Uygulama kapanınca durum takibi yarıda kaldı. Tekrar göndermeden önce yazıcıyı kontrol et.", true);
   }
   return eskiler.length;
 }

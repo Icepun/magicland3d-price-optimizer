@@ -39,6 +39,36 @@ function makeGcode(layers: number, pointsPerLayer: number, opts?: { tools?: bool
   return out.join("\n") + "\n";
 }
 
+describe("akış sınırlarında G-code", () => {
+  it("tek baytlık parçalar ve tekrar kullanılan tampon aynı ikili paketi verir", () => {
+    const metin = "M83\r\nEXCLUDE_OBJECT_START NAME=sağ_far\r\n" +
+      makeGcode(3, 40, { tools: true }).trimEnd().replaceAll("\n", "\r\n");
+    const veri = Buffer.from(metin);
+    const beklenen = new Uint8Array(encodeVizPack(scanGcodeText(metin)));
+    for (const boy of [1, 2, 7, 28, 700, 4096]) {
+      const sc = new GcodeScanner();
+      const tampon = Buffer.alloc(boy);
+      for (let a = 0; a < veri.length; a += boy) {
+        const n = veri.copy(tampon, 0, a, a + boy);
+        sc.push(tampon.subarray(0, n));
+        tampon.fill(0);
+      }
+      expect(new Uint8Array(encodeVizPack(sc.finish()))).toEqual(beklenen);
+    }
+  });
+
+  it("8 MiB'ı geçen satırın devamını yeni komut sanmaz", () => {
+    const sc = new GcodeScanner();
+    const parca = new Uint8Array(64 * 1024).fill(65);
+    for (let i = 0; i < 129; i++) sc.push(parca);
+    sc.push(Buffer.from("T6\nM83\nG1 X1 Y1 E0.1\nG1 X2 Y2 E0.1"));
+    const p = sc.finish();
+    expect(p.toolCount).toBe(1);
+    expect(p.scannedSegments).toBe(2);
+    expect(p.pathByteStart[0]).toBe(129 * parca.length + 7);
+  });
+});
+
 describe("gcode tarayıcı — sessiz kesme yok", () => {
   it("bütçe dolsa bile SON katman pakete girer (eski 900k tavanı modeli ortadan kesiyordu)", () => {
     const layers = 200;

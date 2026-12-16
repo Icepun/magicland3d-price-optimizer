@@ -1,4 +1,3 @@
-/* eslint-disable @typescript-eslint/no-explicit-any */
 /**
  * "Ürüne bağla" önizlemesi — eşleşmeyen kalem geçmişinin TAMAMI indirilmez (denetim, 23 Kas 2026):
  * önce yalnız farklı adlar okunur, eşleşme normalize kuralıyla JS'te yapılır, sonra yalnız uyan

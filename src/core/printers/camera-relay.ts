@@ -208,21 +208,25 @@ async function moonrakerKameraTuru(cfg: Cfg): Promise<"snapmaker" | "genel" | "y
   let tur: "snapmaker" | "genel" | "yok" = "yok";
   if (await snapmakerKameraVar(cfg.host, cfg.port)) {
     tur = "snapmaker";
+  } else if (aktarimSuruyor(cfg.host)) {
+    return "yok"; // Yüklemede ikinci sorgu yok, geçici sonucu da saklama.
   } else if (await anlikKareAl(cfg.host, cfg.port)) {
     tur = "genel";
   }
-  turTespiti.set(k, { at: Date.now(), tur });
+  if (!aktarimSuruyor(cfg.host)) turTespiti.set(k, { at: Date.now(), tur });
   return tur;
 }
 
 /** Standart Moonraker/crowsnest anlık görüntüsü — tek kare, JPEG değilse null. */
-async function anlikKareAl(host: string, port: number): Promise<Buffer | null> {
+async function anlikKareAl(host: string, port: number, signal?: AbortSignal): Promise<Buffer | null> {
   const ctrl = new AbortController();
   const zaman = setTimeout(() => ctrl.abort(), 3000);
   try {
-    const r = await fetch(`${moonrakerBase(host, port)}/webcam/?action=snapshot`, { signal: ctrl.signal });
+    const r = await fetch(`${moonrakerBase(host, port)}/webcam/?action=snapshot`, {
+      signal: signal ? AbortSignal.any([signal, ctrl.signal]) : ctrl.signal,
+    });
     if (!r.ok || !(r.headers.get("content-type") || "").startsWith("image/")) {
-      try { await r.arrayBuffer(); } catch { /* gövdeyi tüket */ }
+      await r.body?.cancel();
       return null;
     }
     const b = Buffer.from(await r.arrayBuffer());
@@ -243,9 +247,10 @@ function genelKameraKaynagi(host: string, port: number): KameraKaynagi {
     let kapandi = false;
     let zamanlayici: ReturnType<typeof setTimeout> | null = null;
     let ardisikBos = 0;
+    const kapatma = new AbortController();
     const cek = async () => {
       if (kapandi) return;
-      const kare = await anlikKareAl(host, port);
+      const kare = await anlikKareAl(host, port, kapatma.signal);
       if (kapandi) return;
       if (kare) {
         ardisikBos = 0;
@@ -255,12 +260,13 @@ function genelKameraKaynagi(host: string, port: number): KameraKaynagi {
         onHata("Kameradan görüntü gelmiyor.");
         return;
       }
-      zamanlayici = setTimeout(() => void cek(), KARE_ARALIK_MS);
+      if (!kapandi) zamanlayici = setTimeout(() => void cek(), KARE_ARALIK_MS);
     };
     void cek();
     return {
       durdur: () => {
         kapandi = true;
+        kapatma.abort();
         if (zamanlayici) clearTimeout(zamanlayici);
       },
     };
@@ -286,16 +292,17 @@ async function oturumBaslat(yaziciId: string): Promise<void> {
     await hataYaz(yaziciId, "Yazıcı bulunamadı ya da devre dışı.");
     return;
   }
-  if (aktarimSuruyor(cfg.host)) {
-    await hataYaz(yaziciId, AKTARIM_SURUYOR_MESAJI, AKTARIM_BEKLEME_MS);
-    return;
-  }
+  const aktarimiBekle = () => hataYaz(yaziciId, AKTARIM_SURUYOR_MESAJI, AKTARIM_BEKLEME_MS);
+  if (aktarimSuruyor(cfg.host)) return aktarimiBekle();
   const r2 = await getR2Config().catch(() => null);
   if (!r2) {
     await hataYaz(yaziciId, "Kamerayı telefona taşımak için bulut depolama (R2) gerekli — masaüstünde Ayarlar'dan kurulur.");
     return;
   }
+  // Bulut erişimi, kamera araması veya sahiplik sorgusu sürerken yükleme başlayabilir.
+  if (aktarimSuruyor(cfg.host)) return aktarimiBekle();
   const kaynak = await kaynakSec(cfg);
+  if (aktarimSuruyor(cfg.host)) return aktarimiBekle();
   if ("hata" in kaynak) {
     await hataYaz(yaziciId, kaynak.hata);
     return;
@@ -306,6 +313,7 @@ async function oturumBaslat(yaziciId: string): Promise<void> {
     .$executeRawUnsafe(kameraSahiplenSql(), SAHIP, simdi, yaziciId, simdi - KAMERA_SAHIP_BAYAT_MS)
     .catch(() => 0);
   if (alindi !== 1 || oturumlar.has(yaziciId)) return;
+  if (aktarimSuruyor(cfg.host)) return aktarimiBekle();
 
   bekleme.delete(yaziciId);
   const o: Oturum = {
@@ -347,9 +355,15 @@ async function gonder(o: Oturum): Promise<void> {
     }
     const an = Date.now();
     const anahtar = kareAnahtari(o.yaziciId, an);
-    await putObjectBytes(anahtar, new Uint8Array(kare), "image/jpeg", o.r2);
+    await putObjectBytes(anahtar, kare, "image/jpeg", o.r2);
+    // Telefon yükleme sırasında ayrıldıysa bu kare kapanıştaki listede yoktu.
+    if (o.bitti) {
+      await deleteObject(anahtar, o.r2).catch(() => {});
+      return;
+    }
     o.anahtarlar.push(anahtar);
     const adres = await presignGetUrl(anahtar, o.r2, ADRES_OMRU_SN);
+    if (o.bitti) return;
     const yazildi = await remotePrisma.$executeRawUnsafe(
       kameraKareYazSql(), adres, an, Date.now(), o.yaziciId, SAHIP,
     );
@@ -376,6 +390,7 @@ async function oturumuBitir(o: Oturum, hata: string | null, beklemeMs = HATA_BEK
   if (o.bitti) return;
   o.bitti = true;
   if (oturumlar.get(o.yaziciId) === o) oturumlar.delete(o.yaziciId);
+  o.bekleyen = null;
   if (o.zamanlayici) clearTimeout(o.zamanlayici);
   try {
     o.birak?.();

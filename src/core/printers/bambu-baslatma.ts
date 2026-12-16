@@ -12,11 +12,16 @@
  * (aynı `print_error`) yeni işin reddi sayılmaz.
  */
 
+import { UnconfirmedPrintStart } from "./print-start";
+import type { BambuStatus } from "./bambu";
+
 export interface BaslatmaOncesi {
   /** Baskı komutu gönderilmeden hemen önceki `gcode_state`. */
   gcodeState: string | null;
   /** Aynı andaki `print_error` (0/null = yok). */
   printError: number | null;
+  /** MQTT yazma sonucu belirsizse de aynı komut yeniden gönderilmez. */
+  yayinBelirsiz?: boolean;
 }
 
 export interface BaslatmaRaporu {
@@ -77,4 +82,49 @@ export function gercektenBasladiMi(s: { gcodeState: string | null; bedTarget: nu
   const d = (s.gcodeState ?? "").toUpperCase();
   if (d === "RUNNING") return true;
   return s.bedTarget > 0 || s.nozzleTarget >= 150;
+}
+
+/** Dosya adındaki içerik imzası korunur. Ürün adının benzemesi yeterli değil. */
+export function bambuIsEslesiyor(filename: string | null, stem: string) {
+  const ad = filename?.split(/[\\/]/).pop();
+  return !!stem && !!ad && (ad === stem || ad.replace(/\.(3mf|gcode|gco|g)$/i, "") === stem);
+}
+
+/** Yazıcının işi açması ve gerçekten hazırlığa başlaması aynı döngüde izlenir.
+ * Bu işlev yalnız rapor okur, komut gönderemez. */
+export async function bambuBaslangicTeyidi(
+  onceki: BaslatmaOncesi, stem: string,
+  oku: () => Promise<BambuStatus>, bekle: (sonRapor: number, tavanMs: number) => Promise<number>,
+) {
+  let sonRapor = Date.now();
+  let son = sonRapor + 25_000;
+  let hazirlik = false;
+  let baskaIs = false;
+  while (Date.now() < son) {
+    const s = await oku().catch(() => null);
+    if (s?.online && s.raporYasiMs != null && s.raporYasiMs <= 20_000) {
+      const karar = baslatmaKarari(onceki, s);
+      if (karar === "red" || (hazirlik && s.gcodeState === "FAILED")) {
+        const aciklama = s.statusReason ?? s.printErrorText;
+        const kod = s.printError ? "0x" + (s.printError >>> 0).toString(16).toUpperCase() : "FAILED";
+        const hms = s.hmsCodes?.length ? ` HMS ${s.hmsCodes.join(", ")}.` : "";
+        throw new Error(`Yazıcı baskıyı reddetti (${kod}). ${aciklama || "Yazıcı ekranını kontrol et."}${hms}`);
+      }
+      if (karar === "basladi") {
+        const eslesti = bambuIsEslesiyor(s.filename, stem);
+        // Başlangıçta isim birkaç rapor geç gelebilir. Eski işin adını onaylama.
+        if (eslesti && gercektenBasladiMi(s)) return;
+        if (!hazirlik && (eslesti || s.gcodeState === "PREPARE" || s.gcodeState === "SLICING")) {
+          hazirlik = true;
+          son = Date.now() + TAKILMA_SURESI_MS;
+        }
+        baskaIs = !!s.filename && !eslesti;
+      }
+    }
+    const kalan = son - Date.now();
+    if (kalan > 0) sonRapor = await bekle(sonRapor, Math.min(1600, kalan));
+  }
+  if (baskaIs) throw new UnconfirmedPrintStart("Yazıcı farklı bir dosya bildiriyor. Tekrar göndermeden önce etkin işi kontrol et.");
+  if (hazirlik) throw new UnconfirmedPrintStart("Yazıcı hazırlığa geçti ancak baskı başlangıcı doğrulanamadı. Tekrar göndermeden önce yazıcıyı kontrol et.");
+  throw new UnconfirmedPrintStart();
 }

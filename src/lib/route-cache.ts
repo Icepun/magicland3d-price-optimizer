@@ -1,285 +1,200 @@
 /**
- * Süreçler arası kalıcı stale-while-revalidate (SWR) önbelleği.
- *
- * NEDEN: Turso'ya uzak-HTTP modunda her ağır okuma (panel ~2sn) bir ağ gidiş-dönüşü. Kullanıcı
- * her açılışta/gezinmede bunu bekliyordu ("veri çekmek çok yavaş"). Bu önbellek:
- *   - TAZE (< ttl): anında döner (ağ yok).
- *   - BAYAT: bayatı ANINDA döner + arka planda sessizce tazeler → kullanıcı ASLA beklemez.
- *   - HİÇ YOK: hesaplar; aynı anahtara gelen eşzamanlı istekler TEK hesabı paylaşır (dedup).
- * Son başarılı yanıt diske de yazılır. Böylece uygulama/güncelleme sonrasında eski ama geçerli
- * veri ANINDA görünür; uzak Turso hesabı arka planda sessizce tazeler.
- *
- * Sadece OKUMA (GET) sonuçları için. Bayatlık üst sınırı ttl kadar; kullanıcı bir şey değiştirince
- * bustCache() ile ilgili anahtarlar temizlenebilir (anında tazelik gerekiyorsa).
+ * GET önbelleği. Taze gövde hemen döner. Bayat gövdeyi kabul eden ekranlar onu
+ * gösterirken tek hesap arka planda yeniler. Aynı anahtarı bekleyenler hesabı paylaşır.
+ * Bir kaynak değişiminde RAM, bekleyen hesaplar ve disk kayıtları birbirinden ayrılır.
  */
 import { createHash } from "node:crypto";
+import { processSingleton } from "@/core/printers/process-singleton";
 import fs from "node:fs";
 import path from "node:path";
+import { cacheSourceId, writeCacheFile } from "./cache-source";
+import { okunmamisBildirimBellegi } from "./okunmamis-bildirimler";
 
 type Entry = { at: number; data: unknown };
+type Scope = {
+  source: string | null;
+  dir: string | null;
+  store: Map<string, Entry>;
+  inflight: Map<string, Promise<unknown>>;
+  diskChecked: Set<string>;
+};
 
-const store = new Map<string, Entry>();
-const inflight = new Map<string, Promise<unknown>>();
-const diskChecked = new Set<string>();
-const DISK_FORMAT = 1;
+const DISK_FORMAT = 2;
 const MAX_DISK_AGE_MS = 30 * 24 * 60 * 60_000;
-/** Anahtarı okumak için dosyanın başından okunan bayt — anahtar ilk ~100 baytta, gövde MB'larca olabilir. */
 const HEAD_BYTES = 4096;
+// İzleyici ve sayfa uçları farklı Next paketlerinde çalışsa da aynı süreçte
+// devam eden okumaları ve yazma sonrası önbellek temizliğini paylaşmalı.
+const cache = processSingleton("route_cache_v2", () => ({ active: undefined as Scope | undefined }));
 
-function cacheDir(): string | null {
-  return process.env.MLHUB_ROUTE_CACHE_DIR?.trim() || null;
+function scope(): Scope {
+  const source = cacheSourceId();
+  const dir = source ? process.env.MLHUB_ROUTE_CACHE_DIR?.trim() || null : null;
+  if (!cache.active || cache.active.source !== source || cache.active.dir !== dir) {
+    cache.active = { source, dir, store: new Map(), inflight: new Map(), diskChecked: new Set() };
+  }
+  return cache.active;
 }
 
-function cacheFile(key: string): string | null {
-  const dir = cacheDir();
-  if (!dir) return null;
-  const hash = createHash("sha256").update(key).digest("hex");
-  return path.join(dir, `${hash}.json`);
+const hash = (key: string) => createHash("sha256").update(key).digest("hex");
+
+// İlk bölümün özeti, "products:" gibi sık temizliklerde ilgisiz dosyaları açmayı önler.
+function group(key: string): string {
+  const colon = key.indexOf(":");
+  return hash(colon < 0 ? key : key.slice(0, colon + 1)).slice(0, 16);
 }
 
-function loadDiskOnce(key: string): void {
-  if (diskChecked.has(key)) return;
-  diskChecked.add(key);
-  const file = cacheFile(key);
+function cacheFile(s: Scope, key: string): string | null {
+  return s.dir ? path.join(s.dir, `${s.source}-${group(key)}-${hash(key)}.json`) : null;
+}
+
+function loadDiskOnce(s: Scope, key: string): void {
+  if (s.diskChecked.has(key)) return;
+  s.diskChecked.add(key);
+  const file = cacheFile(s, key);
   if (!file) return;
   try {
-    const parsed = JSON.parse(fs.readFileSync(file, "utf8")) as {
-      format?: number;
-      key?: string;
-      at?: number;
-      data?: unknown;
-    };
+    const parsed = JSON.parse(fs.readFileSync(file, "utf8"));
+    const age = Date.now() - parsed.at;
     if (
-      parsed.format === DISK_FORMAT &&
-      parsed.key === key &&
-      typeof parsed.at === "number" &&
-      Date.now() - parsed.at <= MAX_DISK_AGE_MS &&
-      parsed.data !== undefined
+      parsed.format === DISK_FORMAT && parsed.source === s.source && parsed.key === key &&
+      Number.isSafeInteger(parsed.at) && age >= 0 && age <= MAX_DISK_AGE_MS && parsed.data !== undefined
     ) {
-      store.set(key, { at: parsed.at, data: parsed.data });
+      s.store.set(key, { at: parsed.at, data: parsed.data });
     }
   } catch {
-    // Dosya yok/yarım/eski format → ilk başarılı hesap diski yeniden doldurur.
+    // Dosya yok/yarım/eski biçim. İlk başarılı hesap diski yeniden doldurur.
   }
 }
 
-function persistDisk(key: string, entry: Entry): void {
-  const file = cacheFile(key);
+function persistDisk(s: Scope, key: string, entry: Entry): void {
+  const file = cacheFile(s, key);
   if (!file) return;
-  try {
-    fs.mkdirSync(path.dirname(file), { recursive: true });
-    fs.writeFileSync(
-      file,
-      JSON.stringify({
-        format: DISK_FORMAT,
-        key,
-        at: entry.at,
-        data: entry.data,
-      }),
-      "utf8"
-    );
-  } catch {
-    // Disk cache yalnız hızlandırmadır; yazılamaması veri akışını bozmamalı.
-  }
+  writeCacheFile(file, { format: DISK_FORMAT, source: s.source, key, ...entry });
 }
 
-/**
- * Süren hesabın jetonu. `bustCaches` jetonu geçersiz kılınca o hesabın sonucu önbelleğe YAZILMAZ.
- *
- * SORUN (ölçülmeden önce kodda bulundu, 23 Eyl 2026): temizlik yalnız HAZIR kayıtları siliyordu.
- * Temizlikten ÖNCE başlamış bir hesap (ör. Ürünler listesinin arka plan tazelemesi, uzak veritabanında
- * 1-3 sn sürüyor) temizlikten SONRA bitince eski veriyi "taze" damgasıyla belleğe ve diske
- * yazıyordu. Kullanıcı stoğu değiştiriyor, liste 2 dakika boyunca eski stoğu göstermeye devam
- * ediyordu. Artık temizlik o hesabı da "bayat" sayar: sonucu çağırana döner ama saklanmaz, bir
- * sonraki istek yeni hesabı başlatır.
- */
-const jetonlar = new Map<string, symbol>();
-
-function runAndStore<T>(key: string, compute: () => Promise<T>): Promise<T> {
-  const jeton = Symbol(key);
-  jetonlar.set(key, jeton);
+function runAndStore<T>(s: Scope, key: string, compute: () => Promise<T>): Promise<T> {
   const p: Promise<T> = compute()
-    .then((d) => {
-      if (jetonlar.get(key) === jeton) {
-        const entry = { at: Date.now(), data: d };
-        store.set(key, entry);
-        persistDisk(key, entry);
+    .then((data) => {
+      // Eski bir isteğin sonucunu yeni bağlantıdaki ekrana veya diske taşıma.
+      if (s !== scope()) throw new Error("Veritabanı değişti. Ekranı yenile.");
+      // Aynı veritabanında yazma sırasında düşürülen hesap çağırana döner ama saklanmaz.
+      if (s.inflight.get(key) === p) {
+        const entry = { at: Date.now(), data };
+        s.diskChecked.add(key);
+        s.store.set(key, entry);
+        persistDisk(s, key, entry);
       }
-      return d;
+      return data;
     })
     .finally(() => {
-      if (inflight.get(key) === p) inflight.delete(key);
-      if (jetonlar.get(key) === jeton) jetonlar.delete(key);
+      if (s.inflight.get(key) === p) s.inflight.delete(key);
     });
-  inflight.set(key, p as Promise<unknown>);
+  s.inflight.set(key, p);
   return p;
 }
 
-/** Temizlenen anahtarların süren hesaplarını geçersiz kıl (sonuçları saklanmaz, yeni istek yeniden hesaplar). */
-function suranHesaplariGecersizKil(eslesir: (key: string) => boolean): void {
-  for (const k of [...jetonlar.keys()]) {
-    if (!eslesir(k)) continue;
-    jetonlar.delete(k);
-    inflight.delete(k);
-  }
-}
-
 export interface SwrSecenek {
-  /**
-   * Bayat veri en çok bu yaşa kadar ANINDA verilir; daha eskiyse taze hesap BEKLENİR.
-   * Verilmezse sınır yok (ürün listesi, Panel gibi "eski de olsa hemen göster" ekranları).
-   *
-   * NEDEN (19 Kas 2026 denetimi): Üretim Planı'nın yazıcı kuyruğu diskten 8 günlük bir gövdeyle
-   * açılabiliyordu — eski stok, eski yazıcı durumu, çoktan geçmiş bitiş saatleri. Canlı duruma
-   * bağlı ekranlar için "dünkü kuyruk" hiç yoktan kötüdür.
-   */
+  /** Daha eski sonuçları sunmadan önce yeni hesabı bekle. */
   bayatSiniriMs?: number;
+  /** Kullanıcının Yenile isteği. Devam eden aynı hesap varsa paylaşılır. */
+  tazeZorla?: boolean;
 }
 
-/**
- * Anahtarın önbellekteki gövdesinin HESAPLANDIĞI an (yoksa null; disk kopyası da yüklenir).
- * `swr`'den ÖNCE okunursa, `swr`'nin döndüreceği gövdenin anıdır (kayıt varsa onu döndürür).
- */
+/** Ürün listesinin stok okuma başlangıcı için gövdenin hesaplanma anı. */
 export function swrKayitZamani(key: string): number | null {
-  loadDiskOnce(key);
-  return store.get(key)?.at ?? null;
+  const s = scope();
+  loadDiskOnce(s, key);
+  return s.store.get(key)?.at ?? null;
 }
 
 export async function swr<T>(key: string, ttlMs: number, compute: () => Promise<T>, secenek?: SwrSecenek): Promise<T> {
-  loadDiskOnce(key);
-  const now = Date.now();
-  const kayit = store.get(key);
-  const hit = kayit && secenek?.bayatSiniriMs != null && now - kayit.at > secenek.bayatSiniriMs ? undefined : kayit;
-
-  if (hit) {
-    if (now - hit.at < ttlMs) return hit.data as T; // taze
-    // Bayat → bayatı hemen dön; arka planda tazele (hata olursa bayat kalsın).
-    if (!inflight.has(key)) {
-      runAndStore(key, compute).catch(() => {
-        /* tazeleme başarısız → mevcut bayat veri korunur */
-      });
-    }
-    return hit.data as T;
-  }
-
-  // Hiç yok → hesapla (eşzamanlı istekler tek hesabı paylaşır).
-  const existing = inflight.get(key) as Promise<T> | undefined;
-  if (existing) return existing;
-  return runAndStore(key, compute);
-}
-
-/**
- * Diskteki önbellek dosyalarından ön eke uyanların yollarını döndürür.
- *
- * NEDEN GEREKLİ: dosya adı anahtarın sha256'sı olduğu için ön ekten dosya adı türetilemez;
- * anahtarı dosyanın İÇİNDEN okumak şart. Ön ekli temizlik yalnız bellekteki anahtarları
- * gezseydi, o oturumda hiç açılmamış bir ekranın (ör. Gizli / Zarar Eden sekmeleri) disk
- * kopyası hayatta kalır ve bir sonraki açılışta ESKİ kuralla hesaplanmış kâr geri dönerdi.
- * Tam gövdeyi ayrıştırmıyoruz — anahtar dosyanın ilk baytlarında, gövde ise çok büyük olabilir.
- */
-function diskFilesWithPrefix(prefixes: string[]): string[] {
-  const dir = cacheDir();
-  if (!dir) return [];
-  let names: string[];
-  try {
-    names = fs.readdirSync(dir);
-  } catch {
-    return [];
-  }
-  const matches: string[] = [];
-  for (const name of names) {
-    if (!name.endsWith(".json")) continue;
-    const file = path.join(dir, name);
-    let head: string;
-    let fd: number | undefined;
-    try {
-      fd = fs.openSync(file, "r");
-      const buf = Buffer.alloc(HEAD_BYTES);
-      const read = fs.readSync(fd, buf, 0, HEAD_BYTES, 0);
-      head = buf.toString("utf8", 0, read);
-    } catch {
-      continue;
-    } finally {
-      if (fd !== undefined) {
-        try {
-          fs.closeSync(fd);
-        } catch {
-          /* zaten kapalı */
+  const s = scope();
+  if (!secenek?.tazeZorla) {
+    loadDiskOnce(s, key);
+    const hit = s.store.get(key);
+    if (hit) {
+      const age = Date.now() - hit.at;
+      if (age >= 0 && (secenek?.bayatSiniriMs == null || age <= secenek.bayatSiniriMs)) {
+        if (age >= ttlMs && !s.inflight.has(key)) {
+          void runAndStore(s, key, compute).catch(() => { /* son başarılı yanıt korunur */ });
         }
+        return hit.data as T;
       }
     }
-    const found = /"key"\s*:\s*"((?:[^"\\]|\\.)*)"/.exec(head);
-    if (!found) continue;
-    let key: string;
-    try {
-      key = JSON.parse(`"${found[1]}"`) as string;
-    } catch {
-      continue;
-    }
-    if (prefixes.some((prefix) => key.startsWith(prefix))) matches.push(file);
   }
-  return matches;
+  const existing = s.inflight.get(key) as Promise<T> | undefined;
+  return existing ?? runAndStore(s, key, compute);
 }
 
-/**
- * Ön eke uyan kayıtları SİLMEDEN bayat say: sonraki istek eldeki gövdeyi hemen alır, arkada tek
- * tazeleme başlar. Yalnız gösterim amaçlı küçük değişiklikler için (ör. bir dosyanın okunan gramajı) —
- * `bustCaches` her çağrıda disk klasörünü baştan tarıyor ve gövdeyi siliyordu; pencerede eksik
- * bilgisi tamamlanan her parça sonraki açılışı soğuk hesaba düşürüyordu (denetim, 23 Kas 2026).
- */
+/** Kısmi ön eklerde yalnız dosyanın başını oku. Gövde birkaç MB olabilir. */
+function readKey(file: string): string | null {
+  let fd: number | undefined;
+  try {
+    fd = fs.openSync(file, "r");
+    const buf = Buffer.alloc(HEAD_BYTES);
+    const read = fs.readSync(fd, buf, 0, HEAD_BYTES, 0);
+    const found = /"key"\s*:\s*"((?:[^"\\]|\\.)*)"/.exec(buf.toString("utf8", 0, read));
+    return found ? JSON.parse(`"${found[1]}"`) : null;
+  } catch {
+    return null;
+  } finally {
+    if (fd !== undefined) {
+      try { fs.closeSync(fd); } catch { /* kapatılmamış dosya */ }
+    }
+  }
+}
+
+/** Bu oturumda hiç okunmamış disk kayıtlarını da temizle. Eski ve başka kaynaklara ait
+ * dosyalar, aynı dizindeki yedekler ve diğer JSON dosyaları bu işlemden etkilenmez. */
+function clearDisk(s: Scope, prefixes?: string[]): void {
+  if (!s.dir || !s.source) return;
+  const whole = new Set(prefixes?.filter(p => /^[^:]+:$/.test(p)).map(group));
+  const partial = prefixes?.filter(p => !/^[^:]+:$/.test(p)) ?? [];
+  // "products:profitability" yalnız kendi grubuna ait olabilir. "prod" gibi
+  // tamamlanmamış bir grup adı ise birden çok grupla eşleşebilir.
+  const groups = partial.every(p => p.includes(":")) ? new Set(partial.map(group)) : null;
+  let names: string[];
+  try { names = fs.readdirSync(s.dir); } catch { return; }
+  const pattern = new RegExp(`^${s.source}-([a-f0-9]{16})-[a-f0-9]{64}\\.json$`);
+  for (const name of names) {
+    const match = pattern.exec(name);
+    if (!match) continue;
+    const file = path.join(s.dir, name);
+    if (prefixes && !whole.has(match[1])) {
+      if (groups && !groups.has(match[1])) continue;
+      const key = readKey(file);
+      if (!key || !partial.some(p => key.startsWith(p))) continue;
+    }
+    try { fs.unlinkSync(file); } catch { /* bellek yine temizlenir */ }
+  }
+}
+
+/** Basit gösterim değişiklikleri için gövdeyi silmeden yeniden hesaplat. */
 export function swrBayatla(prefix: string): void {
   if (!prefix) return;
-  for (const [k, kayit] of store) {
-    if (k.startsWith(prefix)) store.set(k, { ...kayit, at: 0 });
+  const s = scope();
+  for (const [key, entry] of s.store) {
+    if (key.startsWith(prefix)) s.store.set(key, { ...entry, at: 0 });
   }
 }
 
-/** Verilen ön ekle başlayan tüm anahtarları temizle (argümansız: hepsi). Yazma sonrası tazelik için. */
 export function bustCache(prefix?: string): void {
-  if (!prefix) {
-    const dir = cacheDir();
-    if (dir) {
-      try {
-        for (const name of fs.readdirSync(dir)) {
-          if (name.endsWith(".json")) {
-            fs.rmSync(path.join(dir, name), { force: true });
-          }
-        }
-      } catch { /* cache dizini yok/yazılamıyor → bellek yine temizlenir */ }
-    }
-    store.clear();
-    diskChecked.clear();
-    suranHesaplariGecersizKil(() => true);
-    return;
-  }
-  bustCaches([prefix]);
+  if (prefix) return bustCaches([prefix]);
+  const s = scope();
+  // Tam geri yüklemede eski yanıtı bekleyen çağrılar da yeni verilerle karışmasın.
+  cache.active = undefined;
+  okunmamisBildirimBellegi.dusur();
+  clearDisk(s);
 }
 
-/**
- * Birden çok ön eki TEK disk taramasıyla temizler.
- *
- * NEDEN: `bustCache` her çağrısında önbellek klasörünün tamamını gezip her dosyanın başını
- * okuyor. Tek bir ürün düzenlemesi dört ayrı ön ek temizlediği için klasör dört kez baştan
- * taranıyordu; yüzlerce dosyada bu, her kayıtta gereksiz disk yükü demek. Aynı temizlik turunun
- * ön eklerini burada topluca ver → tarama bir kez yapılır.
- */
+/** Birden çok ön eki tek disk taramasıyla temizle. Aynı sırada biten eski hesaplar yazılamaz. */
 export function bustCaches(prefixes: string[]): void {
-  const list = prefixes.filter((p) => p.length > 0);
-  if (list.length === 0) return;
-  // Temizlikten önce başlamış hesaplar bittiğinde eski veriyi "taze" diye yazmasın.
-  suranHesaplariGecersizKil((k) => list.some((prefix) => k.startsWith(prefix)));
-  for (const k of [...store.keys()]) {
-    if (!list.some((prefix) => k.startsWith(prefix))) continue;
-    store.delete(k);
-    diskChecked.delete(k);
-    const file = cacheFile(k);
-    if (file) {
-      try { fs.rmSync(file, { force: true }); } catch { /* sonraki GET canlı hesaplar */ }
-    }
-  }
-  // Bellekte olmayan (bu oturumda hiç okunmamış) disk kopyaları da gitmeli — yoksa uygulama
-  // yeniden başlayınca eski gövde geri yüklenir ve değişiklik "uygulanmamış" görünür.
-  for (const file of diskFilesWithPrefix(list)) {
-    try { fs.rmSync(file, { force: true }); } catch { /* sonraki GET canlı hesaplar */ }
-  }
+  const list = prefixes.filter(p => p.length > 0);
+  if (!list.length) return;
+  const s = scope();
+  const matches = (key: string) => list.some(p => key.startsWith(p));
+  for (const key of s.inflight.keys()) if (matches(key)) s.inflight.delete(key);
+  for (const key of s.store.keys()) if (matches(key)) s.store.delete(key);
+  for (const key of s.diskChecked) if (matches(key)) s.diskChecked.delete(key);
+  clearDisk(s, list);
 }

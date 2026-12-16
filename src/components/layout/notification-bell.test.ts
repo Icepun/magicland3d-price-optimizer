@@ -5,7 +5,7 @@
  * "bildirildi" işaretlenip bir daha hiç görünmüyordu (gece biten baskı sabah kayboluyordu).
  */
 import { describe, expect, it } from "vitest";
-import { OS_AGE_LIMITS, planOsToasts } from "./NotificationBell";
+import { OS_AGE_LIMITS, planOsToasts, uyariAnahtari } from "./NotificationBell";
 
 const SIMDI = new Date("2026-08-11T09:00:00.000Z").getTime();
 
@@ -103,4 +103,13 @@ describe("planOsToasts", () => {
     expect(plan.toasts).toHaveLength(1);
     expect(plan.markNotified).toEqual(["order-new:trendyol:1001"]);
   });
+});
+
+it("kapatılan anlık uyarının değişen metni ve seviyesi ayrı değerlendirilir", () => {
+  const low = uyari({ id: "stock-vazo", type: "stock", anlik: true, body: "Vazo — 1 adet", severity: "warning" });
+  const empty = { ...low, severity: "critical" as const, body: "Vazo — 0 adet" };
+  expect(uyariAnahtari(low)).not.toBe(uyariAnahtari(empty));
+  const first = planOsToasts([empty], new Set([uyariAnahtari(low)]));
+  expect(first.toasts).toHaveLength(1);
+  expect(planOsToasts([empty], new Set(first.markNotified)).toasts).toEqual([]);
 });

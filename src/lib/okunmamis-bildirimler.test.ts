@@ -75,3 +75,19 @@ describe("kısa ömürlü ortak okuma", () => {
     expect(await b.al(oku)).toBe("liste");
   });
 });
+
+it("veritabanı değiştiğinde eski kaynağı ve yoldaki okumayı kullanmaz", async () => {
+  vi.stubEnv("TURSO_DATABASE_URL", "");
+  vi.stubEnv("DATABASE_URL", "file:bellek-a.db");
+  try {
+    const b = kisaBellek<string>(ad(), 8000);
+    await b.al(async () => "a");
+    vi.stubEnv("DATABASE_URL", "file:bellek-b.db");
+    expect(await b.al(async () => "b")).toBe("b");
+    b.dusur();
+    const pending = b.al(async () => "eski");
+    vi.stubEnv("DATABASE_URL", "file:bellek-c.db");
+    await expect(pending).rejects.toThrow("Veritabanı değişti");
+    expect(await b.al(async () => "c")).toBe("c");
+  } finally { vi.unstubAllEnvs(); }
+});

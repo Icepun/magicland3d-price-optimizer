@@ -2,6 +2,8 @@ import { randomUUID } from "node:crypto";
 import { NextResponse } from "next/server";
 import { z } from "zod";
 import { prisma } from "@/lib/prisma";
+import { readOrderSettings } from "@/lib/order-queries";
+import { COST_SETTING_KEYS } from "@/lib/pricing-inputs";
 import { ensureRuntimeSchema } from "@/lib/runtime-schema";
 import { jsonError } from "@/lib/api-error";
 import { invalidateOrdersCache } from "@/lib/orders-cache";
@@ -130,10 +132,11 @@ export async function PUT(req: Request) {
     if (!maliyet) return NextResponse.json({ error: "Maliyet okunamadı" }, { status: 400 });
 
     // Eksik girdiyle kayıt açılmasın: kâra girmeyecek bir kayıt kullanıcıyı yanıltır.
-    const settings = Object.fromEntries(
-      (await prisma.appSetting.findMany()).map((s) => [s.key, s.value])
-    );
-    const cozum = satirMaliyetiCozumle(maliyet, settings, await filamentFiyatlariOku());
+    const [settings, prices] = await Promise.all([
+      readOrderSettings(COST_SETTING_KEYS),
+      filamentFiyatlariOku(),
+    ]);
+    const cozum = satirMaliyetiCozumle(maliyet, settings, prices);
     if (!cozum?.productionCostKnown) {
       return NextResponse.json(
         { error: maliyet.mod === "tutar" ? "Maliyet tutarını gir" : "Filament ve ağırlık gir" },

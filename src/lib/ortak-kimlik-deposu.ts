@@ -1,4 +1,8 @@
 import crypto from "node:crypto";
+import { processSingleton } from "@/core/printers/process-singleton";
+import { cacheSourceId } from "./cache-source";
+import { resetOrdersAfterRestore } from "./orders-cache";
+import { BaglantiAyariHatasi } from "./baglanti-ayari";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -35,7 +39,43 @@ export interface KimlikTanimi {
 }
 
 const OKUMA_OMRU_MS = 30_000;
-const onbellek = new Map<OrtakEntegrasyon, { at: number; deger: Record<string, string> | null }>();
+type Alanlar = Record<string, string> | null;
+interface Okuma {
+  at: number;
+  deger: Alanlar;
+  bekleyen?: Promise<Alanlar>;
+}
+const ortakBellek = processSingleton("integration_reads_v2", () => ({
+  kaynak: "", kayitlar: new Map<OrtakEntegrasyon, Okuma>(),
+  yazilar: new Map<OrtakEntegrasyon, Promise<unknown>>(),
+}));
+
+function bellek(k: Uint8Array) {
+  const kaynak = crypto.createHash("sha256").update(cacheSourceId() ?? "").update(k).digest("hex");
+  if (kaynak !== ortakBellek.kaynak) {
+    ortakBellek.kaynak = kaynak;
+    ortakBellek.kayitlar = new Map();
+  }
+  return ortakBellek.kayitlar;
+}
+
+/** Aynı ayar dosyasına iki form birlikte yazarsa ikinci işlem güncel kayıttan başlar. */
+export async function baglantiKaydet<T>(ad: OrtakEntegrasyon, yaz: () => Promise<T>): Promise<T> {
+  const sira = ortakBellek.yazilar;
+  const onceki = sira.get(ad);
+  const is = (async () => {
+    if (onceki) await onceki.catch(() => {});
+    // Özellikle boş bırakılmış anahtarları eski bir bulut kopyasından alma.
+    await ortakKimlikOku(ad, true);
+    return yaz();
+  })();
+  sira.set(ad, is);
+  try {
+    return await is;
+  } finally {
+    if (sira.get(ad) === is) sira.delete(ad);
+  }
+}
 
 function anahtar(): Uint8Array | null {
   const t = process.env.TURSO_AUTH_TOKEN?.trim();
@@ -110,38 +150,76 @@ export function yuklemeGerekli(g: {
 }
 
 /** Ortak kayıt (düz metin); yoksa / çözülemezse / ulaşılamazsa null (→ yerel dosya). */
-export async function ortakKimlikOku(ad: OrtakEntegrasyon): Promise<Record<string, string> | null> {
+export async function ortakKimlikOku(ad: OrtakEntegrasyon, kayitOncesi = false): Promise<Alanlar> {
   const k = anahtar();
   if (!k) return null;
-  const c = onbellek.get(ad);
-  if (c && Date.now() - c.at < OKUMA_OMRU_MS) return c.deger;
+  const kayitlar = bellek(k);
+  const c = kayitlar.get(ad);
+  const yas = Date.now() - (c?.at ?? -Infinity);
+  if (!kayitOncesi && c && yas >= 0 && yas < OKUMA_OMRU_MS) return c.deger;
+  const is: Okuma = c ?? { at: -Infinity, deger: null };
+  kayitlar.set(ad, is);
+  if (!is.bekleyen) {
+    is.bekleyen = (async () => {
+      await ensureRuntimeSchema();
+      const satir = await remotePrisma.integrationSecret.findUnique({ where: { name: ad } });
+      if (kayitlar.get(ad) !== is) return kayitlar.get(ad)?.deger ?? null;
+      is.deger = satir ? kimlikCoz(satir.payload, k) : null;
+      is.at = Date.now();
+      return is.deger;
+    })().finally(() => { delete is.bekleyen; });
+  }
   try {
-    await ensureRuntimeSchema();
-    const satir = await remotePrisma.integrationSecret.findUnique({ where: { name: ad } });
-    const deger = satir ? kimlikCoz(satir.payload, k) : null;
-    onbellek.set(ad, { at: Date.now(), deger });
-    return deger;
+    return await is.bekleyen;
   } catch {
-    return c?.deger ?? null;
+    // Salt okumada çevrimdışı çalışma sürer. Kayıtta ise eski yerel
+    // anahtarları diğer cihazın daha yeni bilgileri üzerine yazma.
+    if (kayitOncesi) {
+      throw new BaglantiAyariHatasi("Ortak ayarlar okunamadı. Kayıt değiştirilmedi. Bağlantını kontrol edip yeniden dene.", 503);
+    }
+    return kayitlar.get(ad)?.deger ?? null;
   }
 }
 
 export async function ortakKimlikYaz(
   ad: OrtakEntegrasyon,
   alanlar: Record<string, string>,
-  kaydedilmeMs = Date.now()
-): Promise<void> {
+  kaydedilmeMs = Date.now(),
+  ilk?: { payload: string; updatedAtMs: number } | null,
+): Promise<boolean> {
   const k = anahtar();
-  if (!k || Object.keys(alanlar).length === 0) return;
+  if (!k || Object.keys(alanlar).length === 0) return false;
+  const kayitlar = bellek(k);
   const payload = kimlikPaketle(alanlar, k, crypto.randomBytes(16));
   await ensureRuntimeSchema();
   const veri = { payload, updatedAtMs: kaydedilmeMs, updatedBy: os.hostname() };
-  await remotePrisma.integrationSecret.upsert({
-    where: { name: ad },
-    create: { name: ad, ...veri },
-    update: veri,
-  });
-  onbellek.set(ad, { at: Date.now(), deger: alanlar });
+  if (ilk !== undefined) {
+    // Açılış denemesi ağ yanıtını beklerken başka bir cihazın kaydı değişmiş olabilir.
+    // Boşken yalnız ekle, doluyken yalnız okunan sürüm hâlâ oradaysa değiştir.
+    if (ilk === null) {
+      try {
+        await remotePrisma.integrationSecret.create({ data: { name: ad, ...veri } });
+      } catch (e) {
+        if ((e as { code?: string })?.code !== "P2002") throw e;
+        kayitlar.delete(ad);
+        return false;
+      }
+    } else {
+      const sonuc = await remotePrisma.integrationSecret.updateMany({
+        where: { name: ad, updatedAtMs: ilk.updatedAtMs, payload: ilk.payload }, data: veri,
+      });
+      if (sonuc.count !== 1) {
+        kayitlar.delete(ad);
+        return false;
+      }
+    }
+  } else {
+    await remotePrisma.integrationSecret.upsert({
+      where: { name: ad }, create: { name: ad, ...veri }, update: veri,
+    });
+  }
+  kayitlar.set(ad, { at: Date.now(), deger: alanlar });
+  return true;
 }
 
 /** Ayar modülünün okuma noktası: ortak kayıt varsa yerelin yerine o. */
@@ -150,12 +228,15 @@ export async function ortaklaOku<T extends object>(tanim: KimlikTanimi, yerel: T
   return ortak ? ortakIleBirlestir(tanim, yerel, ortak) : yerel;
 }
 
-/** Ayar modülünün yazma noktası (yerel dosyadan SONRA): ortak kaydı güncelle. Hata kaydı engellemez. */
+/** Yerel dosya yazıldı. Ortak kopyanın başarısızlığını tam başarı gibi gösterme. */
 export async function ortagaYaz(tanim: KimlikTanimi, kayit: object): Promise<void> {
   try {
     await ortakKimlikYaz(tanim.ad, duzMetinHaritasi(tanim, kayit));
-  } catch (e) {
-    console.warn(`[ortak-kimlik] ${tanim.ad} ortak kayda yazılamadı (bu bilgisayarda kayıtlı):`, e instanceof Error ? e.message : e);
+  } catch {
+    ortakBellek.kayitlar.delete(tanim.ad);
+    throw new BaglantiAyariHatasi("Bu bilgisayara kaydedildi. Ortak kayıt doğrulanamadı. Bağlantını kontrol edip yeniden kaydet.", 503);
+  } finally {
+    if (tanim.ad !== "hepsijet") resetOrdersAfterRestore();
   }
 }
 
@@ -214,7 +295,8 @@ export async function ortakKimlikleriEsitle(
         }
       }
       // Kaydedilme anı = yerel dosyanın değişme anı: başka bilgisayardaki daha yeni bilgiyi ezmesin.
-      await ortakKimlikYaz(t.ad, yerel, yerelMs);
+      if (fs.statSync(yol).mtimeMs !== yerelMs || ortakBellek.yazilar.has(t.ad)) continue;
+      if (!await ortakKimlikYaz(t.ad, yerel, yerelMs, satir)) continue;
       hatiraYaz(t, null);
       console.info(`[ortak-kimlik] ${t.ad} bilgileri ortak kayda yüklendi`);
     } catch (e) {

@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { bustInventoryAlertCaches } from "@/lib/cache-busting";
-import { prisma } from "@/lib/prisma";
+import { remotePrisma } from "@/lib/prisma";
 import { ensureRuntimeSchema } from "@/lib/runtime-schema";
 import { jsonError } from "@/lib/api-error";
 import { SpoolInputSchema, buildSpoolFields } from "@/lib/filament-spool-input";
@@ -19,7 +19,7 @@ import { watchFilamentGroup } from "@/lib/filament-settings";
 export async function GET() {
   try {
     await ensureRuntimeSchema();
-    const spools = await prisma.filamentSpool.findMany({
+    const spools = await remotePrisma.filamentSpool.findMany({
       where: { isActive: true },
       orderBy: [{ remainingGrams: "asc" }, { name: "asc" }],
     });
@@ -34,7 +34,7 @@ export async function POST(req: NextRequest) {
     await ensureRuntimeSchema();
     const input = SpoolInputSchema.parse(await req.json());
     const { fields, groupKey, label } = buildSpoolFields(input);
-    const spool = await prisma.filamentSpool.create({ data: fields });
+    const spool = await remotePrisma.filamentSpool.create({ data: fields });
     // Grubu kalıcı izlemeye al → son makara silinse bile "bitti" uyarısı çıkabilsin.
     await watchFilamentGroup(groupKey, label);
     // Uyarı taraması hem makarayı hem izleme kaydını okur; bu yüzden ikisi de yazıldıktan

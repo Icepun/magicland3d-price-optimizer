@@ -6,6 +6,7 @@
  */
 import {
   kiyasKaynagi,
+  monthKeyOf,
   monthProgress,
   monthProjection,
   statDelta,
@@ -16,6 +17,14 @@ import {
   type PreviousToDate,
   type StatDelta,
 } from "./reports-view";
+import { formatPercent } from "@/lib/format";
+
+/** Yönü ok gösterir. Küçük bir hareketi %0 diye etiketleme. */
+export function degisimYuzdesi(oran: number): string {
+  const mutlak = Math.abs(oran);
+  if (mutlak > 0 && mutlak < 0.001) return "<%0,1";
+  return formatPercent(mutlak, mutlak > 0 && mutlak < 0.01 ? 1 : 0);
+}
 
 /** Ayda gösterilecek bir şey var mı (sipariş ya da gider). */
 export function ayDolu(m: Pick<FinanceBucket, "orderCount" | "expenses" | "revenue">): boolean {
@@ -276,12 +285,19 @@ export function aylikTrend(
   nowMs: number,
   timeZone: string
 ): TrendNoktasi[] {
+  const buAy = monthKeyOf(nowMs, timeZone);
   return secilebilirAylar(months).map((m) => ({
     anahtar: m.month,
     etiket: ayAdi(m.month, false).slice(0, 3),
     ciro: m.revenue,
     netKar: m.netProfit,
     siparisKari: m.orderProfit,
-    suruyor: monthProgress(m.month, nowMs, timeZone)?.ongoing ?? false,
+    suruyor: m.month === buAy,
   }));
+}
+
+/** Özet grafiğinde seçili aydan sonraki ayların verisi gösterilmez. */
+export function ozetTrendi(trend: readonly TrendNoktasi[], ay: string) {
+  const son = trend.findIndex(t => t.anahtar === ay);
+  return son < 0 ? [] : trend.slice(Math.max(0, son - 7), son + 1);
 }

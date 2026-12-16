@@ -150,30 +150,33 @@ describe("işaretlerin cihazlar arası paylaşılması", () => {
   it("ağ yoksa sayfa kırılmaz; yazma tutmadığını bildirir (ekran işareti geri alır)", async () => {
     vi.stubGlobal("fetch", () => Promise.reject(new Error("ağ yok")));
     await expect(loadPrepDone()).resolves.toBeNull();
-    await expect(savePrepDone("id:p1", true)).resolves.toBe(false);
-    await expect(clearPrepDone()).resolves.toBe(false);
+    await expect(savePrepDone(["v2:p1"], true)).resolves.toBe(false);
+    await expect(clearPrepDone(["v2:p1"])).resolves.toBe(false);
   });
 
   it("sunucu yazmayı reddederse sonuç false", async () => {
     fetchYanit({ error: "kilit" }, false);
-    await expect(savePrepDone("id:p1", true)).resolves.toBe(false);
-    await expect(clearPrepDone()).resolves.toBe(false);
+    await expect(savePrepDone(["v2:p1"], true)).resolves.toBe(false);
+    await expect(clearPrepDone(["v2:p1"])).resolves.toBe(false);
   });
 
   it("işaret ve işaret kaldırma aynı uca yazılır", async () => {
     fetchYanit({ ok: true });
-    await expect(savePrepDone("id:p1", true)).resolves.toBe(true);
-    await savePrepDone("id:p1", false);
+    await expect(savePrepDone(["v2:p1"], true)).resolves.toBe(true);
+    await savePrepDone(["v2:p1"], false);
     expect(cagrilar).toHaveLength(2);
     expect(cagrilar[0].url).toBe("/api/prep-done");
-    expect(JSON.parse(String(cagrilar[0].init?.body))).toEqual({ key: "id:p1", done: true });
-    expect(JSON.parse(String(cagrilar[1].init?.body))).toEqual({ key: "id:p1", done: false });
+    expect(JSON.parse(String(cagrilar[0].init?.body))).toEqual({ keys: ["v2:p1"], done: true });
+    expect(JSON.parse(String(cagrilar[1].init?.body))).toEqual({ keys: ["v2:p1"], done: false });
   });
 
   it("sıfırlama tek istekle yapılır", async () => {
     fetchYanit({ ok: true });
-    await clearPrepDone();
+    await clearPrepDone(["v2:p1"]);
     expect(cagrilar).toHaveLength(1);
     expect(cagrilar[0].init?.method).toBe("DELETE");
+    expect(JSON.parse(String(cagrilar[0].init?.body))).toEqual({ keys: ["v2:p1"] });
+    await clearPrepDone([]);
+    expect(cagrilar).toHaveLength(1);
   });
 });

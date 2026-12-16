@@ -11,6 +11,7 @@
  * Bu iş yalnız masaüstü uygulaması açıkken yapılır (yazıcılarla aynı ağdaki tek süreç o).
  * Uygulama kapalıysa yazıcı eskisi gibi bekler; bir şey bozulmaz.
  */
+import { gucNesli } from "./guc-durumu";
 import { processSingleton } from "./process-singleton";
 import { wsDurumAl } from "./moonraker-ws";
 import {
@@ -39,6 +40,8 @@ interface Izlenen {
   port: number;
   sonBildirim: number;
   dosya: string | null;
+  is: string;
+  sira: number;
   planDurum: PlanDurumu;
   plan: IsitmaPlani | null;
   hataZamani: number;
@@ -61,7 +64,7 @@ export function isitmaTelafisiniIzle(host: string, port: number): void {
   if (iz) iz.sonBildirim = Date.now();
   else {
     izlenenler.set(k, {
-      host, port, sonBildirim: Date.now(), dosya: null, planDurum: "yok", plan: null, hataZamani: 0,
+      host, port, sonBildirim: Date.now(), dosya: null, is: "", sira: 0, planDurum: "yok", plan: null, hataZamani: 0,
       iptalAnahtari: "", atislar: [], gonderilen: new Set(), sayac: 0,
     });
   }
@@ -77,6 +80,7 @@ function sifirla(iz: Izlenen, dosya: string | null): void {
     console.info(`[isitma-telafisi] ${iz.host} ${iz.dosya}: ${iz.sayac} kafa değişiminde ısıtma öne çekildi`);
   }
   iz.dosya = dosya;
+  iz.sira = 0;
   iz.planDurum = "yok";
   iz.plan = null;
   iz.hataZamani = 0;
@@ -95,13 +99,20 @@ function tur(iz: Izlenen): void {
   const st = wsDurumAl(iz.host, moonrakerPortu(iz.host, iz.port));
   if (!st) return; // canlı bağlantı yok → bu tur pas (bekleme en kötü ihtimalle eskisi gibi olur)
 
-  const ps = (st.print_stats ?? {}) as { state?: unknown; filename?: unknown };
+  const ps = (st.print_stats ?? {}) as { state?: unknown; filename?: unknown; total_duration?: unknown };
   const vs = (st.virtual_sdcard ?? {}) as { file_position?: unknown };
   const eo = (st.exclude_object ?? {}) as { excluded_objects?: unknown };
   const durum = typeof ps.state === "string" ? ps.state : "";
   const dosya = typeof ps.filename === "string" && ps.filename ? ps.filename : null;
 
-  if (dosya !== iz.dosya) sifirla(iz, dosya);
+  // Aynı adla tekrarlanan baskı, önceki dosyanın bekleyen planını kullanmasın.
+  const baslangic = typeof st.printStatsEventtime === "number" && typeof ps.total_duration === "number"
+    ? Math.round((st.printStatsEventtime - ps.total_duration) * 1000) : null;
+  const is = JSON.stringify([gucNesli(), dosya, baslangic]);
+  if (is !== iz.is) {
+    sifirla(iz, dosya);
+    iz.is = is;
+  }
   if (durum !== "printing" || !dosya) {
     // Baskı bitti/iptal → aynı adla yeniden basılsa da her şey baştan (dosya değişmiş olabilir).
     if (durum !== "paused" && iz.planDurum !== "yok") sifirla(iz, dosya);
@@ -121,14 +132,17 @@ function tur(iz: Izlenen): void {
   const anahtar = [...iptal].map((a) => a.toUpperCase()).sort().join("|");
   if (anahtar !== iz.iptalAnahtari) {
     iz.iptalAnahtari = anahtar;
+    iz.sira = 0;
     // Döngü konuma göre erken çıkıyor → atış konumuna göre SIRALI olmalı (çok kafada sıra karışabilir).
     iz.atislar = isitmaAtislari(iz.plan, iptal).sort((a, b) => a.atisPos - b.atisPos);
   }
   const fp = typeof vs.file_position === "number" ? vs.file_position : null;
   if (fp == null) return;
-  for (const a of iz.atislar) {
-    if (a.atisPos > fp) break; // sıralı: sonrakiler daha ileride
-    if (fp >= a.m109Pos || iz.gonderilen.has(a.m109Pos)) continue;
+  while (iz.sira < iz.atislar.length) {
+    const a = iz.atislar[iz.sira];
+    if (a.atisPos > fp) break;
+    iz.sira++;
+    if (fp >= a.onIsitmaPos || iz.gonderilen.has(a.m109Pos)) continue;
     iz.gonderilen.add(a.m109Pos);
     iz.sayac += 1;
     if (process.env.MLHUB_ISITMA_GUNLUK === "1") {
@@ -147,14 +161,16 @@ function tur(iz: Izlenen): void {
 
 async function planYukle(iz: Izlenen, dosya: string): Promise<void> {
   iz.planDurum = "yukleniyor";
+  const baski = iz.gonderilen;
+  const guncel = () => iz.gonderilen === baski && izlenenler.get(`${iz.host}:${iz.port}`) === iz;
   const bas = Date.now();
   try {
     const kuyruk = await moonrakerGcodeKuyrugu(iz.host, iz.port, dosya);
-    if (iz.dosya !== dosya) return;
+    if (!guncel()) return;
     if (!onIsitmaKullaniyorMu(kuyruk)) { iz.planDurum = "gereksiz"; return; }
     const planlayici = new IsitmaPlanlayici();
     const bayt = await moonrakerGcodeAkisi(iz.host, iz.port, dosya, (b) => planlayici.besle(b));
-    if (iz.dosya !== dosya) return; // indirme sürerken baskı değişti
+    if (!guncel()) return; // indirme sürerken baskı değişti
     const plan = planlayici.bitir();
     iz.plan = plan;
     iz.planDurum = plan.degisimler.length ? "hazir" : "gereksiz";
@@ -164,7 +180,7 @@ async function planYukle(iz: Izlenen, dosya: string): Promise<void> {
       `${plan.degisimler.length} kafa değişimi`,
     );
   } catch (e) {
-    if (iz.dosya !== dosya) return;
+    if (!guncel()) return;
     iz.planDurum = "hata";
     iz.hataZamani = Date.now();
     console.warn(`[isitma-telafisi] ${iz.host} ${dosya} okunamadı:`, e instanceof Error ? e.message : e);

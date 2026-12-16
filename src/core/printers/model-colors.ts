@@ -381,6 +381,40 @@ export async function readModelBundleAralikli(
   };
 }
 
+/** Eski kayıtlarda yalnız renkler eksikse görsel, gramaj ve tam plaka indirilmez. */
+export async function readModelColorsAralikli(
+  oku: AralikOkuyucu, size: number, fileType: string,
+): Promise<ModelColorInfo> {
+  if (size <= 0) throw new Error("Dosya boş");
+  if (/^(gcode|gco|g)$/i.test(fileType)) {
+    const n = 350_000; // readModelColors ile aynı pencereler
+    const chunks = size <= n * 2 ? [await oku(0, size - 1)] :
+      await Promise.all([oku(0, n - 1), oku(size - n, size - 1)]);
+    const colors = parseGcodeText(chunks.map(chunk => chunk.toString("latin1")).join("\n"));
+    return { colors, source: colors.length ? "gcode" : "none", fileKind: "gcode" };
+  }
+  if (fileType.toLowerCase() !== "3mf") return { colors: [], source: "none", fileKind: "other" };
+  const entries = await zipDizini(oku, size);
+  if (!entries) throw new Error("Plaka dizini okunamadı");
+  const files: Record<string, Uint8Array> = {};
+  const parse = (text: string | null = null): ModelColorInfo => ({
+    ...parse3mfAcik({ files, adlar: entries.map(g => g.ad), gcodeMetni: () => text }), fileKind: "3mf",
+  });
+  for (const pattern of [/slice_info\.config$/i, /project_settings\.config$/i]) {
+    const entry = entries.find(g => pattern.test(g.ad));
+    if (!entry) continue;
+    const data = await zipGirdiVerisi(oku, entry);
+    if (!data) continue;
+    files[entry.ad] = data;
+    const info = parse();
+    if (info.colors.length) return info;
+  }
+  const plate = entries.find(g => /Metadata\/.*plate.*\.gcode$/i.test(g.ad)) ??
+    entries.find(g => /\.gcode$/i.test(g.ad));
+  const prefix = plate && await zipGirdiVerisi(oku, plate, 400_000);
+  return parse(prefix?.toString("latin1") ?? null);
+}
+
 export function readModelColors(filePath: string): ModelColorInfo {
   const lower = filePath.toLowerCase();
   const is3mf = lower.endsWith(".3mf"); // .gcode.3mf dahil

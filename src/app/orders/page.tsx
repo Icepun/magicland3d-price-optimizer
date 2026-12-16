@@ -12,7 +12,9 @@ import {
 } from "react";
 import { createPortal } from "react-dom";
 import { useKaliciSecim } from "@/lib/kalici-secim";
-import { gunlereBol } from "./gun-basliklari";
+import { gunAnahtari, gunlereBol } from "./gun-basliklari";
+import { gunOzetleri, type DayBucket } from "./gun-ozetleri";
+import { gorunurSaat } from "@/lib/gorunur-saat";
 import { useIsClient, useDakika } from "@/lib/client-state";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useVirtualizer } from "@tanstack/react-virtual";
@@ -79,8 +81,9 @@ import {
   savePrepDone,
   type PrepItem,
 } from "./hazirlik";
+import { prepProgressFor } from "@/core/prep-list";
+import { patchPrep, PrepWriter } from "@/core/prep-writer";
 import {
-  countsAsSale,
   countsInSummary,
   filterOrdersBeforeStatus,
   statusChipCounts,
@@ -155,6 +158,7 @@ interface UnifiedOrder {
   actualOrderFee?: boolean;
   actualPaymentFee?: boolean;
   actualCargo?: boolean;
+  actualReturnCargo?: number | null;
   unmatchedCount?: number;
   /** Komisyonu bilinmediği için kâra girmeyen satır sayısı. */
   commissionUnknownCount?: number;
@@ -178,8 +182,9 @@ interface UnifiedOrder {
     returnActual: boolean;
     serviceFeeActual: boolean;
     penalty?: number;
-    /** Gidiş kargosuna uyan kural yok → kargo 0 sayıldı. */
+    /** Gidiş kargosu için tutar bilinmiyor. */
     cargoRuleMissing?: boolean;
+    returnCargoMissing?: boolean;
   } | null;
   /** Kârdan düşülen ceza: gecikme + kusurlu ürün bedeli (Trendyol, TL). */
   penalty?: number;
@@ -424,56 +429,7 @@ function fmtDate(iso: string | null) {
   }
 }
 
-/** Bir tarihin "hangi gün" karşılığı — yerel güne göre (Türkiye'de yaz saati yok). */
-function dayKey(date: Date): string {
-  return `${date.getFullYear()}-${date.getMonth()}-${date.getDate()}`;
-}
 
-interface DayBucket {
-  orderCount: number;
-  revenue: number;
-  profit: number;
-  /** Maliyeti eksik olduğu için kârı yarım hesaplanan sipariş sayısı. */
-  incompleteOrders: number;
-}
-const emptyDayBucket = (): DayBucket => ({
-  orderCount: 0,
-  revenue: 0,
-  profit: 0,
-  incompleteOrders: 0,
-});
-
-/**
- * "Bugün ne geldi, ne kazandım" özeti. Rakamlar sunucudan gelen siparişlerin AYNISI —
- * burada yeni bir hesap yapılmaz, yalnız toplanır. Toplama girme koşulu 30 günlük özetle
- * birebir aynı yerden (countsInSummary) okunur ki iki rakam birbirini tutsun.
- */
-function bucketForDay(orders: UnifiedOrder[], key: string | null): DayBucket {
-  const bucket = emptyDayBucket();
-  if (!key) return bucket;
-  for (const order of orders) {
-    if (!order.date) continue;
-    const date = new Date(order.date);
-    if (Number.isNaN(date.getTime()) || dayKey(date) !== key) continue;
-    if (!countsAsSale(order)) {
-      // İade edilen siparişin kargo zararı: ciroya girmez, kârdan düşer (ay özetiyle aynı kural).
-      if (
-        order.statusKind === "cancelled" &&
-        order.returnLoss &&
-        !order.dataIncomplete &&
-        (order.currency || "TRY").trim().toUpperCase() === "TRY"
-      ) {
-        bucket.profit -= order.returnLoss.loss;
-      }
-      continue;
-    }
-    bucket.orderCount += 1;
-    bucket.revenue += order.total;
-    bucket.profit += order.profit ?? 0;
-    if (order.profit == null || order.profitPartial) bucket.incompleteOrders += 1;
-  }
-  return bucket;
-}
 
 const EMPTY_BUCKET: SummaryBucket = {
   revenue: 0,
@@ -689,54 +645,33 @@ export default function OrdersPage() {
   // Yerel değişiklik sayacı + bekleyen yazma: okuma sürerken atılan işaret, dönen ESKİ okumayla
   // ezilmesin (eskiden yükleme bitince açılışta tıklanan kutular boşalıyordu).
   const isaretSurumu = useRef(0);
-  const bekleyenYazma = useRef(0);
+  const [prepWriter] = useState(() => new PrepWriter());
   const isaretleriOku = useCallback(async () => {
-    const surum = isaretSurumu.current;
+    if (prepWriter.pending) return;
+    const surum = ++isaretSurumu.current;
     const keys = await loadPrepDone();
-    if (keys == null) return; // okunamadı → elimizdekini koru
-    if (surum !== isaretSurumu.current || bekleyenYazma.current > 0) return;
-    setPrepDone((cur) =>
-      cur.length === keys.length && keys.every((k) => cur.includes(k)) ? cur : keys
-    );
-  }, []);
+    if (!keys || surum !== isaretSurumu.current || prepWriter.pending) return;
+    const next = new Set(keys);
+    setPrepDone((cur) => cur.length === next.size && cur.every((key) => next.has(key)) ? cur : keys);
+  }, [prepWriter]);
   useEffect(() => {
     void isaretleriOku();
-    // Hazırlık açıkken telefonda atılan işaretler de görünsün (paketleme iki cihazda sürebiliyor).
     if (view !== "hazirlik") return;
     const t = setInterval(() => {
       if (!pencereGizliMi()) void isaretleriOku();
     }, 15_000);
     return () => clearInterval(t);
   }, [view, isaretleriOku]);
-  const prepDoneSet = useMemo(() => new Set(prepDone), [prepDone]);
-  const togglePrepDone = (key: string) => {
-    const hedef = !prepDone.includes(key);
-    const uygula = (isaretle: boolean) =>
-      setPrepDone((cur) =>
-        isaretle ? (cur.includes(key) ? cur : [...cur, key]) : cur.filter((k) => k !== key)
-      );
-    isaretSurumu.current += 1;
-    bekleyenYazma.current += 1;
-    uygula(hedef); // ekran beklemez
-    void savePrepDone(key, hedef).then((ok) => {
-      bekleyenYazma.current -= 1;
+  const prepKeys = useMemo(() => new Set(prepDone), [prepDone]);
+  const writePrep = (keys: string[], done: boolean, reset = false) => {
+    isaretSurumu.current++;
+    void prepWriter.write(keys, done, prepKeys,
+      (changes) => setPrepDone((cur) => patchPrep(cur, changes)),
+      () => reset ? clearPrepDone(keys) : savePrepDone(keys, done)
+    ).then((ok) => {
       if (ok) return;
-      isaretSurumu.current += 1;
-      uygula(!hedef);
-      toast.error("İşaret kaydedilemedi", { description: "Bağlantını kontrol edip tekrar dene." });
-    });
-  };
-  const resetPrepDone = () => {
-    const onceki = prepDone;
-    isaretSurumu.current += 1;
-    bekleyenYazma.current += 1;
-    setPrepDone([]);
-    void clearPrepDone().then((ok) => {
-      bekleyenYazma.current -= 1;
-      if (ok) return;
-      isaretSurumu.current += 1;
-      setPrepDone(onceki);
-      toast.error("Liste sıfırlanamadı", { description: "Bağlantını kontrol edip tekrar dene." });
+      toast.error(reset ? "Liste sıfırlanamadı" : "İşaret kaydedilemedi", { description: "Bağlantını kontrol edip tekrar dene." });
+      void isaretleriOku();
     });
   };
 
@@ -766,16 +701,11 @@ export default function OrdersPage() {
   // Gün sınırı yalnız tarayıcıda hesaplanır (sunucu saatiyle oynamasın); gün anahtarı gün
   // içinde değişmediği için toplamlar boşuna yeniden hesaplanmaz.
   const clientNow = useClientNow();
-  const todayKey = clientNow == null ? null : dayKey(new Date(clientNow));
-  const yesterdayKey =
-    clientNow == null ? null : dayKey(new Date(clientNow - 86_400_000));
-  const todayBucket = useMemo(
-    () => bucketForDay(orders, todayKey),
-    [orders, todayKey]
-  );
-  const yesterdayBucket = useMemo(
-    () => bucketForDay(orders, yesterdayKey),
-    [orders, yesterdayKey]
+  const todayKey = clientNow == null ? null : gunAnahtari(clientNow);
+  const yesterdayKey = clientNow == null ? null : gunAnahtari(clientNow - 86_400_000);
+  const { today: todayBucket, yesterday: yesterdayBucket } = useMemo(
+    () => gunOzetleri(orders, todayKey, yesterdayKey),
+    [orders, todayKey, yesterdayKey]
   );
   /** Gönderilmeyi bekleyen siparişler — hazırlık listesinin kapsamıyla aynı. */
   const openOrderCount = useMemo(
@@ -992,7 +922,14 @@ export default function OrdersPage() {
 
   // Hazırlık listesi üstteki platform/arama filtrelerine uyar, durum çipine uymaz:
   // kapsamı zaten "gönderilmeyi bekleyenler".
-  const prepItems = useMemo(() => buildPrepItems(beforeStatus), [beforeStatus]);
+  const groupedPrep = useMemo(() => buildPrepItems(beforeStatus), [beforeStatus]);
+  const { rows: prepItems, complete: prepDoneSet, marked } = useMemo(
+    () => prepProgressFor(groupedPrep, prepKeys), [groupedPrep, prepKeys]
+  );
+  const togglePrepDone = (item: PrepItem) => {
+    const done = !prepDoneSet.has(item.key);
+    writePrep(item.marks.map((m) => m.key).filter((key) => prepKeys.has(key) !== done), done);
+  };
   const prepUnitTotal = useMemo(
     () => prepItems.reduce((sum, item) => sum + item.quantity, 0),
     [prepItems]
@@ -1002,10 +939,7 @@ export default function OrdersPage() {
     for (const item of prepItems) for (const no of item.orderNumbers) numbers.add(no);
     return numbers.size;
   }, [prepItems]);
-  const prepDoneCount = useMemo(
-    () => prepItems.filter((item) => prepDoneSet.has(item.key)).length,
-    [prepItems, prepDoneSet]
-  );
+  const prepDoneCount = prepDoneSet.size;
   const prepProgress = prepItems.length ? prepDoneCount / prepItems.length : 0;
 
   // ── Sayfalama ──────────────────────────────────────────────────────────────
@@ -1048,8 +982,7 @@ export default function OrdersPage() {
   }, [scrollEl, isLoading, platform, status, filtered.length, safePage, pageSize, onlyIncomplete, view]);
 
   // Gün başlıkları (Bugün · Dün · 7 Ekim Çarşamba) listenin satırı olarak araya girer.
-  const simdiGun = useClientNow();
-  const satirlar = useMemo(() => gunlereBol(pageItems, simdiGun ?? 0), [pageItems, simdiGun]);
+  const satirlar = useMemo(() => gunlereBol(pageItems, clientNow ?? 0), [pageItems, clientNow]);
   const sik = yogunluk === "sik";
   // TanStack Virtual callback tabanlı API döndürür; React Compiler bu bileşeni bilinçli olarak atlar.
   // eslint-disable-next-line react-hooks/incompatible-library
@@ -1522,7 +1455,7 @@ export default function OrdersPage() {
           progress={prepProgress}
           loading={isLoading}
           onToggle={togglePrepDone}
-          onReset={resetPrepDone}
+          onReset={() => writePrep(marked, false, true)}
         />
       ) : isLoading ? (
         <div className="space-y-2">
@@ -1677,21 +1610,14 @@ const STALE_AFTER_MS = 10 * 60_000;
 // Bağıl zaman metni kendi kendini tazelesin diye yarım dakikada bir tikleyen saat. Değer kovalara
 // yuvarlanır (aynı render turunda aynı sonucu vermek zorunda) ve sunucuda null döner — böylece
 // metin yalnız tarayıcıda üretilir, sunucu/tarayıcı saat farkı ekranı bozmaz.
-const CLOCK_TICK_MS = 30_000;
-function subscribeClock(onChange: () => void): () => void {
-  const timer = setInterval(onChange, CLOCK_TICK_MS);
-  return () => clearInterval(timer);
-}
-function clockSnapshot(): number {
-  return Math.floor(Date.now() / CLOCK_TICK_MS) * CLOCK_TICK_MS;
-}
+const siparisSaati = gorunurSaat(30_000);
 function clockServerSnapshot(): null {
   return null;
 }
 function useClientNow(): number | null {
   return useSyncExternalStore<number | null>(
-    subscribeClock,
-    clockSnapshot,
+    siparisSaati.abone,
+    siparisSaati.oku,
     clockServerSnapshot
   );
 }
@@ -2136,6 +2062,7 @@ function ToplamaYazdirmaSayfasi({
               <td style={{ padding: "6px 8px 6px 0" }}>
                 {item.name}
                 {item.madeToOrder ? " (sipariş üzerine)" : ""}
+                {!doneSet.has(item.key) && item.readyQuantity > 0 ? ` (${item.quantity - item.readyQuantity} kaldı)` : ""}
               </td>
               <td style={{ padding: "6px 0", fontFamily: "ui-monospace, monospace", fontSize: 11 }}>
                 {item.orderNumbers.join(", ")}
@@ -2171,7 +2098,7 @@ function PrepPanel({
   doneCount: number;
   progress: number;
   loading: boolean;
-  onToggle: (key: string) => void;
+  onToggle: (item: PrepItem) => void;
   onReset: () => void;
 }) {
   if (loading) {
@@ -2238,7 +2165,7 @@ function PrepPanel({
               </span>
             )}
             <div className="flex items-center gap-1">
-              {doneCount > 0 && (
+              {items.some((item) => item.readyQuantity > 0) && (
                 <Button
                   variant="ghost"
                   size="sm"
@@ -2246,7 +2173,7 @@ function PrepPanel({
                   onClick={onReset}
                 >
                   <RotateCcw className="h-3.5 w-3.5" />
-                  İşaretleri temizle
+                  Listedeki işaretleri temizle
                 </Button>
               )}
               {/* Kâğıt toplama listesi — atölyede ekran yerine kalemle işaretlemek için. */}
@@ -2283,8 +2210,8 @@ function PrepPanel({
                 <div className="flex items-center gap-3 px-3 py-2.5">
                   <button
                     type="button"
-                    onClick={() => onToggle(item.key)}
-                    aria-pressed={done}
+                    onClick={() => onToggle(item)}
+                    aria-pressed={!done && item.readyQuantity > 0 ? "mixed" : done}
                     title={done ? "İşareti kaldır" : "Hazır olarak işaretle"}
                     className={cn(
                       "flex h-6 w-6 shrink-0 items-center justify-center rounded-md border transition-all duration-200 active:scale-90",
@@ -2306,7 +2233,7 @@ function PrepPanel({
 
                   <button
                     type="button"
-                    onClick={() => onToggle(item.key)}
+                    onClick={() => onToggle(item)}
                     className="min-w-0 flex-1 text-left"
                   >
                     <p
@@ -2318,6 +2245,9 @@ function PrepPanel({
                       {item.name}
                     </p>
                     <div className="mt-0.5 flex flex-wrap items-center gap-1 text-[10px] text-muted-foreground">
+                      {!done && item.readyQuantity > 0 && (
+                        <span className="text-emerald-400">{item.readyQuantity} hazır · {item.quantity - item.readyQuantity} kaldı</span>
+                      )}
                       {item.orderNumbers.slice(0, 3).map((no) => (
                         <span
                           key={no}
@@ -3023,7 +2953,10 @@ const OrderRow = memo(function OrderRow({
                       </div>
                     )}
                     {order.returnLoss.cargoRuleMissing && (
-                      <p className="text-[10px] text-[#C9D2F2]">Gidiş kargosu için kural yok — zarar eksik olabilir.</p>
+                      <p className="text-[10px] text-[#C9D2F2]">Gidiş kargosu belirlenemedi. İade zararı eksik olabilir.</p>
+                    )}
+                    {order.returnLoss.returnCargoMissing && (
+                      <p className="text-[10px] text-[#C9D2F2]">Dönüş kargosu belirlenemedi. İade zararı eksik olabilir.</p>
                     )}
                     <p className="text-[10px] text-muted-foreground/70">Satış tutarı ve komisyon iade edildi.</p>
                   </div>
@@ -3072,6 +3005,14 @@ const OrderRow = memo(function OrderRow({
                     <span className="shrink-0 whitespace-nowrap tabular-nums text-muted-foreground">
                       −{fmtMoney2(order.cargoCost ?? 0, orderCurrency)}
                     </span>
+                  </div>
+                )}
+                {!isCancelled && order.actualReturnCargo != null && order.actualReturnCargo > 0 && (
+                  <div className="flex items-center justify-between text-[10px]">
+                    <span className="flex items-center gap-1 text-muted-foreground">
+                      Kısmi iade dönüş kargosu <GercekRozeti />
+                    </span>
+                    <span className="tabular-nums text-red-300">−{fmtMoney2(order.actualReturnCargo, orderCurrency)}</span>
                   </div>
                 )}
                 {/* Fazla desi: pazaryeri ürün desisinden büyük kesti — itiraz edilebilir. */}

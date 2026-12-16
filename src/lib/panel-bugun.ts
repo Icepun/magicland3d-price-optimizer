@@ -9,6 +9,10 @@
  */
 export const YAZICI_BAYAT_MS = 2 * 60_000;
 
+export function yaziciDurumuGuncel(updatedAtMs: number | null, nowMs: number): boolean {
+  return updatedAtMs != null && Number.isFinite(updatedAtMs) && Math.abs(nowMs - updatedAtMs) <= YAZICI_BAYAT_MS;
+}
+
 export interface YaziciSatiri {
   name: string;
   status: string;
@@ -27,14 +31,15 @@ export interface BugunYazici {
 export function yaziciOzeti(satirlar: readonly YaziciSatiri[], nowMs: number): BugunYazici {
   const out: BugunYazici = { bosta: [], sorunlu: [], basiyor: 0, bilinmiyor: 0 };
   for (const y of satirlar) {
-    if (y.updatedAtMs == null || nowMs - y.updatedAtMs > YAZICI_BAYAT_MS) {
+    if (!yaziciDurumuGuncel(y.updatedAtMs, nowMs)) {
       out.bilinmiyor++;
       continue;
     }
     if (!y.online) continue; // çevrimdışı yazıcı "boşta" değil
     if (y.status === "printing") out.basiyor++;
     else if (y.status === "error" || y.status === "paused") out.sorunlu.push(y.name);
-    else out.bosta.push(y.name); // idle / finished / bilinmeyen-ama-çevrimiçi
+    else if (y.status === "idle" || y.status === "finished") out.bosta.push(y.name);
+    else out.bilinmiyor++;
   }
   return out;
 }

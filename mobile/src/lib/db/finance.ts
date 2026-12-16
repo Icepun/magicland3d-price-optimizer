@@ -1,3 +1,4 @@
+import { ayniGiderOdemesi, GIDER_CAKISMASI, GIDER_ISTEK_KIMLIGI, giderOdemeTarihi } from "@core/gider-odeme";
 import { execute, query, writeBatch } from "@/lib/turso";
 import { ensureFinanceSchema, ensureManualOrderSchema } from "@/lib/db/schema";
 import { FINANCE_CALCULATION_VERSION } from "@core/finance-version";
@@ -22,6 +23,12 @@ export interface OrderFinanceSnapshotInput {
   profitSource?: "calculated" | "platform";
   estimatedCommission?: number;
   actualCommission?: number | null;
+  cargoContext?: string | null;
+  cargo?: number | null;
+  actualFees?: number | null;
+  inputVatCredit?: number | null;
+  outputVat?: number | null;
+  returnLoss?: { loss: number; inputVatCredit: number };
   /**
    * Siparişin KALEMLERİ — ürün bazlı satış geçmişinin tek kaynağı (`OrderItemSnapshot`).
    *
@@ -139,7 +146,11 @@ export function tlToKurus(value: number): number {
   return sign * rounded;
 }
 
-function validateExpenseInput(input: ActualExpenseInput): void {
+export function yeniGiderIstekKimligi(): string {
+  return genId("odeme_");
+}
+
+function validateExpenseInput(input: ActualExpenseInput): string {
   if (!input.name.trim() || input.name.trim().length > 120) {
     throw new Error("Gider adı 1-120 karakter olmalı.");
   }
@@ -150,7 +161,8 @@ function validateExpenseInput(input: ActualExpenseInput): void {
   ) {
     throw new Error("Gider tutarı geçersiz.");
   }
-  if (!Number.isFinite(asDate(input.paidAt).getTime())) {
+  const date = giderOdemeTarihi(input.paidAt);
+  if (!date) {
     throw new Error("Ödeme tarihi geçersiz.");
   }
   if ((input.category?.trim().length ?? 0) > 60) {
@@ -159,6 +171,7 @@ function validateExpenseInput(input: ActualExpenseInput): void {
   if ((input.note?.trim().length ?? 0) > 500) {
     throw new Error("Not en fazla 500 karakter olabilir.");
   }
+  return date.toISOString();
 }
 
 function asDate(value: string | number | Date): Date {
@@ -172,14 +185,16 @@ function asDate(value: string | number | Date): Date {
   );
 }
 
+const ayFormati = new Intl.DateTimeFormat("en-CA", {
+  timeZone: ISTANBUL_TZ,
+  year: "numeric",
+  month: "2-digit",
+});
+
 function monthKey(value: string | number | Date): string | null {
   const date = asDate(value);
   if (!Number.isFinite(date.getTime())) return null;
-  const parts = new Intl.DateTimeFormat("en-CA", {
-    timeZone: ISTANBUL_TZ,
-    year: "numeric",
-    month: "2-digit",
-  }).formatToParts(date);
+  const parts = ayFormati.formatToParts(date);
   const year = parts.find((part) => part.type === "year")?.value;
   const month = parts.find((part) => part.type === "month")?.value;
   return year && month ? `${year}-${month}` : null;
@@ -234,7 +249,9 @@ const REPLACE_PROFIT_SQL = `
   OR ("OrderFinanceSnapshot"."profitKurus" IS NULL AND excluded."profitKurus" IS NOT NULL)
   OR (excluded."profitSource" = 'platform'
       AND (COALESCE("OrderFinanceSnapshot"."profitSource", 'calculated') <> 'platform'
-           OR "OrderFinanceSnapshot"."actualCommissionKurus" IS NOT excluded."actualCommissionKurus"))
+           OR "OrderFinanceSnapshot"."actualCommissionKurus" IS NOT excluded."actualCommissionKurus"
+           OR (excluded."actualFeesKurus" IS NOT NULL
+               AND "OrderFinanceSnapshot"."actualFeesKurus" IS NOT excluded."actualFeesKurus")))
   OR ("OrderFinanceSnapshot"."profitPartial" = 1
       AND excluded."profitPartial" = 0
       AND excluded."profitKurus" IS NOT NULL)
@@ -276,16 +293,36 @@ export async function syncOrderFinanceSnapshots(
   // tüm siparişleri yeniden yazıyordu — telefondan uzak Turso'ya yüzlerce gereksiz yazma.
   // Önce mevcut satırları TEK sorguda oku, birebir aynı olanları atla.
   // (Masaüstündeki persistOrderFinanceSnapshots ile aynı yaklaşım.)
-  const existing = new Map<string, { rev: number; profit: number | null; partial: number; status: string; cur: string; src: string; est: number | null; act: number | null }>();
-  try {
+  // Her iki okuma da eldeki siparişlerin tarih aralığıyla sınırlı.
+  // Özellikle kargo bağlamı için yılların verisini telefona indirmeyelim.
+  let enEski = Infinity;
+  let enYeni = -Infinity;
+  for (const snapshot of snapshots) {
+    const t = asDate(snapshot.orderedAt).getTime();
+    if (!Number.isFinite(t)) continue;
+    enEski = Math.min(enEski, t);
+    enYeni = Math.max(enYeni, t);
+  }
+  if (!Number.isFinite(enEski)) return;
+  const kurus = (v: number | null | undefined) => v != null && Number.isFinite(v) ? tlToKurus(v) : null;
+  const existing = new Map<string, {
+    // Eksik verinin kayıtlı iadeyi silmemesi için ayrı karşılaştırılır.
+    context: string | null; fees: number | null; loss: number | null; lossVat: number | null;
+    rev: number; profit: number | null; partial: number; status: string; cur: string; src: string; est: number | null; act: number | null }>();
+  // Karşılaştırma yarım kaldıysa yazma. Aksi halde ağ kesintisi tüm geçmişi değişmiş gösterir.
+  {
     const rows = await query<{
       platform: string; externalOrderId: string; revenueKurus: number; profitKurus: number | null;
       profitPartial: number; statusKind: string; currency: string;
       profitSource: string | null; estimatedCommissionKurus: number | null; actualCommissionKurus: number | null;
+      cargoContext: string | null; actualFeesKurus: number | null; returnLossKurus: number | null; returnLossVatKurus: number | null;
     }>(
       `SELECT platform, externalOrderId, revenueKurus, profitKurus, profitPartial, statusKind,
-              currency, profitSource, estimatedCommissionKurus, actualCommissionKurus
-         FROM "OrderFinanceSnapshot"`
+              currency, profitSource, estimatedCommissionKurus, actualCommissionKurus,
+              cargoContext, actualFeesKurus, returnLossKurus, returnLossVatKurus
+         FROM "OrderFinanceSnapshot"
+        WHERE ${dbEpochMs("orderedAt")} BETWEEN ? AND ?`,
+      [enEski, enYeni]
     );
     for (const r of rows) {
       existing.set(`${r.platform}\u0000${r.externalOrderId}`, {
@@ -294,10 +331,12 @@ export async function syncOrderFinanceSnapshots(
         src: String(r.profitSource ?? "calculated"),
         est: r.estimatedCommissionKurus == null ? null : Number(r.estimatedCommissionKurus),
         act: r.actualCommissionKurus == null ? null : Number(r.actualCommissionKurus),
+        context: r.cargoContext ?? null,
+        fees: r.actualFeesKurus == null ? null : Number(r.actualFeesKurus),
+        loss: r.returnLossKurus == null ? null : Number(r.returnLossKurus),
+        lossVat: r.returnLossVatKurus == null ? null : Number(r.returnLossVatKurus),
       });
     }
-  } catch {
-    // Okuma başarısızsa (ör. kolon henüz yok) hepsini yaz — eski davranış, veri kaybı yok.
   }
 
   const changed = snapshots.filter((s) => {
@@ -307,6 +346,9 @@ export async function syncOrderFinanceSnapshots(
     // yeniden yazılmazsa Raporlar (donmuş kâr) eski, reklamsız rakamı göstermeye devam eder.
     if (zorlaBu(s)) return true;
     return (
+      (s.cargoContext != null && e.context !== s.cargoContext) ||
+      (s.actualFees != null && e.fees !== kurus(s.actualFees)) ||
+      (s.returnLoss != null && (e.loss !== kurus(s.returnLoss.loss) || e.lossVat !== kurus(s.returnLoss.inputVatCredit))) ||
       e.rev !== tlToKurus(s.revenue) ||
       e.profit !== (s.profit == null ? null : tlToKurus(s.profit)) ||
       e.partial !== (s.profitPartial ? 1 : 0) ||
@@ -317,43 +359,35 @@ export async function syncOrderFinanceSnapshots(
       e.act !== (s.actualCommission == null ? null : tlToKurus(s.actualCommission))
     );
   });
-  /**
-   * KALEMİ HİÇ YAZILMAMIŞ siparişler — finansal değerleri değişmese bile kalemleri yazılmalı.
-   * Mobil eskiden kalem yazmıyordu; o dönemde telefonun yazdığı siparişlerin ürün kırılımı boş
-   * kaldı ve pazaryeri penceresi kayınca bir daha türetilemez. Bu okuma o deliği kapatır.
-   */
-  const kalemliSiparisler = new Set<string>();
-  try {
-    // Yalnız ELDEKİ siparişlerin penceresi okunur: `OrderItemSnapshot` kalıcı bir geçmiş
-    // (yıllarca birikir), tamamını her senkronda çekmek boşuna ağ ve bellek olurdu.
-    const enEski = Math.min(
-      ...snapshots.map((s) => asDate(s.orderedAt).getTime()).filter((n) => Number.isFinite(n))
+  // Eski bir kesintiden sonra ilk kalem bulunabilir ama devamı veya yeni durum eksik kalabilir.
+  // Tüm detayları indirmek yerine her sipariş için adet ve durum aralığı yeterli.
+  const kalemler = new Map<string, { adet: number; ilk: string; son: string }>();
+  if (snapshots.some(s => s.items?.length || s.statusKind === "cancelled")) {
+    const rows = await query<{
+      platform: string; externalOrderId: string; adet: number; ilk: string; son: string;
+    }>(
+      `SELECT platform, externalOrderId, COUNT(*) AS adet, MIN(statusKind) AS ilk, MAX(statusKind) AS son
+         FROM "OrderItemSnapshot"
+        WHERE ${dbEpochMs("orderedAt")} BETWEEN ? AND ?
+        GROUP BY platform, externalOrderId`,
+      [enEski, enYeni]
     );
-    const rows = await query<{ platform: string; externalOrderId: string }>(
-      `SELECT DISTINCT platform, externalOrderId FROM "OrderItemSnapshot"
-        WHERE ${dbEpochMs("orderedAt")} >= ?`,
-      [Number.isFinite(enEski) ? enEski : 0]
-    );
-    for (const r of rows) kalemliSiparisler.add(`${r.platform}\u0000${r.externalOrderId}`);
-  } catch {
-    // Tablo yoksa/okunamıyorsa kalemleri yazmayı dene — en kötü ihtimalle yazma da düşer.
+    for (const r of rows) kalemler.set(`${r.platform}\u0000${r.externalOrderId}`, r);
   }
-  const kalemiEksik = snapshots.filter(
-    (s) =>
-      (s.items?.length ?? 0) > 0 &&
-      !kalemliSiparisler.has(`${s.platform}\u0000${s.externalOrderId}`)
-  );
-
-  if (changed.length === 0 && kalemiEksik.length === 0) return;
+  const kalemiEksik = (s: OrderFinanceSnapshotInput) => {
+    const eski = kalemler.get(`${s.platform}\u0000${s.externalOrderId}`);
+    if (!s.items?.length) {
+      return s.statusKind === "cancelled" && eski && (eski.ilk !== s.statusKind || eski.son !== s.statusKind);
+    }
+    return !eski || eski.adet < s.items.length || eski.ilk !== s.statusKind || eski.son !== s.statusKind;
+  };
 
   const now = new Date().toISOString();
   // Zorlama açıkken koşul genişler; kapalıyken ifade birebir eski haliyle kalır.
   const replaceSql = zorlaKarYaz ? `(${REPLACE_PROFIT_SQL}) OR (${FORCE_PROFIT_SQL})` : REPLACE_PROFIT_SQL;
-  const statements = changed
-    .filter((snapshot) => snapshot.platform !== "manual")
-    .filter((snapshot) => Number.isFinite(asDate(snapshot.orderedAt).getTime()))
-    .map((snapshot) => ({ snapshot, kosul: zorlaBu(snapshot) ? replaceSql : REPLACE_PROFIT_SQL }))
-    .map(({ snapshot, kosul }) => ({
+  const toplamKomutu = (snapshot: OrderFinanceSnapshotInput) => {
+    const kosul = zorlaBu(snapshot) ? replaceSql : REPLACE_PROFIT_SQL;
+    return {
       // DEĞİŞTİRME KOŞULU masaüstündeki shouldReplaceCapturedProfit ile BİREBİR olmalı
       // (src/lib/order-finance-snapshots.ts). Eskiden mobilde "platform kaynaklı kâr" maddesi
       // YOKTU ve profitSource/komisyon kolonlarına hiç yazılmıyordu → mobil, masaüstünün gerçek
@@ -362,8 +396,10 @@ export async function syncOrderFinanceSnapshots(
               ("id", "platform", "externalOrderId", "orderNumber", "orderedAt",
                "revenueKurus", "profitKurus", "profitPartial", "statusKind",
                "currency", "syncedAt", "calculationVersion",
-               "profitSource", "estimatedCommissionKurus", "actualCommissionKurus")
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+               "profitSource", "estimatedCommissionKurus", "actualCommissionKurus",
+               "cargoContext", "cargoKurus", "actualFeesKurus", "inputVatCreditKurus",
+               "outputVatKurus", "returnLossKurus", "returnLossVatKurus")
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT ("platform", "externalOrderId") DO UPDATE SET
               "orderNumber" = excluded."orderNumber",
               "orderedAt" = excluded."orderedAt",
@@ -379,6 +415,17 @@ export async function syncOrderFinanceSnapshots(
                 THEN excluded."estimatedCommissionKurus" ELSE "OrderFinanceSnapshot"."estimatedCommissionKurus" END,
               "actualCommissionKurus" = CASE WHEN ${kosul}
                 THEN excluded."actualCommissionKurus" ELSE "OrderFinanceSnapshot"."actualCommissionKurus" END,
+              "cargoContext" = COALESCE(excluded."cargoContext", "OrderFinanceSnapshot"."cargoContext"),
+              "returnLossKurus" = COALESCE(excluded."returnLossKurus", "OrderFinanceSnapshot"."returnLossKurus"),
+              "returnLossVatKurus" = COALESCE(excluded."returnLossVatKurus", "OrderFinanceSnapshot"."returnLossVatKurus"),
+              "actualFeesKurus" = CASE WHEN ${kosul}
+                THEN excluded."actualFeesKurus" ELSE "OrderFinanceSnapshot"."actualFeesKurus" END,
+              "cargoKurus" = CASE WHEN ${kosul}
+                THEN COALESCE(excluded."cargoKurus", "OrderFinanceSnapshot"."cargoKurus") ELSE "OrderFinanceSnapshot"."cargoKurus" END,
+              "inputVatCreditKurus" = CASE WHEN ${kosul}
+                THEN COALESCE(excluded."inputVatCreditKurus", "OrderFinanceSnapshot"."inputVatCreditKurus") ELSE "OrderFinanceSnapshot"."inputVatCreditKurus" END,
+              "outputVatKurus" = CASE WHEN ${kosul}
+                THEN COALESCE(excluded."outputVatKurus", "OrderFinanceSnapshot"."outputVatKurus") ELSE "OrderFinanceSnapshot"."outputVatKurus" END,
               "revenueKurus" = excluded."revenueKurus",
               "statusKind" = excluded."statusKind",
               "currency" = excluded."currency",
@@ -402,22 +449,19 @@ export async function syncOrderFinanceSnapshots(
         snapshot.profitSource ?? "calculated",
         snapshot.estimatedCommission == null ? null : tlToKurus(snapshot.estimatedCommission),
         snapshot.actualCommission == null ? null : tlToKurus(snapshot.actualCommission),
+        snapshot.cargoContext ?? null,
+        kurus(snapshot.cargo),
+        kurus(snapshot.actualFees),
+        kurus(snapshot.inputVatCredit),
+        kurus(snapshot.outputVat),
+        kurus(snapshot.returnLoss?.loss),
+        kurus(snapshot.returnLoss?.inputVatCredit),
       ],
-    }));
-  /**
-   * KALEMLER — sipariş toplamıyla AYNI turda yazılır (masaüstü order-finance-snapshots.ts ile
-   * birebir kolon düzeni ve aynı `item:<platform>:<id>:<sıra>` kimliği). Kimlik aynı olduğu
-   * için iki cihaz aynı satırı günceller, kopya oluşmaz.
-   */
-  const kalemYazilacak = [
-    ...changed,
-    ...kalemiEksik.filter((s) => !changed.includes(s)),
-  ];
-  const itemStatements = kalemYazilacak
-    .filter((s) => s.platform !== "manual" && (s.items?.length ?? 0) > 0)
-    .filter((s) => Number.isFinite(asDate(s.orderedAt).getTime()))
-    .flatMap((snapshot) =>
-      (snapshot.items ?? []).map((item, lineIndex) => ({
+    };
+  };
+
+  const itemStatements = (snapshot: OrderFinanceSnapshotInput) =>
+    (snapshot.items ?? []).map((item, lineIndex) => ({
         sql: `INSERT INTO "OrderItemSnapshot" (
                 "id","platform","externalOrderId","lineIndex","orderedAt","productId","productName",
                 "quantity","unitPriceKurus","lineRevenueKurus","statusKind","currency","syncedAt",
@@ -428,7 +472,9 @@ export async function syncOrderFinanceSnapshots(
                 "vatRate" = COALESCE(excluded."vatRate", "OrderItemSnapshot"."vatRate"),
                 "dispatchDays" = COALESCE(excluded."dispatchDays", "OrderItemSnapshot"."dispatchDays"),
                 "orderedAt" = excluded."orderedAt",
-                "productId" = excluded."productId",
+                "productId" = CASE WHEN excluded."productName" = "OrderItemSnapshot"."productName"
+                  THEN COALESCE(excluded."productId", "OrderItemSnapshot"."productId")
+                  ELSE excluded."productId" END,
                 "productName" = excluded."productName",
                 "quantity" = excluded."quantity",
                 "unitPriceKurus" = excluded."unitPriceKurus",
@@ -462,13 +508,34 @@ export async function syncOrderFinanceSnapshots(
             ? Math.round(item.dispatchDays)
             : null,
         ],
-      }))
-    );
+      }));
 
-  const hepsi = [...statements, ...itemStatements];
-  for (let offset = 0; offset < hepsi.length; offset += 50) {
-    await writeBatch(hepsi.slice(offset, offset + 50));
+  // Tek writeBatch = tek işlem. 50 komut bir hedef, bir siparişin ortasında KESİLMEZ.
+  // Ağ iki grup arasında koparsa biten her sipariş, kalemleriyle birlikte tutarlıdır.
+  const degisenler = new Set(changed);
+  let grup: Parameters<typeof writeBatch>[0] = [];
+  const pazaryeri = snapshots.filter(s => s.platform !== "manual");
+  for (const s of pazaryeri) {
+    if (!Number.isFinite(asDate(s.orderedAt).getTime())) continue;
+    const toplamDegisti = degisenler.has(s);
+    if (!toplamDegisti && !kalemiEksik(s)) continue;
+    const komutlar: Parameters<typeof writeBatch>[0] = itemStatements(s);
+    if (s.statusKind === "cancelled") {
+      // İade bilgisi gelip kalemler eksik kaldığında önceki satırlar satış hızına girmesin.
+      komutlar.push({
+        sql: `UPDATE "OrderItemSnapshot" SET "statusKind" = 'cancelled', "syncedAt" = ?
+              WHERE "platform" = ? AND "externalOrderId" = ? AND "statusKind" <> 'cancelled'`,
+        args: [now, s.platform, s.externalOrderId],
+      });
+    }
+    if (grup.length && grup.length + Number(toplamDegisti) + komutlar.length > 50) {
+      await writeBatch(grup);
+      grup = [];
+    }
+    if (toplamDegisti) grup.push(toplamKomutu(s));
+    grup.push(...komutlar);
   }
+  if (grup.length) await writeBatch(grup);
 }
 
 /**
@@ -583,35 +650,44 @@ export async function getExpenseTotalSince(fromMs: number, nowMs = Date.now()): 
   return rows.reduce((t, r) => t + giderNetKurus(Number(r.amountKurus) || 0, r.vatRate), 0);
 }
 
-export async function createActualExpense(input: ActualExpenseInput): Promise<void> {
+export async function createActualExpense(
+  input: ActualExpenseInput,
+  requestId = yeniGiderIstekKimligi()
+): Promise<void> {
+  const paidAt = validateExpenseInput(input);
+  if (!GIDER_ISTEK_KIMLIGI.test(requestId)) throw new Error("Ödeme kimliği geçersiz.");
   await ensureExpenseVatSchema();
-  validateExpenseInput(input);
+  const id = "ae:" + requestId;
   const now = new Date().toISOString();
-  await execute(
+  const values = {
+    name: input.name.trim(),
+    category: input.category?.trim() || null,
+    amountKurus: input.amountKurus,
+    paidAt,
+    note: input.note?.trim() || null,
+    vatRate: gecerliGiderKdvOrani(input.vatRate),
+  };
+  const result = await execute(
     `INSERT INTO "ActualExpense"
        ("id", "name", "category", "amountKurus", "paidAt", "note", "vatRate", "createdAt", "updatedAt")
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-    [
-      genId("ae:"),
-      input.name.trim(),
-      input.category?.trim() || null,
-      Math.round(input.amountKurus),
-      input.paidAt,
-      input.note?.trim() || null,
-      gecerliGiderKdvOrani(input.vatRate),
-      now,
-      now,
-    ]
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT("id") DO NOTHING`,
+    [id, values.name, values.category, values.amountKurus, paidAt, values.note, values.vatRate, now, now]
   );
+  if (result.rowsAffected === 0) {
+    const [saved] = await query<typeof values>(
+      `SELECT name, category, amountKurus, paidAt, note, vatRate FROM "ActualExpense" WHERE id = ?`, [id]
+    );
+    if (!saved || !ayniGiderOdemesi(saved, values)) throw new Error(GIDER_CAKISMASI);
+  }
 }
 
 export async function updateActualExpense(
   id: string,
   input: ActualExpenseInput
 ): Promise<void> {
+  const paidAt = validateExpenseInput(input);
   await ensureExpenseVatSchema();
-  validateExpenseInput(input);
-  await execute(
+  const result = await execute(
     `UPDATE "ActualExpense"
         SET "name" = ?, "category" = ?, "amountKurus" = ?, "paidAt" = ?,
             "note" = ?, "vatRate" = ?, "updatedAt" = ?
@@ -620,13 +696,14 @@ export async function updateActualExpense(
       input.name.trim(),
       input.category?.trim() || null,
       Math.round(input.amountKurus),
-      input.paidAt,
+      paidAt,
       input.note?.trim() || null,
       gecerliGiderKdvOrani(input.vatRate),
       new Date().toISOString(),
       id,
     ]
   );
+  if (result.rowsAffected === 0) throw new Error("Gider bulunamadı. Listeyi yenile.");
 }
 
 /**
@@ -663,31 +740,31 @@ export async function getMonthlyFinanceSummary(
   now = new Date()
 ): Promise<MonthlyFinanceSummary> {
   await Promise.all([ensureFinanceSchema(), ensureManualOrderSchema()]);
+  const keys = lastMonthKeys(Math.max(1, Math.min(24, monthCount)), now);
+  const startMs = Date.parse(`${keys[0]}-01T00:00:00+03:00`);
   const [snapshots, manualOrders, expenses] = await Promise.all([
     query<SnapshotRow>(
       // SELECT * — yeni kolon (returnLossKurus, masaüstü şema v61) henüz açılmamış bir veritabanında
       // adıyla istenirse sorgu düşer ve Raporlar boş kalırdı.
       `SELECT *
          FROM "OrderFinanceSnapshot"
-        WHERE "platform" <> 'manual'
-        ORDER BY "orderedAt" ASC`
+        WHERE "platform" <> 'manual'`
     ),
     query<ManualFinanceRow>(
       `SELECT "orderedAt", "revenueKurus", "profitKurus", "profitPartial",
               "statusKind", "currency", "updatedAt" AS "syncedAt"
-         FROM "ManualOrder"
-        ORDER BY "orderedAt" ASC`
+         FROM "ManualOrder"`
     ),
     query<ExpenseRow>(
       // SELECT *: `vatRate` (masaüstü v64) henüz açılmamış bir veritabanında adıyla istenirse
       // sorgu düşer ve Raporlar boş kalırdı.
       `SELECT *
          FROM "ActualExpense"
-        ORDER BY "paidAt" ASC`
+        WHERE ${dbEpochMs("paidAt")} BETWEEN ? AND ?`,
+      [startMs, now.getTime()]
     ),
   ]);
 
-  const keys = lastMonthKeys(Math.max(1, Math.min(24, monthCount)), now);
   const byMonth = new Map<string, MonthlyFinance>(
     keys.map((key) => [
       key,
@@ -732,7 +809,9 @@ export async function getMonthlyFinanceSummary(
     if (snapshot.profitKurus == null || !!snapshot.profitPartial) bucket.incompleteOrders++;
   }
   for (const expense of expenses) {
-    const bucket = byMonth.get(monthKey(expense.paidAt) ?? "");
+    const paidAt = asDate(expense.paidAt);
+    if (!(paidAt.getTime() <= now.getTime())) continue;
+    const bucket = byMonth.get(monthKey(paidAt) ?? "");
     // KDV oranı girilmiş gider net kârdan KDV HARİÇ düşer — masaüstüyle aynı çekirdek kural.
     if (bucket) bucket.expensesKurus += giderNetKurus(Number(expense.amountKurus) || 0, expense.vatRate);
   }

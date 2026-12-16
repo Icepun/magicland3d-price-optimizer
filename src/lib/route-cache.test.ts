@@ -1,12 +1,18 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const originalCacheDir = process.env.MLHUB_ROUTE_CACHE_DIR;
 const tempDirs: string[] = [];
 
+beforeEach(() => {
+  vi.stubEnv("DATABASE_URL", "file:route-cache-test.db");
+  vi.stubEnv("TURSO_DATABASE_URL", "");
+});
+
 afterEach(() => {
+  vi.unstubAllEnvs();
   vi.resetModules();
   if (originalCacheDir === undefined) {
     delete process.env.MLHUB_ROUTE_CACHE_DIR;
@@ -216,4 +222,17 @@ describe("route cache", () => {
       vi.useRealTimers();
     }
   });
+});
+
+it("ayrı Next paketleri bekleyen sorguyu ve yazma sonrası temizliği paylaşır", async () => {
+  process.env.MLHUB_ROUTE_CACHE_DIR = "";
+  const a = await import("./route-cache");
+  vi.resetModules();
+  const b = await import("./route-cache");
+  const key = "notifications-inventory:test";
+  const oku = vi.fn(async () => 1);
+  await Promise.all([a.swr(key, 60000, oku), b.swr(key, 60000, oku)]);
+  expect(oku).toHaveBeenCalledOnce();
+  b.bustCache("notifications-inventory:");
+  expect(await a.swr(key, 60000, async () => 2)).toBe(2);
 });

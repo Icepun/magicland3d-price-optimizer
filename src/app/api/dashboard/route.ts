@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
+import { warmupResponse } from "@/lib/route-warmup";
 import { vatRateOf } from "@/core/vat";
 import { prisma } from "@/lib/prisma";
 import { simulatePrice } from "@/core/pricing-engine";
@@ -8,7 +9,7 @@ import { platformMinOrderQty, shopifyCargoOverride } from "@/core/platform-rules
 import { withProductCommissionRule, resolveListingCommissionOverride } from "@/core/product-commission";
 import { filterCargoRulesByPlatform, filterRulesByPlatform } from "@/core/cargo-calculator";
 import { packagingScopeInput, resolveProductCost } from "@/core/product-cost";
-import { filamentFiyatlariOku } from "@/lib/filament-fiyatlari";
+import { filamentFiyatHaritasi } from "@/core/filament-karisimi";
 import { ensureRuntimeSchema } from "@/lib/runtime-schema";
 import { jsonError } from "@/lib/api-error";
 import { bustCache, swr } from "@/lib/route-cache";
@@ -60,7 +61,7 @@ export async function GET(req: NextRequest) {
     // Kayıtlı kopyayı düşür → swr taze hesaplayıp önbelleği yeniden doldurur.
     if (fresh) bustCache(CACHE_KEY);
     const data = await swr(CACHE_KEY, 20_000, computeDashboard);
-    return NextResponse.json(data);
+    return warmupResponse(req) ?? NextResponse.json(data);
   } catch (error) {
     // Sarmalanmamış rota GÖVDESİZ 500 döndürüyordu: Panel boş kalıyor, sebep hiçbir yere yazılmıyordu.
     console.error("[dashboard] hesaplanamadı", error);
@@ -71,27 +72,38 @@ export async function GET(req: NextRequest) {
 async function computeDashboard() {
   await ensureRuntimeSchema();
 
-  const [products, commissionRules, cargoRules, expenseRules, settings] =
+  const [products, commissionRules, cargoRules, expenseRules, settings, filaments, reklamAni] =
     await Promise.all([
       prisma.product.findMany({
         where: { isActive: true, hidden: false },
-        include: {
-          cost: { include: { filamentType: { select: { costPerGram: true } } } },
-          listings: { where: { isActive: true } },
+        select: {
+          id: true, name: true, imageUrl: true, stock: true, madeToOrder: true,
+          categoryName: true, currentSalePrice: true, commissionRate: true, desi: true,
+          cost: { select: {
+            costMode: true, manualCost: true, totalCost: true, packagingCost: true,
+            filamentTypeId: true, filamentWeight: true, ekFilamentlerJson: true,
+            printTimeHours: true, wasteRate: true, packagingOptionId: true, nylonLevel: true, tapeUsed: true,
+          } },
+          listings: {
+            where: { isActive: true },
+            select: {
+              id: true, platform: true, salePrice: true, commissionRate: true, commissionFixed: true,
+              dispatchDays: true, vatRate: true, cargoCost: true,
+            },
+          },
         },
       }),
       prisma.commissionRule.findMany({ where: { isActive: true } }),
       prisma.cargoRule.findMany({ where: { isActive: true } }),
       prisma.expenseRule.findMany({ where: { isActive: true } }),
-      prisma.appSetting.findMany(),
+      prisma.appSetting.findMany({ select: { key: true, value: true } }),
+      // Ana filament ve ek renkler aynı fiyat listesini kullanır. Okuma hatası
+      // maliyeti sıfırlamasın, mevcut panel korunup yenileme hatası gösterilsin.
+      prisma.filamentType.findMany({ select: { id: true, costPerGram: true } }),
+      adRateSnapshot().catch(() => null),
     ]);
 
-  const filamentFiyatlari = await filamentFiyatlariOku();
-  // REKLAM PAYI — ürün detayı ve telefonla AYNI: bugünün yürürlükteki bütçesinin oranı. Eksikken
-  // reklam bütçesi girildiği gün liste/Panel/Raporlar detaydan yüksek kâr gösterirdi (denetim,
-  // 23 Kas 2026). Oran okunamazsa 0 (bütçe yokken de 0) — önbellekli, ek sorgu yok gibi.
-  const reklamAni = await adRateSnapshot().catch(() => null);
-  const reklamOrani = (platform: string) => (reklamAni ? adRateFor(reklamAni, platform, null) : 0);
+  const filamentFiyatlari = filamentFiyatHaritasi(filaments);
   const settingsMap = Object.fromEntries(
     settings.map((s) => [s.key, s.value])
   );
@@ -141,6 +153,17 @@ async function computeDashboard() {
     margin: number | null;
   }> = [];
 
+  // Kargo ve gider kurallarını her ilan yerine platform başına bir kez süz.
+  type Input = Parameters<typeof simulatePrice>[0];
+  const kurallar = new Map((Object.keys(platformStats) as Platform[]).map(platform => [
+    platform,
+    {
+      cargoRules: filterCargoRulesByPlatform(cargoRules as Input["cargoRules"], platform),
+      expenseRules: filterRulesByPlatform(expenseRules as Input["expenseRules"], platform),
+      adRate: reklamAni ? adRateFor(reklamAni, platform, null) : 0,
+    },
+  ]));
+
   for (const product of products) {
     // "Sipariş üzerine üretilir" ürünler stok tutmaz → stok sayımına/uyarısına girmez.
     if (!product.madeToOrder) {
@@ -164,7 +187,7 @@ async function computeDashboard() {
     const resolved = resolveProductCost(
       product.cost,
       settingsMap,
-      product.cost?.filamentType?.costPerGram ?? 0,
+      (product.cost?.filamentTypeId ? filamentFiyatlari.get(product.cost.filamentTypeId) : undefined) ?? 0,
       filamentFiyatlari
     );
     const productCost = resolved?.productionCost ?? 0;
@@ -184,10 +207,12 @@ async function computeDashboard() {
       });
     }
 
+    const productRules = withProductCommissionRule(product, commissionRules as Input["commissionRules"]);
     // Her aktif listing için kâr hesabı
     for (const listing of product.listings) {
       const platform = listing.platform as Platform;
-      if (!platformStats[platform]) continue;
+      const platformRules = kurallar.get(platform);
+      if (!platformRules) continue;
 
       // İLAN SAYISI maliyetten bağımsız: maliyeti eksik ürünün ilanları da platformda duruyor.
       // Eskiden bu ürünler daha döngüye girmeden atlandığı için Shopify 368 yerine 280 gösteriyordu.
@@ -198,25 +223,14 @@ async function computeDashboard() {
       }
 
       const sim = simulatePrice({
-        adRate: reklamOrani(listing.platform),
+        ...platformRules,
         salePrice: listing.salePrice,
         productCost,
         packagingCost,
         ...packagingScopeInput(resolved),
         categoryName: product.categoryName,
         desi: product.desi ?? 1,
-        commissionRules: withProductCommissionRule(
-          product,
-          commissionRules as Parameters<typeof simulatePrice>[0]["commissionRules"]
-        ),
-        cargoRules: filterCargoRulesByPlatform(
-          cargoRules as Parameters<typeof simulatePrice>[0]["cargoRules"],
-          platform
-        ),
-        expenseRules: filterRulesByPlatform(
-          expenseRules as Parameters<typeof simulatePrice>[0]["expenseRules"],
-          platform
-        ),
+        commissionRules: productRules,
         vatRate,
         ...resolveListingCommissionOverride(listing, settingsMap),
         // ÜRÜNLER sayfası matematiğiyle BİREBİR (karar): Panel eskiden bu iki kuralı uygulamıyordu

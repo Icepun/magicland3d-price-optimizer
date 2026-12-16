@@ -139,3 +139,7 @@ describe("telefon kargoDesisiKaydet", () => {
     await expect(m.kargoDesisiKaydet("sh-1227", 0)).rejects.toThrow();
   });
 });
+
+it("sıfıra yuvarlanacak veya sayısal olmayan paket desisini kabul etmez", () => {
+  for (const v of [true, [5], "0,004", "0x10"]) expect(kargoDesiOku(v)).toBeNull();
+});

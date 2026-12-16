@@ -132,3 +132,10 @@ describe("kargo tarifesi — dönem ve yardımcılar", () => {
     expect(kargoFirmasiKodu("")).toBeNull();
   });
 });
+
+it("ondalıklı ürünlerin toplamındaki sayısal artık kargo bandını değiştirmez", () => {
+  const toplam = Array.from({ length: 45 }, () => 0.1).reduce((t, d) => t + d, 0);
+  expect(kargoTahmini("trendyol", 500, toplam, EKIM)?.desi).toBe(5);
+  expect(kargoTahmini("trendyol", 199.99000000000004, 1, EKIM)?.fiyat).toBe(73.33);
+  expect(kargoTahmini("trendyol", 200, 1, EKIM)?.fiyat).toBe(78.74);
+});

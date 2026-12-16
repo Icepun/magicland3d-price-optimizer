@@ -7,10 +7,13 @@ const h = vi.hoisted(() => ({
   yaziciDurumu: vi.fn(),
   trendyolBas: vi.fn(),
   hbBas: vi.fn(),
+  hjBas: vi.fn(),
+  shipment: vi.fn(),
 }));
 
 vi.mock("@/lib/prisma", () => ({
   remotePrisma: {
+    cargoShipment: { findUnique: h.shipment },
     labelPrintRequest: { findMany: h.findMany, updateMany: h.updateMany, update: h.update },
   },
 }));
@@ -18,7 +21,7 @@ vi.mock("@/lib/runtime-schema", () => ({ ensureRuntimeSchema: vi.fn(async () => 
 vi.mock("@/lib/etiket/ham-yazici", () => ({ yaziciDurumu: h.yaziciDurumu }));
 vi.mock("@/lib/etiket/bas", () => {
   class EtiketBasilamadi extends Error {}
-  return { EtiketBasilamadi, trendyolEtiketiBas: h.trendyolBas, hbEtiketiBas: h.hbBas };
+  return { EtiketBasilamadi, trendyolEtiketiBas: h.trendyolBas, hbEtiketiBas: h.hbBas, hepsijetEtiketiBas: h.hjBas };
 });
 
 import { bekleyenleriIsle } from "./telefon-istekleri";
@@ -45,6 +48,16 @@ beforeEach(() => {
 });
 
 describe("telefondan etiket istekleri", () => {
+  it.each(["iptal", "dogrulama", "olusturuldu"])("baskı öncesi barkodun güncel durumunu kontrol eder (%s)", async (status) => {
+    h.findMany.mockResolvedValue([istek({ platform: "shopify" })]);
+    h.shipment.mockResolvedValue({ status });
+    await bekleyenleriIsle();
+    expect(h.hjBas).toHaveBeenCalledTimes(status === "olusturuldu" ? 1 : 0);
+    expect(h.update).toHaveBeenCalledWith(expect.objectContaining({
+      data: expect.objectContaining({ status: status === "olusturuldu" ? "done" : "error" }),
+    }));
+  });
+
   it("Trendyol isteğini sahiplenir, basar ve 'done' yazar", async () => {
     h.findMany.mockResolvedValue([istek()]);
     await bekleyenleriIsle();

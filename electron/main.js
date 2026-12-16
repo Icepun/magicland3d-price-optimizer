@@ -1,5 +1,6 @@
 /* eslint-disable @typescript-eslint/no-require-imports */
 
+const mainStartedAt = performance.now();
 const { app, BrowserWindow, ipcMain, shell, powerMonitor, powerSaveBlocker, Tray, Menu, Notification } = require("electron");
 
 /**
@@ -21,8 +22,11 @@ globalThis.__MLHUB_UYKU_ENGELI__ = (aktif) => {
 const fs = require("node:fs");
 const http = require("node:http");
 const path = require("node:path");
-const next = require("next");
-const { autoUpdater } = require("electron-updater");
+const { ensureUserDatabase } = require("./local-database");
+const { appOrigin, protectWindow, trustedSender, handleAppIpc, errorPage } = require("./window-policy");
+const { desktopTursoStore, activateTurso } = require("./turso-desktop");
+const { windowLauncher, showWhenReady, loadWindow, warmStartup } = require("./desktop-startup");
+const { installPowerRecovery } = require("./desktop-power");
 
 const isDev = !app.isPackaged;
 const defaultPort = Number(process.env.PORT || 3000);
@@ -63,7 +67,7 @@ function pencereGorunurBildir() {
     if (w && !w.isDestroyed()) w.webContents.send("window:visible", pencereGorunurMu(w));
   } catch { /* pencere kapanıyor olabilir */ }
 }
-ipcMain.handle("window:is-visible", () => pencereGorunurMu(BrowserWindow.getAllWindows()[0]));
+handleAppIpc(ipcMain, "window:is-visible", () => pencereGorunurMu(BrowserWindow.getAllWindows()[0]));
 let quitRequested = false; // tepsiden "Çık" → gerçek kapanış niyeti
 let updateState = {
   status: "idle",
@@ -155,14 +159,7 @@ if (!gotSingleInstanceLock) {
   logStartup("İkinci instance tespit edildi — çıkılıyor (single-instance lock)");
   app.quit();
 } else {
-  app.on("second-instance", () => {
-    const win = BrowserWindow.getAllWindows()[0];
-    if (win) {
-      if (win.isMinimized()) win.restore();
-      win.show();
-      win.focus();
-    }
-  });
+  app.on("second-instance", restoreWindow);
 }
 
 function setUpdateState(patch) {
@@ -332,6 +329,7 @@ function bayatFarkHaritasiniSil(writeLog) {
 }
 
 function setupAutoUpdater() {
+  const { autoUpdater } = require("electron-updater");
   autoUpdater.autoDownload = false;
   autoUpdater.autoInstallOnAppQuit = true;
   // FARK İNDİRMESİ AÇIK — yalnız değişen parçalar iner.
@@ -435,9 +433,9 @@ function setupAutoUpdater() {
   setTimeout(() => { void otomatikKontrol(); }, 90_000);
   setInterval(() => { void otomatikKontrol(); }, 6 * 60 * 60_000);
 
-  ipcMain.handle("updater:get-status", () => updateState);
-  ipcMain.handle("updater:get-log-path", () => logPath);
-  ipcMain.handle("updater:check", async () => {
+  handleAppIpc(ipcMain, "updater:get-status", () => updateState);
+  handleAppIpc(ipcMain, "updater:get-log-path", () => logPath);
+  handleAppIpc(ipcMain, "updater:check", async () => {
     if (!app.isPackaged) {
       setUpdateState({
         status: "not-available",
@@ -500,7 +498,7 @@ function setupAutoUpdater() {
     }
     return updateState;
   });
-  ipcMain.handle("updater:download", async () => {
+  handleAppIpc(ipcMain, "updater:download", async () => {
     if (!app.isPackaged) return updateState;
     bayatFarkHaritasiniSil(writeLog);
     // İndirme de aynı kesintili ağ hatasına düşebiliyor. Beş deneme + artan bekleme; ara
@@ -549,7 +547,7 @@ function setupAutoUpdater() {
     })();
     return updateState;
   });
-  ipcMain.handle("updater:quit-and-install", async () => {
+  handleAppIpc(ipcMain, "updater:quit-and-install", async () => {
     if (!app.isPackaged) return;
 
     writeLog("quit-and-install requested");
@@ -631,17 +629,7 @@ function ensureDatabaseUrl() {
   if (!app.isPackaged) return;
 
   const userDataDir = app.getPath("userData");
-  const targetDbPath = path.join(userDataDir, "dev.db");
-
-  if (!fs.existsSync(targetDbPath)) {
-    const bundledDbPath = path.join(process.resourcesPath, "prisma", "dev.db");
-    if (fs.existsSync(bundledDbPath)) {
-      fs.copyFileSync(bundledDbPath, targetDbPath);
-    } else {
-      // Create an empty file so Prisma's query engine doesn't throw SQLITE_CANTOPEN
-      fs.writeFileSync(targetDbPath, "");
-    }
-  }
+  const targetDbPath = ensureUserDatabase(userDataDir);
 
   process.env.DATABASE_URL = `file:${targetDbPath.replace(/\\/g, "/")}`;
   backupDatabase(targetDbPath);
@@ -684,7 +672,7 @@ function backupDatabase(dbPath) {
   }
 }
 
-function ensureCredentialKey() {
+async function ensureCredentialKey() {
   if (!app.isPackaged) return;
 
   const userDataDir = app.getPath("userData");
@@ -732,20 +720,40 @@ function ensureCredentialKey() {
   if (!process.env.TURSO_SETTINGS_FILE) {
     process.env.TURSO_SETTINGS_FILE = tursoSettingsPath;
   }
-  try {
-    const tursoRaw = fs.readFileSync(path.join(userDataDir, "turso-settings.json"), "utf8");
-    const turso = JSON.parse(tursoRaw);
-    if (turso && turso.url) {
-      process.env.TURSO_DATABASE_URL = turso.url;
-      if (turso.authToken) process.env.TURSO_AUTH_TOKEN = turso.authToken;
-      delete process.env.TURSO_REPLICA_PATH;
-      process.env.TURSO_DISABLE_EMBEDDED_REPLICA = "1";
-      logStartup("Turso bulut DB aktif (uzak HTTP + kalıcı SWR disk cache):", turso.url);
+  const store = desktopTursoStore(
+    process.env.TURSO_SETTINGS_FILE, require("electron").safeStorage, process.env.TRENDYOL_CREDENTIAL_KEY
+  );
+  globalThis.__MLHUB_TURSO_STORE__ = store;
+  for (;;) {
+    const state = await activateTurso(store, process.env);
+    if (state !== "locked") {
+      if (state === "cloud") logStartup("Turso bulut bağlantısı hazır.");
+      if (state === "pending") logStartup("Turso bağlantısı korundu. Anahtar taşıma işlemi bekliyor.");
+      return;
     }
-  } catch {
-    // dosya yok → local SQLite (mevcut davranış)
+    const choice = require("electron").dialog.showMessageBoxSync({
+      type: "warning",
+      title: "Turso bağlantısı",
+      message: "Kayıtlı Turso erişim anahtarı açılamadı.",
+      detail: "Sistem anahtar deposunu açıp tekrar deneyebilirsin. Ayarları yerel modda açarsan bulut bağlantısı ve arka plan işleri kapalı kalır. Anahtarı yeniden kaydedip uygulamayı başlat.",
+      buttons: ["Tekrar dene", "Ayarları yerel modda aç", "Çık"],
+      defaultId: 0,
+      cancelId: 2,
+    });
+    if (choice === 0) continue;
+    if (choice !== 1) {
+      app.exit(0);
+      return;
+    }
+    delete process.env.TURSO_AUTH_TOKEN;
+    delete process.env.TURSO_DATABASE_URL;
+    process.env.MLHUB_DISABLE_BACKGROUND_TASKS = "1";
+    tursoRecovery = true;
+    return;
   }
 }
+
+let tursoRecovery = false;
 
 function cryptoRandomHex() {
   return require("node:crypto").randomBytes(32).toString("hex");
@@ -868,14 +876,17 @@ async function findAvailablePort(preferredPort) {
 }
 
 async function startNextServer() {
-  if (isDev) return startUrl;
+  if (isDev) {
+    appOrigin(startUrl);
+    return startUrl;
+  }
 
   logStartup("startNextServer: ensuring db url");
   ensureDatabaseUrl();
   logStartup("startNextServer: ensuring prisma engine");
   ensurePrismaEngine();
   logStartup("startNextServer: ensuring credential key");
-  ensureCredentialKey();
+  await ensureCredentialKey();
   logStartup("startNextServer: replica health check");
   await ensureReplicaHealthy();
   logStartup("startNextServer: finding port");
@@ -885,6 +896,8 @@ async function startNextServer() {
   process.env.MLHUB_PORT = String(port);
 
   logStartup("startNextServer: creating Next.js instance");
+  // İkinci uygulama süreci ve geliştirme penceresi Next.js yüklemez.
+  const next = require("next");
   const nextApp = next({
     dev: false,
     dir: app.getAppPath(),
@@ -1073,11 +1086,21 @@ function startNotificationWatch(baseUrl) {
       const now = Date.now();
       // Süresi dolmuş kayıtları düş: aynı olay tekrar yaşanırsa yeniden duyurulabilsin.
       notifiedIds = notifiedIds.filter((x) => now - x.at <= OS_NOTIFIED_TTL_MS);
-      const notified = new Set(notifiedIds.map((x) => x.id));
+      // Stok ve filamentin kimliği sabit. Daha yeni bir eşik geçişini
+      // yedi günlük geçmişin gizlememesi için olay zamanına da bak.
+      const lastSeen = new Map(notifiedIds.map((x) => [x.id, x.at]));
+      const notified = new Set(lastSeen.keys());
+      for (const a of alerts) {
+        if ((a?.type === "stock" || a?.type === "filament") && a.createdAt &&
+            Date.parse(a.createdAt) <= now && Date.parse(a.createdAt) > (lastSeen.get(a.id) ?? now)) {
+          notified.delete(a.id);
+        }
+      }
       const plan = planOsToasts(alerts, notified, now);
       if (plan.markNotified.length === 0) return;
       for (const toast of plan.toasts) showOsNotification(toast.title, toast.body);
-      notifiedIds = [...notifiedIds, ...plan.markNotified.map((id) => ({ id, at: now }))].slice(
+      const added = new Set(plan.markNotified);
+      notifiedIds = [...notifiedIds.filter((item) => !added.has(item.id)), ...plan.markNotified.map((id) => ({ id, at: now }))].slice(
         -OS_NOTIFIED_CAP
       );
       saveNotifiedIds(notifiedIds);
@@ -1093,22 +1116,30 @@ function startNotificationWatch(baseUrl) {
   logStartup("bildirim köprüsü hazır ✓");
 }
 
-async function createWindow() {
+const createWindow = windowLauncher(async () => {
   logStartup("createWindow: starting next server");
   const url = await startNextServer();
   logStartup("createWindow: URL =", url);
+  if (!isDev && !tursoRecovery) void warmStartup(url);
+  if (!tursoRecovery) startNotificationWatch(url);
+  return url;
+}, openWindow);
 
-  // ISINDIRMA: pencere yüklenirken kritik rotaları arka planda tetikle → route + Prisma planı
-  // sıcakken istemci sorguları anında döner (boş iskelet süresi kısalır). Non-blocking.
-  if (!isDev) {
-    try {
-      void fetch(`${url}/api/dashboard`, { cache: "no-store" }).catch(() => {});
-      void fetch(`${url}/api/notifications`, { cache: "no-store" }).catch(() => {});
-    } catch { /* fetch yoksa/eski runtime — önemsiz */ }
+function restoreWindow() {
+  if (!gotSingleInstanceLock || !app.isReady() || isShuttingDown || quitRequested || isQuittingForUpdate) return;
+  const win = BrowserWindow.getAllWindows()[0];
+  if (!win || win.isDestroyed()) {
+    void createWindow().catch(e => logStartup("pencere açılamadı", e));
+    return;
   }
+  if (win.isMinimized()) win.restore();
+  win.show();
+  win.focus();
+}
 
-  // Bildirimler pencereden BAĞIMSIZ çalışsın: pencere gizliyken/yüklenirken de düşerler.
-  startNotificationWatch(url);
+let firstShown = false;
+async function openWindow(url) {
+  if (isShuttingDown || quitRequested || isQuittingForUpdate) return;
 
   const win = new BrowserWindow({
     width: 1440,
@@ -1125,7 +1156,7 @@ async function createWindow() {
       preload: path.join(__dirname, "preload.js"),
       contextIsolation: true,
       nodeIntegration: false,
-      sandbox: false,
+      sandbox: true,
       // Pencere tepsiye alınınca (X → win.hide()) Chromium arka plan zamanlayıcılarını
       // kısıyordu: bildirim zilinin 60sn'lik yoklaması durup bildirimler ancak pencereyi
       // tekrar açınca çıkıyordu ("sadece sayfayı açınca bildirim geliyor"). Kapatınca
@@ -1134,12 +1165,15 @@ async function createWindow() {
     },
   });
 
-  win.once("ready-to-show", () => { try { win.show(); } catch { /* ignore */ } });
+  // URL yüklemesi ve gerçek görünürlük farklı anlar. Yalnız ilk gösterimi kaydet.
+  win.once("show", () => {
+    if (firstShown) return;
+    firstShown = true;
+    const rssMiB = Math.round(process.memoryUsage().rss / 1048576);
+    logStartup("İlk pencere gösterildi", Math.round(performance.now() - mainStartedAt), "ms, ana süreç RSS", rssMiB, "MiB");
+  });
+  showWhenReady(win);
   for (const olay of ["show", "hide", "minimize", "restore"]) win.on(olay, pencereGorunurBildir);
-  // Fail-safe: her ne olursa olsun 15sn'de pencere görünür (ready-to-show gelmezse bile).
-  setTimeout(() => {
-    try { if (!win.isDestroyed() && !win.isVisible()) win.show(); } catch { /* ignore */ }
-  }, 15000);
 
   // TEPSİ MODU: X'e basmak uygulamayı KAPATMAZ — arka plana alır (bildirimler zamanında düşsün
   // diye relay + sipariş izleyici yaşamaya devam eder). Gerçek kapanış: tepsi menüsü "Çık",
@@ -1159,17 +1193,12 @@ async function createWindow() {
     }
   });
 
-  win.webContents.setWindowOpenHandler(({ url: nextUrl }) => {
-    shell.openExternal(nextUrl);
-    return { action: "deny" };
-  });
+  protectWindow(win.webContents, url, target => shell.openExternal(target), logStartup);
 
-  // Renderer (web) tarafındaki konsol/hata/çökmeleri ana sürece logla.
-  // Boş-ekran teşhisi için kritik; sahada da renderer çökmesini görünür kılar.
-  win.webContents.on("console-message", (_e, level, message, line, sourceId) => {
-    // level: 0=verbose 1=info 2=warning 3=error
-    if (level >= 2) {
-      logStartup("[renderer]", `(${level}) ${message} @ ${sourceId}:${line}`);
+  // Electron 45 olay ayrıntılarını ilk argümanda, önem derecesini metin olarak verir.
+  win.webContents.on("console-message", ({ level, message, lineNumber, sourceId }) => {
+    if (level === "warning" || level === "error") {
+      logStartup("[renderer]", `(${level}) ${message} @ ${sourceId}:${lineNumber}`);
     }
   });
   // ARAYÜZ ÇÖKERSE KENDİLİĞİNDEN GERİ GELSİN (19 Kas 2026 denetimi): yalnız günlüğe yazılıyordu;
@@ -1209,92 +1238,13 @@ async function createWindow() {
     logStartup("[renderer] did-fail-load:", code, desc, validatedURL);
   });
 
-  // ── Uyku/uyanma DONMA koruması (dark-wake YARIŞINA dayanıklı) ───────────────
-  // Geçmiş sorun: Mac uyurken/uyanırken libSQL embedded-replica'nın native sync() çağrısı
-  // ölü bağlantıda asılıp ana event-loop'u DONDURUYORDU (native çağrı, timeout yok).
-  // ÖNEMLİ (Mac'e özgü): macOS uykudayken periyodik "dark wake" (Power Nap) yapar → resume sonra
-  // hemen suspend gelir. Eski sabit-süreli grace timer sonraki suspend ile iptal edilmediği için
-  // UYKU SIRASINDA flag'i false yapıp ağ işlerini çalıştırıyordu. (Windows dark-wake yapmaz.)
-  // Native sync artık tamamen kaldırıldı; bu koruma yine de relay'in uzak ağ isteklerinin uyku
-  // geçişlerinde gereksiz yere birikmesini önler. Her power olayı "gen" sayacını artırır.
   if (!globalThis.__MLHUB_POWER_HOOKED__) {
-    globalThis.__MLHUB_POWER_HOOKED__ = true;
-    globalThis.__MLHUB_DB_PAUSED__ = false;
-    let powerGen = 0;
-
-    // Turso bulut erişilebilir mi? libsql:// → https://, 2.5sn timeout. (Local modda hep true.)
-    const tursoReachable = async () => {
-      const u = process.env.TURSO_DATABASE_URL;
-      if (!u) return true;
-      const httpUrl = u.replace(/^libsql:\/\//i, "https://").replace(/^wss?:\/\//i, "https://");
-      const ctrl = new AbortController();
-      const t = setTimeout(() => ctrl.abort(), 2500);
-      try { await fetch(httpUrl, { method: "GET", signal: ctrl.signal, cache: "no-store" }); return true; }
-      catch { return false; }
-      finally { clearTimeout(t); }
-    };
-
-    // Ekran kilitliyken de kimse bakmıyor → arayüz yoklamayı bıraksın.
     powerMonitor.on("lock-screen", () => { ekranKilitli = true; pencereGorunurBildir(); });
     powerMonitor.on("unlock-screen", () => { ekranKilitli = false; pencereGorunurBildir(); });
-    powerMonitor.on("suspend", () => {
-      powerGen++; // bekleyen TÜM resume timer'larını geçersiz kıl (dark-wake yarışı engellenir)
-      globalThis.__MLHUB_DB_PAUSED__ = true;
-      logStartup("[power] suspend → DB duraklatıldı (gen " + powerGen + ")");
-    });
-
-    powerMonitor.on("resume", () => {
-      const myGen = ++powerGen;
-      // Bazı işletim sistemi/uyku akışlarında suspend olayı kaçsa bile relay çevrimdışı açılmasın.
-      globalThis.__MLHUB_DB_PAUSED__ = true;
-      logStartup("[power] resume → DB duraklı, ağ kontrolü (gen " + myGen + ")");
-      // Uyanınca arayüzün VERİLERİNİ tazele — sayfayı silmeden. Eskiden her uyanışta sayfa baştan
-      // yükleniyordu (sahada 85 kez): açık pencere, yazılmakta olan form, kaydırma yeri gidiyordu.
-      // Arayüz 5 sn içinde "tazeledim" demezse (donmuşsa / eski sayfa) eskisi gibi baştan yüklenir.
-      setTimeout(() => {
-        if (myGen !== powerGen) return; // araya yeni power olayı girdi → iptal
-        const w = BrowserWindow.getAllWindows()[0];
-        if (!w || w.isDestroyed()) return;
-        let yanitladi = false;
-        const onay = (e) => { if (e.sender === w.webContents) yanitladi = true; };
-        ipcMain.on("app:uyanis-tamam", onay);
-        try { w.webContents.send("app:uyanis"); } catch { /* pencere kapanıyor */ }
-        setTimeout(() => {
-          ipcMain.removeListener("app:uyanis-tamam", onay);
-          if (myGen !== powerGen || w.isDestroyed()) return;
-          if (yanitladi) {
-            logStartup("[power] veriler tazelendi (sayfa yenilenmedi)");
-          } else {
-            w.webContents.reload();
-            logStartup("[power] arayüz yanıt vermedi → sayfa yenilendi");
-          }
-        }, 5000);
-      }, 1500);
-      // Relay'i SADECE Turso erişilince sürdür. Araya suspend/resume girerse iptal.
-      const startedAt = Date.now();
-      let retryDelayMs = 3000;
-      let offlineLogged = false;
-      const tryResume = async () => {
-        if (myGen !== powerGen) return; // dark-wake/yeni olay → bu grace geçersiz, flag duraklı kalır
-        let ok = false;
-        try { ok = await tursoReachable(); } catch { ok = false; }
-        if (myGen !== powerGen) return; // fetch sırasında power olayı olduysa iptal
-        if (ok) {
-          globalThis.__MLHUB_DB_PAUSED__ = false;
-          logStartup("[power] ağ geldi → DB/relay devam (gen " + myGen + ")");
-        } else {
-          const elapsedMs = Date.now() - startedAt;
-          if (elapsedMs >= 45000) {
-            if (!offlineLogged) {
-              offlineLogged = true;
-              logStartup("[power] ağ hâlâ yok → DB/relay duraklı, kontrollü yeniden denenecek (gen " + myGen + ")");
-            }
-            retryDelayMs = Math.min(Math.max(retryDelayMs, 5000) * 2, 30000);
-          }
-          setTimeout(tryResume, retryDelayMs);
-        }
-      };
-      setTimeout(tryResume, 3000); // ilk denemeden önce min 3sn
+    installPowerRecovery({
+      powerMonitor, ipcMain, trustedSender, log: logStartup, state: globalThis,
+      getWindow: () => BrowserWindow.getAllWindows()[0],
+      isClosing: () => isShuttingDown || quitRequested || isQuittingForUpdate,
     });
   }
 
@@ -1303,15 +1253,7 @@ async function createWindow() {
   try {
     // Server bozuk embedded replica yüzünden event-loop'u kilitlerse loadURL ASLA dönmez.
     // 30sn timeout ile yakala (sağlıklı yükleme ~2-3sn).
-    await Promise.race([
-      win.loadURL(url),
-      new Promise((_, reject) =>
-        setTimeout(
-          () => reject(new Error("loadURL 30sn'de yanıt vermedi — server kilitli olabilir")),
-          30000
-        )
-      ),
-    ]);
+    await loadWindow(win, tursoRecovery ? url + "/settings" : url);
     logStartup("createWindow: URL loaded ✓");
     try {
       fs.rmSync(healFlag, { force: true });
@@ -1342,16 +1284,10 @@ async function createWindow() {
       }
     }
     // Heal denendi ama hâlâ sorun (veya replica yolu yok) → anlaşılır hata göster
-    win.loadURL(
-      "data:text/html;charset=utf-8," +
-        encodeURIComponent(
-          "<html><body style='font-family:sans-serif;padding:32px;background:#1B1E2A;color:#fff'>" +
-            "<h2>Uygulama başlatılamadı</h2>" +
-            "<p>Yerel veri önbelleği onarımı denendi ama sorun sürüyor. Uygulamayı kapatıp tekrar açın; sürerse startup.log'u iletin.</p>" +
-            `<pre style='color:#F87171;white-space:pre-wrap'>${String(e)}</pre>` +
-            "</body></html>"
-        )
-    );
+    await win.loadURL(errorPage(
+      "Uygulamayı kapatıp tekrar açın. Sorun sürerse startup.log dosyasını inceleyin.",
+      e
+    ));
   }
 
   if (isDev) {
@@ -1372,25 +1308,14 @@ app.whenReady().then(async () => {
       tray = new Tray(path.join(__dirname, "..", "build", "icon.ico"));
       tray.setToolTip("Magicland 3D Hub");
       tray.setContextMenu(Menu.buildFromTemplate([
-        {
-          label: "Aç",
-          click: () => {
-            const w = BrowserWindow.getAllWindows()[0];
-            if (w && !w.isDestroyed()) { w.show(); if (w.isMinimized()) w.restore(); w.focus(); }
-            else void createWindow();
-          },
-        },
+        { label: "Aç", click: restoreWindow },
         { type: "separator" },
         {
           label: "Çık",
           click: () => { quitRequested = true; gracefulShutdown("tray-quit"); },
         },
       ]));
-      tray.on("click", () => {
-        const w = BrowserWindow.getAllWindows()[0];
-        if (w && !w.isDestroyed()) { w.show(); if (w.isMinimized()) w.restore(); w.focus(); }
-        else void createWindow();
-      });
+      tray.on("click", restoreWindow);
       logStartup("tray hazır ✓");
     } catch (trayErr) {
       logStartup("tray kurulamadı (önemsiz):", String(trayErr));
@@ -1405,19 +1330,12 @@ app.whenReady().then(async () => {
         backgroundColor: "#1B1E2A",
         title: "Hata",
       });
-      errWin.loadURL(
-        "data:text/html;charset=utf-8," +
-          encodeURIComponent(
-            `<html><body style="font-family:sans-serif;padding:32px;background:#1B1E2A;color:#fff">
-              <h2>Uygulama başlatılamadı</h2>
-              <p>Log dosyası: <code>%APPDATA%\\Trendyol Price Optimizer\\startup.log</code></p>
-              <pre style="background:#0d0d17;padding:16px;border-radius:8px;overflow:auto;max-height:300px">${String(
-                e?.stack || e
-              )}</pre>
-              <p style="margin-top:24px">Bu pencereyi kapatabilirsin. Lütfen log dosyasını paylaş.</p>
-            </body></html>`
-          )
-      );
+      errWin.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
+      errWin.webContents.on("will-frame-navigate", event => event.preventDefault());
+      await errWin.loadURL(errorPage(
+        "Hata ayrıntıları uygulamanın veri klasöründeki startup.log dosyasına yazıldı.",
+        e?.stack || e
+      ));
     } catch (innerErr) {
       logStartup("error window creation also failed:", innerErr);
     }
@@ -1430,11 +1348,7 @@ app.on("window-all-closed", () => {
   }
 });
 
-app.on("activate", () => {
-  if (BrowserWindow.getAllWindows().length === 0) {
-    createWindow();
-  }
-});
+app.on("activate", restoreWindow);
 
 app.on("before-quit", (event) => {
   if (isShuttingDown) return; // ikinci tur, izin ver

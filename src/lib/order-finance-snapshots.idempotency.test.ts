@@ -18,7 +18,7 @@
  * kilitler. Sebep bildirimi olmadan bu sorunun kaynağını bulmak elle veritabanı arkeolojisi
  * gerektirdi.
  */
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -82,6 +82,67 @@ afterAll(async () => {
   } catch {
     /* geçici dosya işletim sistemine bırakılır */
   }
+});
+
+describe("siparişe göre toplu yazma", () => {
+  it("sunucu uyguladıktan sonra yanıt kesilirse aynı satırlar tek tek yeniden gönderilmez", async () => {
+    const api = await import("./libsql-batch");
+    const id = "ty-yanit";
+    const siparis = [order(id)];
+    const kalemler = new Map([[id, [line()]]]);
+    const gonder = api.batchUpdateCount;
+    const kayip = vi.spyOn(api, "batchUpdateCount").mockImplementationOnce(async ifadeler => {
+      await gonder(ifadeler);
+      throw new Error("yanıt kesildi");
+    });
+    // Hemen ardından satır yeniden yazılırsa bu oturumun sayacı artar.
+    await db.$executeRawUnsafe("CREATE TABLE tekrar (adet INTEGER)");
+    await db.$executeRawUnsafe(`CREATE TRIGGER tekrar_say AFTER UPDATE ON OrderFinanceSnapshot
+      BEGIN INSERT INTO tekrar VALUES (1); END`);
+    try {
+      await expect(persist(siparis, kalemler)).rejects.toThrow("yanıt kesildi");
+      expect(kayip).toHaveBeenCalledOnce();
+      expect(await db.$queryRawUnsafe("SELECT * FROM tekrar")).toEqual([]);
+      expect(await persist(siparis, kalemler)).toMatchObject({ writtenOrders: 0, writtenItems: 0 });
+    } finally {
+      kayip.mockRestore();
+      await db.$executeRawUnsafe("DROP TRIGGER IF EXISTS tekrar_say");
+    }
+  });
+
+  it("500 komut sınırına gelince özet ve kalemler ayrılmaz", async () => {
+    const api = await import("./libsql-batch");
+    const gonder = vi.spyOn(api, "batchUpdateCount").mockResolvedValue(1);
+    try {
+      const siparis = Array.from({ length: 171 }, (_, i) => order("ty-grup-" + i));
+      await persist(siparis, new Map(siparis.map(o => [o.id, [line(), line()]])));
+      const boyutlar = gonder.mock.calls.map(([ifadeler]) => ifadeler.length);
+      expect(boyutlar).toEqual([498, 15]);
+      for (const [ifadeler] of gonder.mock.calls) {
+        const satirlar = new Map<unknown, number>();
+        for (const ifade of ifadeler) {
+          const id = ifade.args?.[2];
+          satirlar.set(id, (satirlar.get(id) ?? 0) + 1);
+        }
+        expect([...satirlar.values()].every(n => n === 3)).toBe(true);
+      }
+    } finally { gonder.mockRestore(); }
+  });
+
+  it("yerel yolda kalem yazılamazsa özet de geri alınır", async () => {
+    const api = await import("./libsql-batch");
+    const yerel = vi.spyOn(api, "batchUpdateCount").mockResolvedValue(null);
+    const id = "ty-yerel";
+    try {
+      await db.$executeRawUnsafe(`CREATE TRIGGER kesinti BEFORE INSERT ON OrderItemSnapshot
+        BEGIN SELECT RAISE(ABORT,'deneme'); END`);
+      await expect(persist([order(id)], new Map([[id, [line()]]]))).rejects.toThrow();
+      expect(await db.orderFinanceSnapshot.count({ where: { externalOrderId: id } })).toBe(0);
+    } finally {
+      yerel.mockRestore();
+      await db.$executeRawUnsafe("DROP TRIGGER IF EXISTS kesinti");
+    }
+  });
 });
 
 describe("ISO-metin (Turso) modunda yazım idempotent", () => {

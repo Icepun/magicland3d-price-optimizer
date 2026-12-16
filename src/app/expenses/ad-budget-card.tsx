@@ -13,6 +13,8 @@
 
 import { useState } from "react";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
+import { reklamDonemDurumu } from "@/core/ad-cost";
+import { ayBasi } from "@/core/siparis-listesi";
 import { trTutarOku } from "@/core/tr-sayi";
 import { toast } from "sonner";
 import { Card, CardContent } from "@/components/ui/card";
@@ -97,7 +99,7 @@ export function tarihKutusu(iso: string): string {
 const kisaTarih = (iso: string) =>
   new Date(iso).toLocaleDateString("tr-TR", { day: "numeric", month: "short", year: "numeric", timeZone: "Europe/Istanbul" });
 
-export function AdBudgetCard({ buAyReklamGideri = 0 }: { buAyReklamGideri?: number }) {
+export function AdBudgetCard({ simdi, buAyReklamGideri = 0 }: { simdi: number; buAyReklamGideri?: number }) {
   const queryClient = useQueryClient();
   const { data, isLoading, isError, isFetching, refetch } = useQuery<Yanit>({
     queryKey: ["ad-budgets"],
@@ -106,6 +108,7 @@ export function AdBudgetCard({ buAyReklamGideri = 0 }: { buAyReklamGideri?: numb
   });
 
   const [acikPlatform, setAcikPlatform] = useState<string | null>(null);
+  const [hedef, setHedef] = useState<Butce | null>(null);
   const [tutar, setTutar] = useState("");
   const [baslangic, setBaslangic] = useState(bugunInput);
   /** Kaldırma onayı bekleyen bütçe (pencere açık). */
@@ -166,13 +169,14 @@ export function AdBudgetCard({ buAyReklamGideri = 0 }: { buAyReklamGideri?: numb
 
   /** Mevcut dönemi YERİNDE düzelt — "yanlış girdim" durumu. Geçmişe de işler. */
   const duzelt = useMutation({
-    mutationFn: ({ id }: { id: string; istekAni: number }) =>
-      fetchJson<KayitYaniti>(`/api/ad-budgets/${id}`, {
+    mutationFn: ({ kayit }: { kayit: Butce; istekAni: number }) =>
+      fetchJson<KayitYaniti>(`/api/ad-budgets/${kayit.id}`, {
         method: "PUT",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          dailyAmount: tutarSayi ?? 0,
-          startsAt: `${baslangic}T00:00:00.000+03:00`,
+          dailyAmount: tutarSayi,
+          // Mobilde dönem gün ortasında başlayabilir. Yalnız tutar değiştiyse saate dokunma.
+          startsAt: baslangic === tarihKutusu(kayit.validFrom) ? undefined : `${baslangic}T00:00:00.000+03:00`,
         }),
       }),
     onSuccess: (yanit, { istekAni }) => {
@@ -204,7 +208,7 @@ export function AdBudgetCard({ buAyReklamGideri = 0 }: { buAyReklamGideri?: numb
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           platform,
-          dailyAmount: tutarSayi ?? 0,
+          dailyAmount: tutarSayi,
           startsAt: `${baslangic}T00:00:00.000+03:00`,
         }),
       }),
@@ -218,8 +222,17 @@ export function AdBudgetCard({ buAyReklamGideri = 0 }: { buAyReklamGideri?: numb
     onError: (e: Error) => toast.error(e.message || "Kaydedilemedi"),
   });
 
-  const yururlukte = (p: string) =>
-    data?.butceler.find((b) => b.platform === p && !b.validTo && b.isActive) ?? null;
+  const mesgul = kaydet.isPending || duzelt.isPending || kaldir.isPending;
+  const yazilamaz = mesgul || tutarSayi == null || tutarSayi < 0 || !baslangic;
+  const kayitAc = (platform: string, kayit: Butce | null) => {
+    setAcikPlatform(platform);
+    setHedef(kayit);
+    setTutar(kayit ? String(kayit.dailyAmount).replace(".", ",") : "");
+    setBaslangic(kayit ? tarihKutusu(kayit.validFrom) : bugunInput());
+  };
+  const ayBas = ayBasi(simdi);
+  const buAyButceVar = data?.butceler.some(b => b.isActive && b.dailyAmount > 0
+    && Date.parse(b.validFrom) <= simdi && (!b.validTo || Date.parse(b.validTo) >= ayBas));
 
   return (
     <Card className="rounded-2xl border-0 ring-1 ring-white/[0.07] shadow-[0_1px_0_0_rgba(255,255,255,0.04)_inset,0_18px_40px_-28px_rgba(0,0,0,0.8)] animate-in fade-in slide-in-from-bottom-2 duration-500 motion-reduce:animate-none">
@@ -240,15 +253,15 @@ export function AdBudgetCard({ buAyReklamGideri = 0 }: { buAyReklamGideri?: numb
             gideri → aynı para iki kez düşülüyor (eskiden bu durumda uyarı kayboluyordu). */}
         {!isLoading && data && buAyReklamGideri > 0 && (
           <div className="rounded-xl bg-[#7A7EFF]/[0.07] px-3 py-2 text-[11px] leading-relaxed ring-1 ring-[#7A7EFF]/30 text-[#E4E7FF]">
-            {PLATFORMLAR.every((p) => !yururlukte(p.id)) ? (
+            {!buAyButceVar ? (
               <>
                 Bu ay Giderler&apos;de <strong className="tabular-nums">{formatCurrency(buAyReklamGideri)}</strong> reklam
-                ödemesi var — ürün kârlarına dağıtılmıyor. Bütçe girersen o ödemeyi giderden çıkar.
+                ödemesi görünüyor. Bu ay aynı harcama için bütçe girersen gider kaydını da kontrol et.
               </>
             ) : (
               <>
-                Bütçe varken Giderler&apos;de de <strong className="tabular-nums">{formatCurrency(buAyReklamGideri)}</strong>{" "}
-                reklam ödemesi var — reklam iki kez düşülüyor olabilir.
+                Bu ay bütçenin yanında Giderler&apos;de de <strong className="tabular-nums">{formatCurrency(buAyReklamGideri)}</strong>{" "}
+                reklam ödemesi görünüyor. Aynı harcamaysa kârdan iki kez düşebilir.
               </>
             )}
           </div>
@@ -292,7 +305,9 @@ export function AdBudgetCard({ buAyReklamGideri = 0 }: { buAyReklamGideri?: numb
         ) : (
           <div className="space-y-2">
             {PLATFORMLAR.map((p) => {
-              const b = yururlukte(p.id);
+              const donemler = (data?.butceler ?? []).filter(d => d.platform === p.id);
+              const b = donemler.find(d => reklamDonemDurumu(d, simdi) === "aktif") ?? null;
+              const planli = donemler.filter(d => reklamDonemDurumu(d, simdi) === "planli");
               const o = data?.oranlar[p.id];
               const acik = acikPlatform === p.id;
               return (
@@ -329,24 +344,27 @@ export function AdBudgetCard({ buAyReklamGideri = 0 }: { buAyReklamGideri?: numb
                       variant="ghost"
                       size="sm"
                       className="h-6 text-[11px] ml-auto"
-                      onClick={() => {
-                        setAcikPlatform(acik ? null : p.id);
-                        setTutar(b ? String(b.dailyAmount) : "");
-                        // Mevcut dönemin tarihi forma gelsin — kullanıcı onu düzeltmek istiyor.
-                        if (b?.validFrom) {
-                          setBaslangic(tarihKutusu(b.validFrom));
-                        }
-                      }}
+                      disabled={mesgul}
+                      onClick={() => acik && hedef?.id === b?.id ? setAcikPlatform(null) : kayitAc(p.id, b)}
                     >
-                      {acik ? "Vazgeç" : b ? "Değiştir" : "Bütçe gir"}
+                      {acik && hedef?.id === b?.id ? "Vazgeç" : b ? "Değiştir" : "Bütçe gir"}
                     </Button>
                   </div>
 
-                  {b?.validFrom && (
+                  {b && (
                     <div className="px-3 pb-1.5 text-[10px] text-muted-foreground">
                       {kisaTarih(b.validFrom)} tarihinden beri geçerli
                     </div>
                   )}
+                  {planli.map(d => (
+                    <div key={d.id} className="flex items-center gap-2 px-3 pb-2 text-xs text-muted-foreground">
+                      <span>Planlandı · {kisaTarih(d.validFrom)} · {formatCurrency(d.dailyAmount)} / gün</span>
+                      <Button variant="ghost" size="sm" className="ml-auto h-6 text-[11px]" disabled={mesgul}
+                        onClick={() => acik && hedef?.id === d.id ? setAcikPlatform(null) : kayitAc(p.id, d)}>
+                        {acik && hedef?.id === d.id ? "Vazgeç" : "Planı düzenle"}
+                      </Button>
+                    </div>
+                  ))}
 
                   {acik && (
                     <div className="px-3 pb-3 pt-1 border-t bg-background/40 animate-in fade-in slide-in-from-top-1 duration-200">
@@ -373,38 +391,38 @@ export function AdBudgetCard({ buAyReklamGideri = 0 }: { buAyReklamGideri?: numb
                         </div>
                       </div>
                       <p className="text-[10px] text-muted-foreground mt-2 leading-relaxed">
-                        {b
+                        {hedef
                           ? "Düzelt: geçmiş siparişler de yeni tutarla hesaplanır. Yeni dönem: bu tarihten sonrası için."
                           : "Bu tarihten sonraki siparişlerin kârı reklam payını içerir."}
                       </p>
                       <div className="flex items-center gap-1.5 mt-2">
-                        {b && (
+                        {hedef && (
                           <Button
                             variant="ghost"
                             size="sm"
                             className="h-7 text-xs mr-auto text-rose-300/80 hover:bg-rose-500/10 hover:text-rose-200 active:scale-95 transition-transform"
-                            disabled={kaldir.isPending}
+                            disabled={mesgul}
                             // Onay penceresi açılır (eskiden onaysızdı).
-                            onClick={() => setKaldirilacak({ id: b.id, ad: p.ad })}
+                            onClick={() => setKaldirilacak({ id: hedef.id, ad: p.ad })}
                           >
                             Kaldır
                           </Button>
                         )}
-                        {b ? (
+                        {hedef ? (
                           <>
                             <Button
                               variant="outline"
                               size="sm"
                               className="h-7 text-xs"
-                              disabled={duzelt.isPending || tutarSayi == null || tutarSayi < 0}
-                              onClick={() => duzelt.mutate({ id: b.id, istekAni: Date.now() })}
+                              disabled={yazilamaz}
+                              onClick={() => duzelt.mutate({ kayit: hedef, istekAni: Date.now() })}
                             >
                               {duzelt.isPending ? "…" : "Düzelt"}
                             </Button>
                             <Button
                               size="sm"
                               className="h-7 text-xs"
-                              disabled={kaydet.isPending || tutarSayi == null || tutarSayi < 0}
+                              disabled={yazilamaz}
                               onClick={() => kaydet.mutate({ platform: p.id, istekAni: Date.now() })}
                             >
                               {kaydet.isPending ? "…" : "Yeni dönem başlat"}
@@ -414,7 +432,7 @@ export function AdBudgetCard({ buAyReklamGideri = 0 }: { buAyReklamGideri?: numb
                           <Button
                             size="sm"
                             className="h-7 text-xs ml-auto"
-                            disabled={kaydet.isPending || tutarSayi == null || tutarSayi < 0}
+                            disabled={yazilamaz}
                             onClick={() => kaydet.mutate({ platform: p.id, istekAni: Date.now() })}
                           >
                             {kaydet.isPending ? "Kaydediliyor…" : "Kaydet"}
@@ -441,7 +459,7 @@ export function AdBudgetCard({ buAyReklamGideri = 0 }: { buAyReklamGideri?: numb
           </DialogHeader>
           <p className="text-sm font-medium">{kaldirilacak?.ad}</p>
           <p className="text-xs text-muted-foreground">
-            Bu dönemdeki siparişlerin kârı reklam payı olmadan yeniden hesaplanır. Geri alınamaz.
+            Bitişik önceki bütçe varsa bu döneme uzatılır. Etkilenen siparişler yeniden hesaplanır. Bu işlem geri alınamaz.
           </p>
           <DialogFooter className="gap-2">
             <Button

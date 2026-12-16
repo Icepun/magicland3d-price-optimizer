@@ -1,6 +1,7 @@
 "use client";
 
 import { gizlilikAbone, pencereGizliMi } from "./pencere-gorunur";
+import { gorunurSaat } from "./gorunur-saat";
 import { useSyncExternalStore } from "react";
 
 const subscribeClient = () => () => {};
@@ -12,14 +13,28 @@ export function useIsClient(): boolean {
   return useSyncExternalStore(subscribeClient, getClientSnapshot, getServerSnapshot);
 }
 
+// matchMedia her çağrıda yeni bir nesne oluşturur. Tüm kartlar tek sorguyu izlesin.
+let hareketTercihi: MediaQueryList | undefined;
+const hareketSorgusu = () => hareketTercihi ??= window.matchMedia("(prefers-reduced-motion: reduce)");
+const hareketAboneleri = new Set<() => void>();
+
+function tercihDegisti() {
+  for (const fn of [...hareketAboneleri]) fn();
+}
+
 function subscribeReducedMotion(onChange: () => void): () => void {
-  const query = window.matchMedia("(prefers-reduced-motion: reduce)");
-  query.addEventListener("change", onChange);
-  return () => query.removeEventListener("change", onChange);
+  const query = hareketSorgusu();
+  if (!hareketAboneleri.size) query.addEventListener("change", tercihDegisti);
+  hareketAboneleri.add(onChange);
+  return () => {
+    if (hareketAboneleri.delete(onChange) && !hareketAboneleri.size) {
+      query.removeEventListener("change", tercihDegisti);
+    }
+  };
 }
 
 function getReducedMotionSnapshot(): boolean {
-  return window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+  return hareketSorgusu().matches;
 }
 
 /** Sistem hareket tercihini React'in harici-store sözleşmesiyle izler. */
@@ -58,22 +73,9 @@ export function usePageHidden(): boolean {
 // ── Dakika saati ──────────────────────────────────────────────────────────────────────
 // "Şimdi başlarsa 17:42'de biter" gibi saat hesapları render sırasında `Date.now()` çağıramaz
 // (her çizimde farklı sonuç). Saat harici depodan okunur ve dakikada bir yenilenir.
-let dakikaDamgasi = 0;
-const buDakika = () => Math.floor(Date.now() / 60_000) * 60_000;
-
-function subscribeDakika(onChange: () => void): () => void {
-  const id = setInterval(onChange, 20_000);
-  return () => clearInterval(id);
-}
-
-function getDakikaSnapshot(): number {
-  // Aynı dakika içinde AYNI değer döner (depo sözleşmesi); dakika değişince yenisi.
-  const simdi = buDakika();
-  if (simdi !== dakikaDamgasi) dakikaDamgasi = simdi;
-  return dakikaDamgasi;
-}
+const dakika = gorunurSaat(60_000);
 
 /** İçinde bulunulan dakikanın başlangıcı (ms). Sunucuda 0 — saat gösteren yer onu gizlemeli. */
 export function useDakika(): number {
-  return useSyncExternalStore(subscribeDakika, getDakikaSnapshot, () => 0);
+  return useSyncExternalStore(dakika.abone, dakika.oku, () => 0);
 }

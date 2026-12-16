@@ -12,33 +12,35 @@
  * hesap başlarken alınır, sonuç yayınlanırken karşılaştırılır. Eskimişse sonuç YAYINLANMAZ.
  */
 import fs from "node:fs";
+import { processSingleton } from "@/core/printers/process-singleton";
+import { cacheSourceId, ordersCachePath, writeCacheFile } from "./cache-source";
 
 export interface OrdersCacheEntry {
   at: number;
   body: Record<string, unknown>;
 }
 
-let cache: OrdersCacheEntry | null = null;
-let refreshing = false;
-let generation = 0;
-let diskLoaded = false;
+// Bağlantı ayarları ve Siparişler farklı Next.js paketlerinde çalışabilir.
+// Ayar kaydı, başlamış hesaplar dahil aynı süreçteki bütün kopyaları geçersiz kılar.
+const state = processSingleton("orders_cache_v3", () => ({
+  cache: null as OrdersCacheEntry | null,
+  refreshing: false,
+  generation: 0,
+  diskLoaded: false,
+  active: undefined as OrdersScope | undefined,
+  hamCekim: null as { at: number; veri: unknown } | null,
+  pendingCompute: null as { generation: number; promise: Promise<Record<string, unknown>> } | null,
+}));
 
-/** Disk biçimi 2: gövde artık hesaplama zamanı damgası (computedAt) taşıyor. */
-const DISK_FORMAT = 2;
+/** Sürüm 3 öncesinde kaydın hangi veritabanından geldiği belli değil. */
+const DISK_FORMAT = 3;
 
 /**
  * Disk kopyasının kabul edilebilir en büyük yaşı.
  *
- * ESKİDEN 14 GÜNDÜ: uygulama açıldığında iki hafta öncesinin sipariş listesi hiçbir işaret
- * olmadan "güncel" gibi dönebiliyordu. Yarım günü aşan kopya artık kullanılmaz; o durumda
- * canlı çekim yapılır (ekranda çekim göstergesi zaten var). Daha genç kopyalar hızlı açılış
- * için kullanılır ama gövdedeki computedAt sayesinde ekranda "ne zaman güncellendi" yazar.
+ * Son başarılı hesap en fazla üç gün boyunca hızlı açılış için saklanır.
+ * Kullanıcıya gösterilen tarih, diskten okunma anı değil hesaplanma anıdır.
  */
-// Disk kopyasının kabul edilebilir yaşı. 14 gün fazlaydı (bayat veri sessizce güncel gibi
-// dönüyordu), 6 saat ise fazla sertti: "akşam kapat, sabah aç" senaryosunda kopya HER ZAMAN
-// eskiyor ve kalıcı önbelleğin varlık sebebi olan anında açılış çalışmıyordu. 3 gün ikisinin
-// arasında: hafta içi her sabah anında açılır, gerçekten bayat veri de dönmez. Yanıt kendi
-// hesap zamanını taşıdığı için ekran zaten "X önce güncellendi" diyor.
 const MAX_DISK_AGE_MS = 3 * 24 * 60 * 60_000;
 
 /**
@@ -47,8 +49,22 @@ const MAX_DISK_AGE_MS = 3 * 24 * 60 * 60_000;
  */
 const MAX_RECOMPUTE_ATTEMPTS = 3;
 
-function cacheFile(): string | null {
-  return process.env.MLHUB_ORDERS_CACHE_FILE?.trim() || null;
+type OrdersScope = { source: string | null; file: string | null };
+
+/** Kural değişiminden farklı olarak kaynak değiştiğinde ham siparişler de atılır. */
+function scope(): OrdersScope {
+  const source = cacheSourceId();
+  const file = ordersCachePath(source);
+  if (!state.active || state.active.source !== source || state.active.file !== file) {
+    state.generation++;
+    state.cache = null;
+    state.diskLoaded = false;
+    state.hamCekim = null;
+    state.refreshing = false;
+    state.pendingCompute = null;
+    state.active = { source, file };
+  }
+  return state.active;
 }
 
 /**
@@ -64,25 +80,26 @@ function stampComputedAt(body: Record<string, unknown>, at: number): Record<stri
 }
 
 function loadDiskCacheOnce(): void {
-  if (diskLoaded) return;
-  diskLoaded = true;
-  const file = cacheFile();
+  const { file, source } = scope();
+  if (state.diskLoaded) return;
+  state.diskLoaded = true;
   if (!file) return;
   try {
     const parsed = JSON.parse(fs.readFileSync(file, "utf8")) as {
       format?: number;
+      source?: string;
       at?: number;
       body?: unknown;
     };
     if (
-      parsed.format === DISK_FORMAT &&
-      typeof parsed.at === "number" &&
+      parsed.format === DISK_FORMAT && parsed.source === source &&
+      typeof parsed.at === "number" && Number.isSafeInteger(parsed.at) && parsed.at <= Date.now() &&
       Date.now() - parsed.at <= MAX_DISK_AGE_MS &&
       parsed.body &&
       typeof parsed.body === "object" &&
       !Array.isArray(parsed.body)
     ) {
-      cache = {
+      state.cache = {
         at: parsed.at,
         // Damga gövdenin KENDİ hesaplandığı ana ait olmalı — diskten okumak onu tazelemez.
         body: stampComputedAt(parsed.body as Record<string, unknown>, parsed.at),
@@ -94,17 +111,8 @@ function loadDiskCacheOnce(): void {
 }
 
 function persistDiskCache(value: OrdersCacheEntry): void {
-  const file = cacheFile();
-  if (!file) return;
-  try {
-    fs.writeFileSync(
-      file,
-      JSON.stringify({ format: DISK_FORMAT, ...value }),
-      "utf8"
-    );
-  } catch {
-    // Disk cache yalnız hızlandırmadır; yazılamaması sipariş akışını bozmamalı.
-  }
+  const { source, file } = scope();
+  if (file) writeCacheFile(file, { format: DISK_FORMAT, source, ...value });
 }
 
 /**
@@ -125,30 +133,38 @@ export function ayniPencereGunuMu(at: number, simdi: number = Date.now()): boole
   return Math.floor(at / GUN_MS) === Math.floor(simdi / GUN_MS);
 }
 
+/** Veritabanı adresi aynı kalsa bile geri yükleme, başlamış çekimleri geçersiz kılar. */
+export function watchOrdersSource(): () => boolean {
+  const initial = scope();
+  return () => scope() === initial;
+}
+
 export function getOrdersCache(): OrdersCacheEntry | null {
   loadDiskCacheOnce();
-  return cache;
+  return state.cache;
 }
 /** Devam eden hesap cache'e yazmadan önce bu nesli yakalar. */
 export function getOrdersCacheGeneration(): number {
-  return generation;
+  scope();
+  return state.generation;
 }
 /**
  * Yalnız hesap başladığından beri invalidation olmadıysa sonucu yayınla.
  * Böylece eski bir background refresh, düşürülen cache'i sonradan geri dolduramaz.
  */
 export function setOrdersCache(body: Record<string, unknown>, expectedGeneration: number): boolean {
-  if (expectedGeneration !== generation) return false;
+  if (expectedGeneration !== getOrdersCacheGeneration()) return false;
+  state.diskLoaded = true;
   // Aynı gövde ikinci kez yayınlanıyorsa (paylaşılan hesabı bekleyen ikinci istek) damgayı ve
   // yaşı OLDUĞU GİBİ bırak: yoksa hiç yeniden hesaplanmadan veri tazelenmiş gibi görünür.
-  if (cache && cache.body === body) return true;
+  if (state.cache && state.cache.body === body) return true;
   const at = Date.now();
-  cache = { at, body: stampComputedAt(body, at) };
+  state.cache = { at, body: stampComputedAt(body, at) };
   // EKSİK sonuç diske YAZILMAZ. Bir pazaryeri alınamadığında hesaplanan yarım ciro diske
   // yazılırsa 3 güne kadar (MAX_DISK_AGE_MS) yeniden servis edilir ve sonraki açılışta önceki
   // TAM sonucun yerine geçer. RAM'de tutulur (aynı oturumda tekrar hesaplanmasın), diske değil.
   if (body.dataComplete === false) return true;
-  persistDiskCache(cache);
+  persistDiskCache(state.cache);
   return true;
 }
 // ── AŞAMA 1: ham pazaryeri çekimi ────────────────────────────────────────────────────
@@ -161,39 +177,49 @@ export function setOrdersCache(body: Record<string, unknown>, expectedGeneration
 // her kullanımda DERİN KOPYALANIR — bir aşama ileride ham nesneyi değiştirse bile ötekini bozamaz.
 // Tazelik: ham veri en çok `HAM_YENIDEN_KULLANIM_MS` yaşındadır ve aynı UTC gününe aittir.
 export const HAM_YENIDEN_KULLANIM_MS = 3 * 60_000;
-let hamCekim: { at: number; veri: unknown } | null = null;
 
 /** Yaşı sınırın içinde ve AYNI günden ham çekim varsa derin kopyasını ver. */
 export function hamCekimAl<T>(maxYasMs: number, simdi: number = Date.now()): { at: number; veri: T } | null {
-  if (!hamCekim || maxYasMs <= 0) return null;
-  if (simdi - hamCekim.at > maxYasMs || !ayniPencereGunuMu(hamCekim.at, simdi)) return null;
-  return { at: hamCekim.at, veri: structuredClone(hamCekim.veri) as T };
+  scope();
+  if (!state.hamCekim || maxYasMs <= 0) return null;
+  if (simdi - state.hamCekim.at > maxYasMs || !ayniPencereGunuMu(state.hamCekim.at, simdi)) return null;
+  return { at: state.hamCekim.at, veri: structuredClone(state.hamCekim.veri) as T };
 }
 
 /** Tam (eksiksiz) bir ham çekimi sakla. */
 export function hamCekimYaz(veri: unknown, at: number = Date.now()): void {
-  hamCekim = { at, veri: structuredClone(veri) };
+  scope();
+  state.hamCekim = { at, veri: structuredClone(veri) };
 }
 
 /** "Yenile" ya da test — saklanan ham çekimi at. */
 export function hamCekimDusur(): void {
-  hamCekim = null;
+  state.hamCekim = null;
 }
 
-/** Fiyatlama girdisi değişti → önbeleği düş, sonraki /api/orders yeni kurallarla hesaplasın. */
+/** Yedekle değiştirilen verilerde eski ham çekimleri ve bekleyen hesapları da bırak. */
+export function resetOrdersAfterRestore(): void {
+  state.active = undefined;
+  invalidateOrdersCache();
+}
+
+/** Fiyatlama girdisi değişti. Sonraki /api/orders yeni kurallarla hesaplasın. */
 export function invalidateOrdersCache(): void {
-  generation += 1;
-  cache = null;
-  const file = cacheFile();
+  const { file } = scope();
+  state.generation += 1;
+  state.cache = null;
+  state.diskLoaded = true;
   if (file) {
     try { fs.rmSync(file, { force: true }); } catch { /* sonraki istek canlı hesaplar */ }
   }
 }
 export function isOrdersRefreshing(): boolean {
-  return refreshing;
+  scope();
+  return state.refreshing;
 }
 export function setOrdersRefreshing(v: boolean): void {
-  refreshing = v;
+  scope();
+  state.refreshing = v;
 }
 
 // ── Paylaşılan hesap (tekilleştirme + nesil koruması) ────────────────────────────────────────
@@ -203,29 +229,28 @@ export function setOrdersRefreshing(v: boolean): void {
 // eski kurallı kâr hem ekrana hem önbelleğe gidiyordu ("Yenile"ye iki kez basmak gerekiyordu).
 // Artık bekleyen hesap KENDİ neslini taşır: yayın anında nesil eskimişse sonuç atılır ve
 // hesap yeni kurallarla baştan koşar.
-let pendingCompute:
-  | { generation: number; promise: Promise<Record<string, unknown>> }
-  | null = null;
 
 export async function computeOrdersShared(
   compute: () => Promise<Record<string, unknown>>
 ): Promise<Record<string, unknown>> {
+  const initial = scope();
   let lastBody: Record<string, unknown> | null = null;
   for (let attempt = 0; attempt < MAX_RECOMPUTE_ATTEMPTS; attempt += 1) {
-    let current = pendingCompute;
-    if (!current || current.generation !== generation) {
-      const entry = { generation, promise: compute() };
-      pendingCompute = entry;
+    let current = state.pendingCompute;
+    if (!current || current.generation !== state.generation) {
+      const entry = { generation: state.generation, promise: compute() };
+      state.pendingCompute = entry;
       // Hata da olsa bekleyen kaydı temizle; kimliğe bakıyoruz ki YENİ hesabı silmeyelim.
       void entry.promise
         .catch(() => {})
         .finally(() => {
-          if (pendingCompute === entry) pendingCompute = null;
+          if (state.pendingCompute === entry) state.pendingCompute = null;
         });
       current = entry;
     }
     lastBody = await current.promise;
-    if (current.generation === generation) {
+    if (scope() !== initial) throw new Error("Veritabanı değişti. Siparişleri yenile.");
+    if (current.generation === state.generation) {
       setOrdersCache(lastBody, current.generation);
       return lastBody;
     }

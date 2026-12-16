@@ -1,4 +1,5 @@
 import path from "node:path";
+import { BaglantiAyariHatasi } from "@/lib/baglanti-ayari";
 import { ayarDosyasiOku, ayarDosyasiYaz } from "@/lib/ayar-dosyasi";
 import { encryptSecret, maskSecret, tryDecryptSecret } from "@/lib/crypto";
 import { ortaklaOku, ortagaYaz, type KimlikTanimi } from "@/lib/ortak-kimlik-deposu";
@@ -90,11 +91,17 @@ export async function saveHepsiburadaSettings(input: {
 }) {
   const current = await readStoredSettings();
   const next: StoredHepsiburadaSettings = { ...current, merchantId: input.merchantId.trim() };
+  if (current.merchantId && current.merchantId.trim() !== next.merchantId &&
+      (current.secretKey || current.password) && !input.secretKey?.trim()) {
+    throw new BaglantiAyariHatasi("Mağaza kimliği değişti. Yeni mağazanın gizli anahtarını gir.");
+  }
   if (input.secretKey?.trim()) next.secretKey = encryptSecret(input.secretKey.trim());
+  else if (!tryDecryptSecret(next.secretKey) && current.password) next.secretKey = current.password;
   if (typeof input.developerUsername === "string") next.developerUsername = input.developerUsername.trim();
   if (input.environment === "test" || input.environment === "prod") next.environment = input.environment;
-  // Eski şifreli alanları temizle (artık secretKey/developerUsername kullanılıyor).
-  delete next.username;
-  delete next.password;
+  if (input.developerUsername === undefined) next.developerUsername = resolveDeveloperUsername(current);
+  // Eski alanlar yalnız yeni karşılıkları okunabildiğinde kaldırılır.
+  if (next.developerUsername || input.developerUsername !== undefined) delete next.username;
+  if (tryDecryptSecret(next.secretKey)) delete next.password;
   await writeStoredSettings(next);
 }

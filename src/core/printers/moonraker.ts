@@ -17,7 +17,10 @@
  * bazında önbelleğe alınır (sonraki isteklerde doğrudan kullanılır).
  */
 
+import { gucNesli, komutNesliniDogrula } from "./guc-durumu";
 import { processSingleton } from "./process-singleton";
+import { hedefiDogrula } from "../printer-command";
+import { UnconfirmedPrintStart, type PrintTrace } from "./print-start";
 import { klipperMesajiCevir } from "../yazici-uyari";
 import { timelapseKapakSec } from "./timelapse-name";
 import { excludeObjectEkleAsync, klipperParamKacisla } from "./exclude-object";
@@ -25,7 +28,8 @@ import { excludeObjectEkleAsync, klipperParamKacisla } from "./exclude-object";
 // eski içe aktarmalar kırılmasın diye buradan yeniden dışa açılıyor.
 export { klipperParamKacisla } from "./exclude-object";
 import { aktarimBasladi, aktarimBitti } from "./transfer-state";
-import { ufpAdi, ufpPaketle, ufpUygunMu } from "./ufp";
+import { ufpAdi, ufpParcalari, ufpUygunMu } from "./ufp";
+import { printDigest } from "@/lib/print-download";
 import { renkKodu, U1_FILAMENT_TIPLERI } from "./filament-tipleri";
 import { filamentDetectEtiketleri, type KanalEtiketi } from "./makara-etiketi";
 import http from "node:http";
@@ -47,9 +51,13 @@ export type MoonrakerState =
 export interface MoonrakerStatus {
   online: boolean;
   state: MoonrakerState;
+  /** Paneldeki varsayılan durum, komut öncesi boşta olma kanıtı değildir. */
+  stateMissing?: boolean;
   /** print_stats.message — hata/duraklatma nedeni (örn. "Filament runout"). Yoksa null. */
   message: string | null;
   filename: string | null;
+  /** Aynı dosyanın ayrı baskılarını ayırır. */
+  jobKey?: string;
   /** 0..1 — DOĞRU kaynaktan (M73 varsa dilimleyici tahmini, yoksa bayt oranı). */
   progress: number;
   /** İlerlemenin hangi kaynaktan geldiği (tanı + arayüz için). */
@@ -128,11 +136,31 @@ export interface MoonrakerFile {
 const QUERY =
   "print_stats&virtual_sdcard=progress,file_position,file_size&display_status=progress&extruder=temperature,target&extruder1=temperature,target&extruder2=temperature,target&extruder3=temperature,target&toolhead=extruder&heater_bed=temperature,target&gcode_move=gcode_position,speed_factor&motion_report=live_position&exclude_object=current_object,excluded_objects&filament_detect=info";
 
-/** host → çalışan Moonraker portu (runtime önbelleği). */
-const portCache = processSingleton("mr_portCache", () => new Map<string, number>());
+/** Bir adreste farklı portlarda ayrı yazıcılar bulunabilir. Keşif yalnız o
+ * yapılandırmayı etkiler. Ayar silindiğinde geç kalan yanıt eski nesnede kalır. */
+interface PortDurumu {
+  aktif?: number;
+  sonCalisan?: number;
+  hatalar: number;
+  tekrar: number;
+  kesif?: Promise<number | null>;
+}
+const portlar = processSingleton("mr_portlar", () => new Map<string, PortDurumu>());
+function portDurumu(host: string, port: number) {
+  const key = host + "|" + port;
+  let durum = portlar.get(key);
+  if (!durum) {
+    durum = { hatalar: 0, tekrar: 0 };
+    portlar.set(key, durum);
+  }
+  return durum;
+}
 
 function candidatePorts(configured: number): number[] {
-  return [...new Set([configured, 80, 7125].filter((p) => Number.isFinite(p) && p > 0))];
+  // 80 ile 7125 yaygın iki erişim yolu. Özel portta aynı adreste
+  // başka bir yazıcı olabilir, istekleri o yazıcıya yönlendirme.
+  if (configured > 0 && configured !== 80 && configured !== 7125) return [configured];
+  return configured === 80 ? [80, 7125] : [7125, 80];
 }
 
 /**
@@ -142,13 +170,14 @@ function candidatePorts(configured: number): number[] {
  * WebSocket'i onunla beslemek çevrimdışı yazıcının "anında dön" garantisini bozardı.
  */
 export function moonrakerPortu(host: string, port: number): number {
-  return portCache.get(host) ?? lastGoodPort.get(host) ?? port ?? 7125;
+  const durum = portDurumu(host, port);
+  return durum.aktif ?? durum.sonCalisan ?? port ?? 7125;
 }
 
 /** Önbellekteki çalışan port (yoksa yapılandırılan) ile temel URL. */
 export function moonrakerBase(host: string, port: number): string {
   // Kayıtlı port sahada yanlış olabiliyor → önce önbellek, sonra SON ÇALIŞAN, en son kayıtlı.
-  const p = portCache.get(host) ?? lastGoodPort.get(host) ?? port ?? 7125;
+  const p = moonrakerPortu(host, port);
   return `http://${host}:${p}`;
 }
 
@@ -195,9 +224,12 @@ async function mfetch(url: string, init: RequestInit | undefined, timeoutMs: num
   const orijinal = res;
   const bitir = () => sonlandir();
   const sarmalanmis = new Proxy(orijinal, {
-    get(hedef, ad, alici) {
+    get(hedef, ad) {
+      // Node 24'te Response.ok/status gibi erişimciler özel alanları okuyor.
+      // Hem bu okumalarda hem yöntem çağrılarında alıcı gerçek Response olmalı.
+      const deger = Reflect.get(hedef, ad, hedef);
       if (ad === "json" || ad === "text" || ad === "arrayBuffer" || ad === "blob") {
-        const f = Reflect.get(hedef, ad, hedef) as () => Promise<unknown>;
+        const f = deger as () => Promise<unknown>;
         return async () => {
           try {
             return await f.call(hedef);
@@ -206,8 +238,7 @@ async function mfetch(url: string, init: RequestInit | undefined, timeoutMs: num
           }
         };
       }
-      const v = Reflect.get(hedef, ad, alici);
-      return typeof v === "function" ? v.bind(hedef) : v;
+      return typeof deger === "function" ? deger.bind(hedef) : deger;
     },
   });
   // Gövdesi hiç okunmayan yanıtlar için güvenlik ağı: sayaç zaten iptal edecek.
@@ -224,129 +255,85 @@ async function mfetch(url: string, init: RequestInit | undefined, timeoutMs: num
 //
 // Artık her istek portu ÖNCE çözer:
 //   • port önbellekte varsa AĞA HİÇ ÇIKILMAZ (ek gecikme yok, her istekte iki port denenmez),
-//   • yoksa adaylar TEK SEFER, PARALEL yoklanır ve çalışan port önbelleğe alınır,
-//   • tarama da başarısızsa kısa süre (30sn) tekrar taranmaz — kapalı yazıcı paneli yavaşlatmaz,
-//   • kayıtlı portla üst üste birkaç istek düşerse port unutulur → sonraki istek yeniden keşfeder
-//     (yazıcının adresi/portu gerçekten değiştiyse uygulama kendini onarır).
-const portProbes = processSingleton("mr_portProbes", () => new Map<string, Promise<number | null>>());
-const portProbeCooldown = processSingleton("mr_portProbeCooldown", () => new Map<string, number>());
-const portFails = processSingleton("mr_portFails", () => new Map<string, number>());
+//   • önce ayarlı port denenir. Gerekirse diğer adaylar da yoklanır.
+//   • kapalı yazıcıda tekrar tekrar keşif yapılmaz.
+//   • keşif ve bağlantı testi kayıtlı ayarları değiştirmez.
 
 const PORT_PROBE_TIMEOUT_MS = 1_500;
 const PORT_PROBE_COOLDOWN_MS = 30_000;
 /** Kayıtlı port bu kadar ardışık istekte düşerse unutulur (yeniden keşif). */
 const PORT_FAILS_BEFORE_REDISCOVER = 3;
 
-/**
- * SON ÇALIŞTIĞI BİLİNEN port — `portCache` temizlense bile kalır.
- *
- * ⚠️ NEDEN AYRI: keşif başarısız olunca eskiden `configured` porta dönülüyordu ve o port
- * SAHADA BOZUKTU (üç yazıcı da 7125 kayıtlı, üçü de yalnız 80'de yanıt veriyor). Sonuç:
- * keşfin düştüğü her 30 saniyelik pencerede TÜM istekler garanti başarısız oluyordu —
- * kullanıcının gördüğü "sürekli yazıcıya ulaşılamıyor" buydu.
- * Ölçüldü (13 Ağu): port 80 → 30/30 başarı · port 7125 → Elegoo'larda 0/10 (bağlantı
- * reddedildi), Snapmaker'da 6/10 ve 3 saniyeye kadar gecikme.
- */
-const lastGoodPort = processSingleton("mr_lastGoodPort", () => new Map<string, number>());
+function rememberPort(durum: PortDurumu, port: number): void {
+  durum.aktif = durum.sonCalisan = port;
+  durum.hatalar = 0;
+  durum.tekrar = 0;
+}
 
-/** Kalıcı yazma denemesi bir kez yapılır; her keşifte veritabanına gitmeyelim. */
-const portPersisted = processSingleton("mr_portPersisted", () => new Set<string>());
-
-/**
- * Keşfedilen portu YAPILANDIRMAYA yaz — yapılandırma bir kez kendini onarsın.
- *
- * Bu olmadan her uygulama açılışında aynı keşif tekrar ediliyor ve keşfin düştüğü ilk anda
- * sistem yine bozuk porta dönüyordu. Yazma başarısız olursa sessiz geçilir: çalışma anındaki
- * önbellek zaten doğru portu tutuyor, kalıcılık bir iyileştirmedir, zorunluluk değil.
- */
-async function persistPort(host: string, port: number): Promise<void> {
-  if (portPersisted.has(host)) return;
-  portPersisted.add(host);
-  try {
-    const { prisma } = await import("@/lib/prisma");
-    const updated = await prisma.printerConfig.updateMany({
-      where: { host, port: { not: port } },
-      data: { port },
-    });
-    if (updated.count > 0) {
-      console.log(`[moonraker] ${host}: kayıtlı port ${port} olarak düzeltildi`);
-    }
-  } catch {
-    /* yazılamadıysa çalışma anı önbelleği yeterli */
+function notePortFailure(durum: PortDurumu, port: number): void {
+  if (durum.aktif !== port) return;
+  if (++durum.hatalar >= PORT_FAILS_BEFORE_REDISCOVER) {
+    // Yeniden keşif sırasında ağ hâlâ kapalıysa son çalışan portu koru.
+    durum.aktif = undefined;
+    durum.hatalar = 0;
   }
 }
 
-/** Portu ÖĞRENDİK: ardışık hata sayacı ve tarama yasağı sıfırlanır. */
-function rememberPort(host: string, port: number): void {
-  portCache.set(host, port);
-  lastGoodPort.set(host, port);
-  portFails.delete(host);
-  portProbeCooldown.delete(host);
-  void persistPort(host, port);
+function yaziciBilgisi(r: unknown): r is { hostname?: string; state?: string } {
+  if (!r || typeof r !== "object") return false;
+  return ("hostname" in r && typeof r.hostname === "string" && !!r.hostname)
+    || ("state" in r && typeof r.state === "string" && !!r.state);
 }
 
-function notePortOk(host: string, port: number): void {
-  if (portCache.get(host) === port) portFails.delete(host);
-  else rememberPort(host, port);
-}
-
-function notePortFailure(host: string, port: number): void {
-  if (portCache.get(host) !== port) return; // zaten kayıtlı port değil
-  const n = (portFails.get(host) ?? 0) + 1;
-  if (n >= PORT_FAILS_BEFORE_REDISCOVER) {
-    portCache.delete(host);
-    portFails.delete(host);
-  } else {
-    portFails.set(host, n);
-  }
-}
-
-/** Tek portta SALT OKUNUR yoklama — yanıt veren HTTP sunucusu var mı. */
-async function pingMoonrakerPort(host: string, port: number): Promise<boolean> {
+async function pingMoonrakerPort(host: string, port: number): Promise<true | null> {
   try {
     const res = await mfetch(`http://${host}:${port}/printer/info`, undefined, PORT_PROBE_TIMEOUT_MS);
-    return res.ok;
+    return res.ok && yaziciBilgisi(unwrap(await res.json())) ? true : null;
   } catch {
-    return false;
+    return null;
   }
 }
 
-/** Adayları PARALEL yokla, ilk yanıtlayanı önbelleğe al. Aynı host için eşzamanlı çağrılar birleşir. */
-function discoverMoonrakerPort(host: string, configured: number): Promise<number | null> {
-  const running = portProbes.get(host);
-  if (running) return running;
-  const p = (async () => {
-    try {
-      const ports = candidatePorts(configured);
-      const results = await Promise.all(ports.map(async (pt) => ({ pt, ok: await pingMoonrakerPort(host, pt) })));
-      const hit = results.find((r) => r.ok);
-      if (hit) {
-        rememberPort(host, hit.pt);
-        return hit.pt;
-      }
-      portProbeCooldown.set(host, Date.now() + PORT_PROBE_COOLDOWN_MS);
-      return null;
-    } finally {
-      portProbes.delete(host);
-    }
-  })();
-  portProbes.set(host, p);
-  return p;
+/** Hızlı yanıtta yalnız ayarlı porta gider. Yavaşsa yedek sorguyu 250 ms
+ * sonra başlatır, ayarlı portun önceliğini korur. Alternatifin geç yanıtı
+ * kendi başına önbelleğe dokunamaz. Okuma işlevleri hatada null döndürür. */
+async function portuDene<T>(configured: number, oku: (port: number) => Promise<T | null>) {
+  const [birinci, ...diger] = candidatePorts(configured);
+  const asil = oku(birinci);
+  if (!diger.length) {
+    const value = await asil;
+    return value === null ? null : { port: birinci, value };
+  }
+  let yedekler: Promise<T | null>[] | undefined;
+  const yedekBaslat = () => yedekler ??= diger.map(oku);
+  const t = setTimeout(yedekBaslat, 250);
+  try {
+    const ilk = await asil;
+    if (ilk !== null) return { port: birinci, value: ilk };
+  } finally {
+    clearTimeout(t);
+  }
+  const adaylar = yedekBaslat();
+  for (const [i, aday] of adaylar.entries()) {
+    const value = await aday;
+    if (value !== null) return { port: diger[i], value };
+  }
+  return null;
 }
 
-/**
- * İstek göndermeden önce kullanılacak port. Önbellek doluysa AĞA ÇIKMAZ.
- *
- * ⚠️ Keşif yapılamadığında `configured`'a DEĞİL, son çalıştığı bilinen porta düşülür.
- * Kayıtlı port sahada yanlış olabiliyor (bkz. `lastGoodPort`); ona dönmek 30 saniyelik
- * garanti-başarısız pencereler üretiyordu.
- */
 export async function resolveMoonrakerPort(host: string, configured: number): Promise<number> {
-  const known = portCache.get(host);
-  if (known != null) return known;
-  const enIyiTahmin = lastGoodPort.get(host) ?? configured;
-  if ((portProbeCooldown.get(host) ?? 0) > Date.now()) return enIyiTahmin;
-  return (await discoverMoonrakerPort(host, configured)) ?? enIyiTahmin;
+  const durum = portDurumu(host, configured);
+  if (durum.aktif != null) return durum.aktif;
+  const tahmin = durum.sonCalisan ?? configured;
+  if (durum.tekrar > Date.now()) return tahmin;
+  durum.kesif ??= portuDene(configured, p => pingMoonrakerPort(host, p)).then(hit => {
+    // Durum sorgusu bu sırada çalışan portu doğrulamış olabilir.
+    if (durum.aktif != null) return durum.aktif;
+    if (hit) rememberPort(durum, hit.port);
+    else durum.tekrar = Date.now() + PORT_PROBE_COOLDOWN_MS;
+    return hit?.port ?? null;
+  }).finally(() => { durum.kesif = undefined; });
+  return (await durum.kesif) ?? tahmin;
 }
 
 /** Çözülmüş portla temel URL (birden çok istek yapan yerler için). */
@@ -362,33 +349,28 @@ async function mreq(
   host: string, port: number, path: string,
   init: RequestInit | undefined, timeoutMs: number,
 ): Promise<Response> {
+  const durum = portDurumu(host, port);
+  const nesil = gucNesli();
   const p = await resolveMoonrakerPort(host, port);
+  if (init?.method === "POST") komutNesliniDogrula(nesil);
   try {
     const res = await mfetch(`http://${host}:${p}${path}`, init, timeoutMs);
-    notePortOk(host, p); // HTTP yanıtı geldiyse port doğru (durum kodu ne olursa olsun)
+    if (durum.aktif === p) durum.hatalar = 0;
     return res;
   } catch (e) {
-    notePortFailure(host, p);
+    notePortFailure(durum, p);
     throw e;
   }
 }
 
 /** Yazıcının adresi değişti / yazıcı silindi → keşfedilen portu unut. */
 export function clearMoonrakerPort(host?: string): void {
-  // Adres/port GERÇEKTEN değiştiyse son-çalışan tahmini de geçersizdir.
-  if (host) {
-    portCache.delete(host);
-    lastGoodPort.delete(host);
-    portPersisted.delete(host);
-    portFails.delete(host);
-    portProbeCooldown.delete(host);
-    return;
+  for (const key of atlamaKayitlari.keys()) {
+    if (!host || key.startsWith(host + ":")) atlamaKayitlari.delete(key);
   }
-  portCache.clear();
-  lastGoodPort.clear();
-  portPersisted.clear();
-  portFails.clear();
-  portProbeCooldown.clear();
+  for (const key of portlar.keys()) {
+    if (!host || key.startsWith(host + "|")) portlar.delete(key);
+  }
 }
 
 function unwrap(json: any): any {
@@ -431,7 +413,7 @@ function exceptionText(exc: any): string | null {
  * DIŞA AÇIK: kalıcı WebSocket bağlantısı da aynı gövdeyi getiriyor ve aynı yorumdan geçmeli —
  * iki ayrı ayrıştırıcı olsaydı iki yol farklı sonuç üretirdi.
  */
-export function parseStatus(status: any): MoonrakerStatus {
+export function parseStatus(status: any, eventtime?: number): MoonrakerStatus {
   const ps = status.print_stats ?? {};
   const vs = status.virtual_sdcard ?? {};
   const ds = status.display_status ?? {};
@@ -480,6 +462,7 @@ export function parseStatus(status: any): MoonrakerStatus {
   return {
     online: true,
     state: (ps.state as MoonrakerState) || "standby",
+    ...(!ps.state ? { stateMissing: true } : {}),
     // Neden: düz mesaj yoksa U1'in yapılandırılmış exception'ından üret (filament bitti/dolandı/
     // slot tanımsız/nozzle uyumsuz — panelde ve telefonda net görünür).
     // Düz mesaj HAM gelir ("detected noodle", "extruder[2]: … error: wheel_speed", JSON) — kullanıcı
@@ -488,6 +471,7 @@ export function parseStatus(status: any): MoonrakerStatus {
       klipperMesajiCevir(typeof ps.message === "string" ? ps.message : null) ??
       exceptionText(ps.exception),
     filename: ps.filename || null,
+    jobKey: baskiAnahtari(ps, eventtime ?? status.printStatsEventtime),
     progress: picked.progress,
     progressSource: picked.source,
     slicerProgress,
@@ -526,9 +510,9 @@ async function tryStatusAt(host: string, port: number, butceMs = 4000): Promise<
      */
     const res = await mfetch(`http://${host}:${port}/printer/objects/query?${QUERY}`, undefined, butceMs);
     if (!res.ok) return null;
-    const status = unwrap(await res.json())?.status;
-    if (!status) return null;
-    return parseStatus(status);
+    const result = unwrap(await res.json());
+    if (!result?.status) return null;
+    return parseStatus(result.status, result.eventtime);
   } catch {
     return null;
   }
@@ -543,7 +527,8 @@ export async function fetchMoonrakerStatus(host: string, port: number): Promise<
     speedPercent: null, nozzle: 0, nozzleTarget: 0, nozzles: [], bed: 0, bedTarget: 0,
     currentObject: null, excludedObjects: [],
   };
-  const cached = portCache.get(host);
+  const durum = portDurumu(host, port);
+  const cached = durum.aktif;
   // Bilinen çalışan port varsa SADECE onu dene — cihazın Moonraker portu sabittir (Elegoo 80, U1 7125).
   // Başarısızsa yazıcı ÇEVRİMDIŞIDIR; tüm adayları yeniden taramak (3×timeout = ~4.5sn) ana-süreci
   // boşuna kilitliyordu. Artık çevrimdışı yazıcı tek timeout'ta (~1.5sn) çözülür. Port gerçekten
@@ -562,28 +547,24 @@ export async function fetchMoonrakerStatus(host: string, port: number): Promise<
      * denemenin 4000 ms'i ölçüme dayalı, dokunulmadı (bkz. yukarıdaki not).
      */
     const st = (await tryStatusAt(host, cached)) ?? (await tryStatusAt(host, cached, 1500));
-    if (st) notePortOk(host, cached);
-    else notePortFailure(host, cached); // üst üste düşerse port unutulur → yeniden keşif
+    if (durum.aktif === cached) {
+      if (st) durum.hatalar = 0;
+      else notePortFailure(durum, cached);
+    }
     return st ?? offline;
   }
-  // Yazıcı az önce hiçbir portta yanıt vermedi → tüm adayları yeniden taramak boşuna; yalnız
-  // kayıtlı portu dene (tarama yasağı bitince keşif kendiliğinden tekrar açılır).
-  if ((portProbeCooldown.get(host) ?? 0) > Date.now()) {
-    const st = await tryStatusAt(host, port);
-    if (st) rememberPort(host, port);
+  if (durum.tekrar > Date.now()) {
+    const p = durum.sonCalisan ?? port;
+    const st = await tryStatusAt(host, p);
+    if (st) rememberPort(durum, p);
     return st ?? offline;
   }
-  // İlk keşif (port bilinmiyor): adayları PARALEL yokla — çevrimdışıysa sıralı 3×timeout yerine 1×.
-  // Durum sorgusu hem portu bulur hem veriyi getirir → keşif için ek gidiş-dönüş YOK.
-  const results = await Promise.all(
-    candidatePorts(port).map(async (p) => ({ p, st: await tryStatusAt(host, p) }))
-  );
-  const hit = results.find((r) => r.st);
-  if (hit && hit.st) {
-    rememberPort(host, hit.p);
-    return hit.st;
+  const hit = await portuDene(port, p => tryStatusAt(host, p));
+  if (hit) {
+    rememberPort(durum, hit.port);
+    return hit.value;
   }
-  portProbeCooldown.set(host, Date.now() + PORT_PROBE_COOLDOWN_MS);
+  if (durum.aktif == null) durum.tekrar = Date.now() + PORT_PROBE_COOLDOWN_MS;
   return offline;
 }
 
@@ -798,7 +779,7 @@ export function moonrakerErrorText(e: unknown): string {
 
 /** Beklenen duruma geçene kadar kısa aralıklarla durumu oku. */
 async function waitForState(
-  host: string, port: number, expected: MoonrakerState[], windowMs: number,
+  host: string, port: number, expected: MoonrakerState[], windowMs: number, hedef?: string | null,
 ): Promise<MoonrakerState | null> {
   const deadline = Date.now() + windowMs;
   let last: MoonrakerState | null = null;
@@ -806,7 +787,10 @@ async function waitForState(
     const st = await fetchMoonrakerStatus(host, port);
     if (st.online) {
       last = st.state;
-      if (expected.includes(st.state)) return st.state;
+      if (expected.includes(st.state)) {
+        hedefiDogrula(hedef, st.jobKey, st.filename, true);
+        return st.state;
+      }
     }
     if (Date.now() >= deadline) return last && expected.includes(last) ? last : null;
     await new Promise((r) => setTimeout(r, VERIFY_POLL_MS));
@@ -826,14 +810,18 @@ export interface ControlResult {
  * istek, yazıcıda çalışmış komutu geri almaz). Durum geçmediyse net Türkçe hata fırlatılır.
  */
 export async function moonrakerControl(
-  host: string, port: number, action: ControlAction,
+  host: string, port: number, action: ControlAction, hedef?: string | null,
 ): Promise<ControlResult> {
   // ÖN KOŞUL: yazıcı gerçekten bu komutu alabilecek durumda mı. Bu okuma olmadan komut ÖNCESİ
   // durum "doğrulanmış" sayılıyor ve olmamış bir iptal/duraklatma başarılı raporlanıyordu.
+  const nesil = gucNesli();
   const before = await fetchMoonrakerStatus(host, port);
+  komutNesliniDogrula(nesil);
   if (!before.online) throw new Error(`${ACTION_LABEL[action]} yapılamadı — yazıcıya ulaşılamıyor.`);
+  hedefiDogrula(hedef, before.jobKey, before.filename);
   if (!REQUIRED_STATES[action].includes(before.state)) throw new Error(NOT_APPLICABLE_TEXT[action]);
 
+  const belirsiz = `${ACTION_LABEL[action]} komutunun sonucu doğrulanamadı. Yazıcıyı kontrol et.`;
   let failure: string | null = null;
   try {
     const res = await mreq(
@@ -848,25 +836,27 @@ export async function moonrakerControl(
       failure =
         res.status === 400 || res.status === 409
           ? `${ACTION_LABEL[action]} şu an yapılamıyor — yazıcı bu durumda değil.`
-          : `${ACTION_LABEL[action]} komutu yazıcıya iletilemedi.`;
+          : belirsiz;
     }
   } catch (e) {
     console.warn(`[moonraker] ${action} istek hatası:`, e);
-    failure = `${ACTION_LABEL[action]} komutu gönderilirken sorun oldu (${moonrakerErrorText(e)}).`;
+    failure = belirsiz;
   }
 
   // İstek başarısız OLDU ve yazıcı gerçekten ulaşılamıyorsa 12-20 saniye boşuna bekleme:
   // hatayı hemen söyle (kullanıcı "bir şey oluyor mu?" diye bakakalmasın).
   if (failure) {
     const probe = await fetchMoonrakerStatus(host, port);
-    if (!probe.online) throw new Error(`${ACTION_LABEL[action]} yapılamadı — yazıcıya ulaşılamıyor.`);
-    if (EXPECTED_STATES[action].includes(probe.state)) return { verified: true, state: probe.state };
+    if (!probe.online) throw new Error(failure);
+    if (EXPECTED_STATES[action].includes(probe.state)) {
+      if (action !== "cancel") hedefiDogrula(hedef, probe.jobKey, probe.filename, true);
+      return { verified: true, state: probe.state };
+    }
   }
 
-  const state = await waitForState(host, port, EXPECTED_STATES[action], VERIFY_WINDOW_MS[action]);
+  const state = await waitForState(host, port, EXPECTED_STATES[action], VERIFY_WINDOW_MS[action], action === "cancel" ? null : hedef);
   if (state) return { verified: true, state };
-  if (failure) throw new Error(failure);
-  throw new Error(`${ACTION_LABEL[action]} komutu gönderildi ama yazıcı durumu değişmedi — ekranını kontrol et.`);
+  throw new Error(failure ?? belirsiz);
 }
 
 /** Baskı başlatmadan önce yazıcının BOŞTA olduğunu doğrula (meşgulse net hata). Eski akış bu
@@ -878,16 +868,58 @@ async function assertMoonrakerIdle(host: string, port: number): Promise<void> {
   if (st.state === "printing" || st.state === "paused") {
     throw new Error("Yazıcı şu an meşgul — önce mevcut baskıyı bitir veya iptal et.");
   }
+  if (st.stateMissing || !["standby", "complete", "cancelled", "error"].includes(st.state)) {
+    throw new Error("Yazıcının boşta olduğu doğrulanamadı. Yazıcı ekranını kontrol et.");
+  }
 }
 
-export async function moonrakerStart(host: string, port: number, filename: string): Promise<void> {
-  const res = await mreq(
-    host, port,
-    `/printer/print/start?filename=${encodeURIComponent(filename)}`,
-    { method: "POST" },
-    8000
-  );
-  if (!res.ok) throw new Error(`Baskı başlatılamadı (HTTP ${res.status})`);
+/** Yanıtı kaybolan başlatmayı yalnız taze, aynı dosyaya ait etkin iş doğrular.
+ * İsimdeki dizini ve içerik imzasını koru. Panelin son iyi değerini kullanma. */
+async function baslatmayiDogrula(host: string, port: number, filename: string, trace?: PrintTrace) {
+  trace?.enter("teyit");
+  const yol = (ad: string) => ad.replace(/^\/+/, "");
+  for (const gecikme of [0, 350, 800, 1600]) {
+    if (gecikme) await new Promise(resolve => setTimeout(resolve, gecikme));
+    const stats = await mreq(host, port, "/printer/objects/query?print_stats=state,filename", undefined, 1500)
+      .then(async res => res.ok ? unwrap(await res.json())?.status?.print_stats : null)
+      .catch(() => null);
+    if (stats?.state !== "printing" && stats?.state !== "paused") continue;
+    if (!stats.filename) continue;
+    if (typeof stats.filename !== "string" || yol(stats.filename) !== yol(filename)) {
+      throw new UnconfirmedPrintStart("Yazıcı farklı bir dosya bildiriyor. Tekrar göndermeden önce etkin işi kontrol et.");
+    }
+    if (trace) trace.recovered = true;
+    return;
+  }
+  throw new UnconfirmedPrintStart();
+}
+
+/** Başlatma POST'u bir kez gider. Ağ hatası, bozuk gövde ve sunucu
+ * zaman aşımında yalnızca durum okunabilir. */
+async function tekBaslatma(host: string, port: number, filename: string, script?: string, trace?: PrintTrace) {
+  trace?.enter("baslatma");
+  const path = script ? "/printer/gcode/script" : "/printer/print/start?filename=" + encodeURIComponent(filename);
+  const init: RequestInit = script
+    ? { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ script }) }
+    : { method: "POST" };
+  // 307/308 yönlendirmesi de aynı POST'u tekrarlar.
+  const res = await mreq(host, port, path, { ...init, redirect: "manual" }, script ? 30_000 : 8000).catch(() => null);
+  const text = await res?.text().catch(() => "");
+  if (res?.ok && text) {
+    try {
+      const json = JSON.parse(text);
+      if (!json?.error && unwrap(json) === "ok") return;
+    } catch { /* eksik gövde → etkin işi doğrula */ }
+  }
+  if (res && res.status >= 400 && res.status < 500 && res.status !== 408) {
+    if (/auto feeding batch is in progress/i.test(text ?? "")) throw new Error(BOSALTMA_SURUYOR);
+    throw new Error("Yazıcı baskı komutunu reddetti (HTTP " + res.status + "). Yazıcı ekranını kontrol et.");
+  }
+  await baslatmayiDogrula(host, port, filename, trace);
+}
+
+export async function moonrakerStart(host: string, port: number, filename: string, trace?: PrintTrace): Promise<void> {
+  await tekBaslatma(host, port, filename, undefined, trace);
 }
 
 /**
@@ -897,8 +929,10 @@ export async function moonrakerStart(host: string, port: number, filename: strin
  * SDCARD_PRINT_FILE_WITH_PARAMETERS ile native başlatılır (uploadAndPrint'teki akışın aynısı).
  * Diğer Moonraker (Elegoo): düz start yeterli. Her iki yol da önce boşta-kontrolü yapar.
  */
-export async function moonrakerStartExisting(host: string, port: number, filename: string, brand?: string, prefs?: MoonrakerPrefs, headMapping?: number[]): Promise<void> {
+export async function moonrakerStartExisting(host: string, port: number, filename: string, brand?: string, prefs?: MoonrakerPrefs, headMapping?: number[], trace?: PrintTrace): Promise<void> {
+  const nesil = gucNesli();
   await assertMoonrakerIdle(host, port);
+  komutNesliniDogrula(nesil);
   if ((brand || "").toLowerCase() === "snapmaker") {
     const meta = await moonrakerRawMeta(host, port, filename);
     // prefs geçirilir (eskiden hep 0'a zorlanıyordu); MAP_TABLE her başlatmada gönderilir
@@ -909,11 +943,14 @@ export async function moonrakerStartExisting(host: string, port: number, filenam
       headMapping.forEach((head, idx) => { if (typeof head === "number" && head >= 0) tm[idx] = head; });
       if (Object.keys(tm).length) toolMap = tm;
     }
+    komutNesliniDogrula(nesil);
     await yarimBosaltmayiKapat(host, port);
-    await moonrakerGcodeScript(host, port, buildSnapmakerStartScript(filename, meta, prefs, toolMap));
+    await assertMoonrakerIdle(host, port);
+    komutNesliniDogrula(nesil);
+    await tekBaslatma(host, port, filename, buildSnapmakerStartScript(filename, meta, prefs, toolMap), trace);
     return;
   }
-  await moonrakerStart(host, port, filename);
+  await moonrakerStart(host, port, filename, trace);
 }
 
 /** Yazıcıdaki dosyanın boyutu (metadata üzerinden) — yoksa null. Reuse kimlik doğrulaması için. */
@@ -1123,6 +1160,7 @@ async function bosaltmaOturumuOku(host: string, port: number): Promise<BosaltmaO
  * sürüyorsa açık mesajla durur. Kapatıldıysa true.
  */
 export async function yarimBosaltmayiKapat(host: string, port: number, opts: { teyitMs?: number } = {}): Promise<boolean> {
+  const nesil = gucNesli();
   const ilk = await bosaltmaOturumuOku(host, port);
   if (ilk == null || ilk === "temiz") return false;
   if (ilk === "suruyor") throw new Error(BOSALTMA_SURUYOR);
@@ -1130,6 +1168,7 @@ export async function yarimBosaltmayiKapat(host: string, port: number, opts: { t
   const ikinci = await bosaltmaOturumuOku(host, port);
   if (ikinci == null || ikinci === "temiz") return false;
   if (ikinci === "suruyor") throw new Error(BOSALTMA_SURUYOR);
+  komutNesliniDogrula(nesil);
   console.warn("[moonraker] yarım kalmış filament boşaltma oturumu kapatılıyor (AUTO_FEEDING_BATCH ACTION=STOP)");
   await moonrakerGcodeScript(host, port, "AUTO_FEEDING_BATCH ACTION=STOP", { timeoutMs: 15_000 });
   return true;
@@ -1311,19 +1350,22 @@ export function aktarimYenidenDenenebilir(e: unknown): boolean {
 /** Yazıcı sıkıştırılmış paketi ağ dışı bir sebeple (HTTP hatası) mı reddetti? → ham dosyayla denenir. */
 export function ufpReddedildi(e: unknown): boolean {
   const m = e instanceof Error ? e.message : "";
-  return /Yükleme başarısız \(HTTP \d{3}\)/.test(m);
+  // Ağ geçidi ve yetki hataları paket biçimiyle ilgili değildir. Böyle bir
+  // yanıtta daha büyük ham dosyayı hemen ikinci kez yollama.
+  return /Yükleme başarısız \(HTTP (400|415|500)\)/.test(m);
 }
 
 /**
  * Paket yazıcıda beklenen `.gcode` adıyla ve TAM boyutla mı açıldı? U1 yanıtı açılan dosyanın
- * yolunu ve boyutunu söylüyor; söylemiyorsa güvenilir sayılır. `.ufp` olarak kaldıysa, başka ada
+ * yolunu ve boyutunu söylüyor. Eksikse çağıran karttan boyutu sorgular. `.ufp` olarak kaldıysa, başka ada
  * gittiyse ya da eksik açıldıysa ham dosya gönderilir.
  */
 export function ufpBeklenenYerde(yanit: unknown, gcodeAdi: string, beklenenBoyut: number): boolean {
-  const item = (yanit as { item?: { path?: unknown; size?: unknown } } | null)?.item;
+  const item = (yanit as { item?: { path?: unknown; size?: unknown; root?: unknown } } | null)?.item;
+  if (item?.root != null && item.root !== "gcodes") return false;
   const yol = item?.path;
-  if (typeof yol === "string" && yol && yol !== gcodeAdi && yol.split("/").pop() !== gcodeAdi) return false;
-  if (typeof item?.size === "number" && item.size !== beklenenBoyut) return false;
+  if (yol != null && yol !== gcodeAdi && yol !== "/" + gcodeAdi) return false;
+  if (item?.size != null && item.size !== beklenenBoyut) return false;
   return true;
 }
 
@@ -1340,19 +1382,23 @@ async function yaziciAgaDonsun(host: string, port: number, azamiMs = 150_000): P
   return null;
 }
 
+type YuklemePaketi = { parcalar: Buffer[]; boyut: number; ad: string; ufp: boolean; checksum?: string };
+
 async function moonrakerUploadStream(
   host: string,
   port: number,
-  fileBuf: Buffer,
-  filename: string,
+  paket: YuklemePaketi,
   print: boolean,
   onProgress?: (pct: number) => void,
   hizKbps = 0,
+  trace?: PrintTrace,
 ): Promise<unknown> {
+  const nesil = gucNesli();
   const p = await resolveMoonrakerPort(host, port);
   const boundary = `----mlhub${crypto.randomUUID().replace(/-/g, "")}`;
-  const safeName = filename.replace(/"/g, "");
-  const checksum = crypto.createHash("sha256").update(fileBuf).digest("hex");
+  const safeName = paket.ad.replace(/"/g, "");
+  const checksum = paket.checksum ??= await printDigest(paket.parcalar, "sha256");
+  komutNesliniDogrula(nesil);
   const field = (name: string, value: string) =>
     `--${boundary}\r\nContent-Disposition: form-data; name="${name}"\r\n\r\n${value}\r\n`;
   const head = Buffer.from(
@@ -1371,9 +1417,10 @@ async function moonrakerUploadStream(
    * ayrıca kart "ulaşılamadı" yalanını söylemiyor.
    */
   aktarimBasladi(host);
-  const bitir = () => aktarimBitti(host);
-
-  return new Promise((resolve, reject) => {
+  let duraklama: ReturnType<typeof setTimeout> | undefined;
+  let baglanti: ReturnType<typeof setTimeout> | undefined;
+  let bitti = false;
+  return new Promise<unknown>((resolve, reject) => {
     const req = http.request(
       {
         host,
@@ -1382,27 +1429,47 @@ async function moonrakerUploadStream(
         method: "POST",
         headers: {
           "Content-Type": `multipart/form-data; boundary=${boundary}`,
-          "Content-Length": head.length + fileBuf.length + tail.length,
+          "Content-Length": head.length + paket.boyut + tail.length,
         },
       },
       (res) => {
         let data = "";
+        const eksik = () => reject(new Error("Yükleme hatası — yazıcının yanıtı yarım kaldı."));
+        res.once("aborted", eksik);
+        res.once("error", eksik);
+        res.setEncoding("utf8");
         res.on("data", (c) => { data += c; });
         res.on("end", () => {
-          bitir();
           const code = res.statusCode ?? 0;
           if (code >= 200 && code < 300) {
-            try { resolve(unwrap(JSON.parse(data))); } catch { resolve(null); }
+            try {
+              const json = JSON.parse(data);
+              const result = unwrap(json);
+              if (json?.error || !result || typeof result !== "object" || result.error || Array.isArray(result)) return eksik();
+              resolve(result);
+            } catch { eksik(); }
           } else if (code === 413) {
             reject(new Error("Yazıcıda yer yok — eski baskı dosyalarını silip tekrar dene."));
           } else if (code === 422) {
             reject(new Error("Dosya aktarımda bozuldu (bütünlük doğrulaması) — tekrar dene."));
           } else {
-            reject(new Error(`Yükleme başarısız (HTTP ${code}) ${data.slice(0, 140)}`.trim()));
+            reject(new Error("Yükleme başarısız (HTTP " + code + ")"));
           }
         });
       }
     );
+    // Soket sessizlik sayacı bağlantı kurulduktan sonra işler.
+    baglanti = setTimeout(() => req.destroy(new Error("Bağlantı zaman aşımı")), 15_000);
+    req.once("socket", socket => {
+      if (socket.connecting) socket.once("connect", () => clearTimeout(baglanti));
+      else clearTimeout(baglanti);
+    });
+    req.once("response", () => {
+      if (!req.writableEnded) req.end();
+    });
+    req.once("close", () => {
+      if (!bitti) reject(new Error("Yükleme hatası — bağlantı kapandı."));
+    });
     /**
      * ZAMAN AŞIMI İKİ EVRELİ (8 Kas 2026). Eskiden tek bir "sessizlik" süresi vardı ve dosya
      * boyuyla büyüyordu (211 MB → 18 dk): hat yolda ölünce aktarım dakikalarca "yükleniyor"
@@ -1412,7 +1479,6 @@ async function moonrakerUploadStream(
      */
     req.setTimeout(GONDERIM_SESSIZLIK_MS, () => req.destroy(new Error("Yükleme zaman aşımı — ağ yavaş ya da yazıcı yanıt vermiyor")));
     req.on("error", (e) => {
-      bitir();
       /**
        * Ham soket hatası kullanıcıya gösterilmez: "read ECONNRESET" hiçbir şey anlatmıyor.
        * Bu hatalar sahada TEK bir şey demek — yazıcının ağ bağlantısı aktarımı taşıyamadı.
@@ -1422,7 +1488,7 @@ async function moonrakerUploadStream(
       reject(new Error(
         agKoptu
           ? "Yazıcıyla bağlantı aktarım sırasında koptu. Yazıcının kablosuz bağlantısı zayıf olabilir — modeme yaklaştırmayı ya da kabloyla bağlamayı dene."
-          : `Yükleme hatası: ${e.message}`
+          : /zaman aşımı/.test(e.message) ? "Yükleme zaman aşımı — yazıcı yanıt vermiyor." : "Yükleme hatası — yazıcıyla bağlantı kurulamadı."
       ));
     });
 
@@ -1435,32 +1501,47 @@ async function moonrakerUploadStream(
     const baytSaniye = hizKbps > 0 ? hizKbps * 1024 : 0;
     const basladi = Date.now();
     let off = 0;
+    let index = 0;
+    let bas = 0;
     let lastPct = -1;
     const writeNext = () => {
-      while (off < fileBuf.length) {
-        const end = Math.min(off + CHUNK, fileBuf.length);
-        const ok = req.write(fileBuf.subarray(off, end));
-        off = end;
+      if (bitti || req.destroyed || req.writableEnded) return;
+      while (index < paket.parcalar.length) {
+        const parca = paket.parcalar[index];
+        const end = Math.min(bas + CHUNK, parca.length);
+        const boy = end - bas;
+        const ok = req.write(parca.subarray(bas, end));
+        if (trace) trace.bytesSent += boy;
+        off += boy;
+        bas = end;
+        if (bas === parca.length) { index++; bas = 0; }
         if (onProgress) {
-          // 99 tavanı: son dilimden sonra sunucu metadata taraması yapar — %100'ü yanıt gelince
-          // çağıran katman (done aşaması) söyler, bar "bitti ama bitmedi" yalanı söylemez.
-          const pct = Math.min(99, Math.floor((off / fileBuf.length) * 100));
+          const pct = Math.min(99, Math.floor((off / paket.boyut) * 100));
           if (pct !== lastPct) { lastPct = pct; onProgress(pct); }
         }
-        if (baytSaniye > 0) {
-          // Planlanan süreye göre öndeysek bekle — kartın WiFi'ına nefes aldır.
-          const olmasiGereken = (off / baytSaniye) * 1000;
-          const gecen = Date.now() - basladi;
-          if (olmasiGereken - gecen > 4) {
-            setTimeout(writeNext, Math.ceil(olmasiGereken - gecen));
-            return;
-          }
-        }
-        if (!ok) { req.once("drain", writeNext); return; }
+        // Hız sınırı açıksa bile önce dolmuş soketin boşalmasını bekle.
+        if (!ok) { req.once("drain", devam); return; }
+        if (baytSaniye && bekle()) return;
       }
       req.end(tail, () => req.setTimeout(YANIT_BEKLEME_MS));
     };
+    const bekle = () => {
+      const olmasiGereken = (off / baytSaniye) * 1000;
+      const gecen = Date.now() - basladi;
+      if (olmasiGereken - gecen <= 4) return false;
+      duraklama = setTimeout(writeNext, Math.ceil(olmasiGereken - gecen));
+      return true;
+    };
+    const devam = () => {
+      if (bitti || req.destroyed || req.writableEnded) return;
+      if (!baytSaniye || !bekle()) writeNext();
+    };
     writeNext();
+  }).finally(() => {
+    bitti = true;
+    clearTimeout(baglanti);
+    clearTimeout(duraklama);
+    aktarimBitti(host);
   });
 }
 
@@ -1478,12 +1559,15 @@ export async function moonrakerUploadAndPrint(
     onPack?: (pct: number) => void;
     /** Aktarım koptu ve yeniden deneniyor (deneme no, toplam). */
     onRetry?: (deneme: number, toplam: number) => void;
+    trace?: PrintTrace;
   } = {}
 ): Promise<{ yaziciBoyutu: number | null }> {
+  const nesil = gucNesli();
   const isSnapmaker = (opts.brand || "").toLowerCase() === "snapmaker";
   // Yüklemeden ÖNCE boşta-kontrolü — meşgul yazıcıya upload etmek boşa bant genişliği + Elegoo'da
   // (print=true) sessizce basmayan sahte-başarı üretiyordu.
   await assertMoonrakerIdle(host, port);
+  opts.trace?.enter("paketleme");
   let body = fileBuf;
   const isGcode = /\.(gcode|gco|g)$/i.test(filename);
   let activeToolMap: Record<number, number> | undefined;
@@ -1531,12 +1615,13 @@ export async function moonrakerUploadAndPrint(
    * düşük (bkz. ./ufp). Sıkıştırılamazsa ya da yazıcı paketi kabul etmezse ham dosya gider.
    * Snapmaker dışı Moonraker'da denenmedi → orada ham kalır. `MLHUB_UFP=0` kapatır.
    */
-  const ham = { govde: body, ad: filename, ufp: false };
+  const ham: YuklemePaketi = { parcalar: [body], boyut: body.length, ad: filename, ufp: false };
   let gonderim = ham;
   if (isSnapmaker && process.env.MLHUB_UFP !== "0" && ufpUygunMu(filename, body.length)) {
     try {
-      const paket = await ufpPaketle(body, opts.onPack);
-      if (paket.length < body.length * 0.9) gonderim = { govde: paket, ad: ufpAdi(filename), ufp: true };
+      const parcalar = await ufpParcalari(body, opts.onPack);
+      const boyut = parcalar.reduce((n, p) => n + p.length, 0);
+      if (boyut < body.length * 0.9) gonderim = { parcalar, boyut, ad: ufpAdi(filename), ufp: true };
     } catch {
       // Sıkıştırma başarısız → ham dosya gider; baskı bu yüzden durmamalı.
     }
@@ -1550,22 +1635,22 @@ export async function moonrakerUploadAndPrint(
    * kalırdı — kullanıcı başından ayrıldıysa baskı hiç başlamamış olurdu (29 Eyl 2026, U1 Alt).
    * Artık yazıcının ağa dönmesi beklenir ve aktarım baştan yapılır.
    */
-  let uploadResp: unknown = null;
+  // print=true yüklemesi başlatma komutunu da içerir. Yanıt kaybında tekrarlanamaz.
   for (let deneme = 1; ; deneme++) {
+    komutNesliniDogrula(nesil);
+    opts.trace?.enter("yukleme");
+    if (opts.trace) opts.trace.attempts++;
+    let yanit: { print_started?: boolean; print_queued?: boolean; item?: { path?: string; size?: number } };
     try {
-      uploadResp = await moonrakerUploadStream(
-        host, port, gonderim.govde, gonderim.ad, !isSnapmaker, opts.onProgress, yuklemeHizSiniriKbps(opts.brand),
-      );
-      // Paket kabul edildi ama yazıcı onu beklenen adla açmadıysa (farklı bir yazılım) ham dosyayla tekrarla.
-      if (gonderim.ufp && !ufpBeklenenYerde(uploadResp, filename, body.length)) {
-        gonderim = ham;
-        deneme--;
-        opts.onProgress?.(0);
-        continue;
-      }
-      break;
+      yanit = await moonrakerUploadStream(
+        host, port, gonderim, !isSnapmaker, opts.onProgress, yuklemeHizSiniriKbps(opts.brand), opts.trace,
+      ) as typeof yanit;
     } catch (e) {
-      // Yazıcı paketi REDDETTİYSE (ağ değil, HTTP hatası) bir kez ham dosyayla dene — deneme hakkı yemez.
+      if (!isSnapmaker) {
+        if (!aktarimYenidenDenenebilir(e) && !(e instanceof Error && /HTTP 408/.test(e.message))) throw e;
+        await baslatmayiDogrula(host, port, filename, opts.trace);
+        return { yaziciBoyutu: null };
+      }
       if (gonderim.ufp && ufpReddedildi(e)) {
         gonderim = ham;
         deneme--;
@@ -1575,22 +1660,35 @@ export async function moonrakerUploadAndPrint(
       if (deneme >= AKTARIM_DENEME || !aktarimYenidenDenenebilir(e)) throw e;
       opts.onRetry?.(deneme + 1, AKTARIM_DENEME);
       const st = await yaziciAgaDonsun(host, port);
-      if (!st) throw e;
-      // Elegoo (print=true) kopuşa rağmen dosyayı alıp basmaya başlamış olabilir: tekrar gönderme.
-      if (!isSnapmaker && (st.state === "printing" || st.state === "paused") && st.filename === filename) return { yaziciBoyutu: null };
-      if (st.state === "printing" || st.state === "paused") throw e;
+      if (!st || st.stateMissing || !["standby", "complete", "cancelled", "error"].includes(st.state)) throw e;
       opts.onProgress?.(0);
+      continue;
     }
-  }
-  if (!isSnapmaker) {
-    // Elegoo (print=true): Moonraker dosyayı alıp BASMAMIŞ olabilir (meşgul/hazır değil) —
-    // yanıt HTTP 2xx gelir ama print_started:false taşır. Açıkça false ise hata fırlat.
-    if (uploadResp && (uploadResp as { print_started?: boolean }).print_started === false) {
-      throw new Error("Yazıcı dosyayı aldı ama baskıyı başlatmadı — ekranından hazır olduğunu kontrol et.");
+    opts.trace?.enter("dosyaDogrulama");
+    if (yanit.print_queued === true) {
+      throw new UnconfirmedPrintStart("Dosya yazıcının kuyruğuna alındı. Yeniden göndermeden önce kuyruğu kontrol et.");
     }
-    // Snapmaker dışında araç eşlemesi DOSYAYA yazılıyor olabilir → yazıcıdaki dosya o eşlemeye özel;
-    // "yazıcıda hazır" kısayolu için boyutu bildirmiyoruz (yanlış eşlemeyle başlatmasın).
-    return { yaziciBoyutu: null };
+    const dogru = ufpBeklenenYerde(yanit, filename, body.length);
+    if (yanit.print_started === true || !isSnapmaker) {
+      if (yanit.print_started === false) {
+        throw new Error("Yazıcı dosyayı aldı ama baskıyı başlatmadı — ekranından hazır olduğunu kontrol et.");
+      }
+      if (!dogru) throw new UnconfirmedPrintStart("Yazıcıdaki dosya adı veya boyutu farklı. Etkin baskıyı kontrol et.");
+      if (yanit.print_started !== true || isSnapmaker) await baslatmayiDogrula(host, port, filename, opts.trace);
+      return { yaziciBoyutu: null };
+    }
+    if (!dogru && gonderim.ufp) {
+      gonderim = ham;
+      deneme--;
+      opts.onProgress?.(0);
+      continue;
+    }
+    // Eski sürümlerde yükleme yanıtında dosya bilgisi eksikse karttan doğrula.
+    if (!dogru || ((!yanit.item?.path || yanit.item.size == null) &&
+        await moonrakerFileSize(host, port, filename) !== body.length)) {
+      throw new Error("Yazıcıya yüklenen dosya doğrulanamadı. Baskı komutu gönderilmedi.");
+    }
+    break;
   }
 
   // Snapmaker: native start_print_advanced replikası → print_task_config dolar, sahte runout önlenir.
@@ -1600,8 +1698,11 @@ export async function moonrakerUploadAndPrint(
     if (ft) (meta as any).filament_type = ft;
   }
   // toolMap geçilir → metadata dizileri (filament_type/nozzle_temp/…) fiziksel kafalara hizalanır.
+  komutNesliniDogrula(nesil);
   await yarimBosaltmayiKapat(host, port);
-  await moonrakerGcodeScript(host, port, buildSnapmakerStartScript(filename, meta, opts.prefs, activeToolMap));
+  await assertMoonrakerIdle(host, port);
+  komutNesliniDogrula(nesil);
+  await tekBaslatma(host, port, filename, buildSnapmakerStartScript(filename, meta, opts.prefs, activeToolMap), opts.trace);
   // Yazıcıdaki dosya = parça iptali komutları eklenmiş G-code (sıkıştırılmış gittiyse yazıcı açar).
   // Kafa eşlemesi dosyada DEĞİL başlatma komutunda → bu boyut her eşlemede aynı dosyayı gösterir.
   return { yaziciBoyutu: body.length };
@@ -1827,8 +1928,8 @@ export async function testMoonraker(host: string, port: number): Promise<{ ok: b
       const res = await mfetch(`http://${host}:${p}/printer/info`, undefined, 4000);
       if (!res.ok) { lastErr = `HTTP ${res.status}`; continue; }
       const r = unwrap(await res.json());
-      rememberPort(host, p);
-      return { ok: true, hostname: r?.hostname, state: r?.state, port: p };
+      if (!yaziciBilgisi(r)) { lastErr = "Moonraker durum bilgisi alınamadı."; continue; }
+      return { ok: true, hostname: r.hostname, state: r.state, port: p };
     } catch (e) {
       lastErr = e instanceof Error ? e.message : "bağlanılamadı";
     }
@@ -1888,9 +1989,10 @@ const CAPS_HATA_TTL_MS = 60_000;
 const capsHata = processSingleton("mr_capsHata", () => new Map<string, number>());
 
 export async function fetchMoonrakerCaps(host: string, port: number): Promise<MoonrakerCaps> {
-  const hit = capsCache.get(host);
+  const key = host + "|" + port;
+  const hit = capsCache.get(key);
   if (hit && Date.now() - hit.at < CAPS_TTL_MS) return hit.caps;
-  const sonHata = capsHata.get(host);
+  const sonHata = capsHata.get(key);
   if (sonHata != null && Date.now() - sonHata < CAPS_HATA_TTL_MS) return NO_CAPS;
 
   const caps: MoonrakerCaps = { ...NO_CAPS };
@@ -1901,10 +2003,10 @@ export async function fetchMoonrakerCaps(host: string, port: number): Promise<Mo
     ]);
     // İKİSİ de başarılı olmalı: biri düşerse tablo YARIM olur (help boşsa M600/katman duraklatma
     // "yok" görünür, objects boşsa ışık kaybolur) ve 15 dakika boyunca o yarım tablo servis edilirdi.
-    if (!objsRes.ok || !helpRes.ok) { capsHata.set(host, Date.now()); return NO_CAPS; }
+    if (!objsRes.ok || !helpRes.ok) { capsHata.set(key, Date.now()); return NO_CAPS; }
     const objects: string[] = (unwrap(await objsRes.json())?.objects as string[]) ?? [];
     const help: Record<string, string> = (unwrap(await helpRes.json()) as Record<string, string>) ?? {};
-    if (!objects.length && !Object.keys(help).length) { capsHata.set(host, Date.now()); return NO_CAPS; } // yazıcı yanıt vermedi
+    if (!objects.length && !Object.keys(help).length) { capsHata.set(key, Date.now()); return NO_CAPS; } // yazıcı yanıt vermedi
     const cmds = new Set(Object.keys(help).map((k) => k.toUpperCase()));
 
     const leds = objects.filter((o) => /^led\s+\S/i.test(o)).map((o) => o.replace(/^led\s+/i, ""));
@@ -1924,10 +2026,11 @@ export async function fetchMoonrakerCaps(host: string, port: number): Promise<Mo
     caps.defectDetection = objects.includes("defect_detection");
     caps.speed = true; // M220 Klipper'ın çekirdeğinde — her Moonraker yazıcıda var
     caps.discovered = true;
-    capsCache.set(host, { at: Date.now(), caps });
+    capsHata.delete(key);
+    capsCache.set(key, { at: Date.now(), caps });
   } catch {
     // Ağ hatası da damgalanır: yazıcı meşgulken bu iki ağır istek 15 sn'de bir tekrarlanıyordu.
-    capsHata.set(host, Date.now());
+    capsHata.set(key, Date.now());
     return NO_CAPS; // keşif başarısızsa hiçbir kontrolü "var" gösterme
   }
   return caps;
@@ -1974,8 +2077,11 @@ export function allLightTargets(targets: string[]): string[] {
 
 /** Test/relay için: keşfedilen yetenekleri unut (yazıcı ayarı değişti / firmware güncellendi). */
 export function clearMoonrakerCaps(host?: string): void {
-  if (host) capsCache.delete(host);
-  else capsCache.clear();
+  for (const cache of [capsCache, capsHata]) {
+    for (const key of cache.keys()) {
+      if (!host || key.startsWith(host + "|")) cache.delete(key);
+    }
+  }
 }
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -2622,36 +2728,60 @@ export function gecerliNesneler(ham: unknown): MoonrakerObject[] {
  * o yüzden sıcak yoklamaya değil yalnız diyalog açılışına bağlıdır.
  */
 export async function fetchMoonrakerObjects(host: string, port: number): Promise<MoonrakerObject[]> {
+  return (await fetchMoonrakerParts(host, port)).parts;
+}
+
+/** Klipper'da eventtime ve total_duration aynı monotonik saati kullanır.
+ * Saat bilgisi eksikse sadece dosya değişimini ayırt edebiliriz. */
+function baskiAnahtari(ps: { filename?: string; state?: string; total_duration?: number } | undefined, eventtime?: number) {
+  if (!ps?.filename || (ps.state !== "printing" && ps.state !== "paused")) return undefined;
+  const baslangic = typeof eventtime === "number" && typeof ps.total_duration === "number"
+    ? Math.round((eventtime - ps.total_duration) * 1000) : null;
+  return JSON.stringify([ps.filename, baslangic]);
+}
+
+export async function fetchMoonrakerParts(host: string, port: number): Promise<{ parts: MoonrakerObject[]; jobKey?: string; neden?: string }> {
+  const okunamadi = { parts: [], neden: "Yazıcıdan parça listesi alınamadı. Bağlantıyı kontrol et." };
   try {
-    const res = await mreq(host, port, `/printer/objects/query?exclude_object`, undefined, 3000);
-    if (!res.ok) return [];
-    return gecerliNesneler(unwrap(await res.json())?.status?.exclude_object?.objects);
+    const res = await mreq(host, port, "/printer/objects/query?exclude_object&print_stats=state,filename,total_duration", undefined, 3000);
+    if (!res.ok) return okunamadi;
+    const result = unwrap(await res.json());
+    const jobKey = baskiAnahtari(result?.status?.print_stats, result?.eventtime);
+    if (!jobKey) return { parts: [], neden: "Etkin baskı doğrulanamadı. Yazıcı kartını yenile." };
+    return { parts: gecerliNesneler(result.status.exclude_object?.objects), jobKey };
   } catch {
-    return [];
+    return okunamadi;
   }
 }
+
+type ExcludeDurumu = { objects: string[]; excluded: string[]; jobKey: string; filename: string };
 
 /** Yazıcının o anki hariç-tutma durumu (ad doğrulaması ve teyit için). */
 async function excludeDurumu(
   host: string,
   port: number,
-): Promise<{ objects: string[]; excluded: string[] } | null> {
+  sadeceTeyit = false,
+): Promise<ExcludeDurumu | null> {
   try {
+    // Sık teyit sorgusunda tüm nesnelerin poligonlarını tekrar indirme.
+    const alanlar = sadeceTeyit ? "excluded_objects" : "objects,excluded_objects";
     const res = await mreq(
       host, port,
-      `/printer/objects/query?exclude_object=objects,excluded_objects`,
+      `/printer/objects/query?exclude_object=${alanlar}&print_stats=state,filename,total_duration`,
       undefined, 2500,
     );
     if (!res.ok) return null;
-    const eo = unwrap(await res.json())?.status?.exclude_object;
-    if (!eo) return null;
+    const result = unwrap(await res.json());
+    const eo = result?.status?.exclude_object;
+    const ps = result?.status?.print_stats;
+    const jobKey = baskiAnahtari(ps, result?.eventtime);
+    if (sadeceTeyit && ps?.state && !jobKey) return { objects: [], excluded: [], jobKey: "", filename: "" };
+    if (!eo || !jobKey || !Array.isArray(eo.excluded_objects)) return null;
     const objects: string[] = Array.isArray(eo.objects)
       ? eo.objects.map((o: { name?: unknown }) => (typeof o?.name === "string" ? o.name : "")).filter(Boolean)
       : [];
-    const excluded: string[] = Array.isArray(eo.excluded_objects)
-      ? eo.excluded_objects.filter((x: unknown): x is string => typeof x === "string")
-      : [];
-    return { objects, excluded };
+    const excluded: string[] = eo.excluded_objects.filter((x: unknown): x is string => typeof x === "string");
+    return { objects, excluded, jobKey, filename: ps.filename };
   } catch {
     return null;
   }
@@ -2672,99 +2802,152 @@ async function excludeDurumu(
  * Yazıcı o an bir ısınmayı bekliyorsa (U1'de kafa değişimi ~20 sn) komut sırada bekler; bu bir
  * hata DEĞİLDİR — bkz. `excludeGonderVeTeyit`.
  */
-export async function moonrakerExcludeObject(host: string, port: number, name: string): Promise<void> {
-  const durum = await excludeDurumu(host, port);
-  if (!durum) throw new Error("Yazıcıdan parça listesi okunamadı.");
-  if (!durum.objects.includes(name)) {
-    throw new Error("Bu parça yazıcının listesinde yok. Sayfayı yenileyip tekrar dene.");
-  }
-  if (durum.excluded.includes(name)) return; // zaten iptal — sessizce başarılı say
-
-  const sonuc = await excludeGonderVeTeyit(host, port, [name], { zatenHaric: durum.excluded, teyitMs: 30_000 });
-  if (sonuc.get(name) === "red") throw new Error("Parça iptal edilemedi. Tekrar dene.");
-  // "sirada": yazıcı elindeki komutu bitirince uygular; kart iptal listesini yazıcıdan okur.
+export async function moonrakerExcludeObject(host: string, port: number, name: string, jobKey?: string) {
+  const [t] = await moonrakerExcludeObjects(host, port, [name], jobKey, 30_000);
+  if (t?.durum === "atlandi") return { verified: true, bekliyor: false } as const;
+  if (t?.durum === "sirada" && t.teyit) return { verified: false, bekliyor: true, teyit: t.teyit } as const;
+  if (t?.durum === "belirsiz") throw new Error("İptal doğrulanamadı. Yeniden göndermeden önce yazıcıyı kontrol et.");
+  throw new Error("Parça iptal edilemedi. Yazıcı parçayı basmaya devam edebilir.");
 }
 
-export type ExcludeSonucu = "atlandi" | "sirada" | "red";
+/** Önce grubun tamamını doğrula. Her parçanın kendi komutu ve sonucu,
+ * grubun ise tek bir teyit sorgusu vardır. */
+export async function moonrakerExcludeObjects(
+  host: string, port: number, names: string[], jobKey?: string, teyitMs = 1500,
+): Promise<{ name: string; durum: ExcludeSonucu; teyit?: Promise<ExcludeSonucu> }[]> {
+  const nesil = gucNesli();
+  const durum = await excludeDurumu(host, port);
+  komutNesliniDogrula(nesil);
+  if (!durum) throw new Error("Etkin baskının parça listesi okunamadı.");
+  if (jobKey && jobKey !== durum.jobKey) throw new Error("Baskı değişti. Parça listesini yeniden aç.");
+  const hedef = [...new Set(names)];
+  if (!hedef.length || hedef.some(ad => !durum.objects.includes(ad))) {
+    throw new Error("Bu parça yazıcının listesinde yok. Sayfayı yenileyip tekrar dene.");
+  }
+  const sonuc = await excludeGonderVeTeyit(host, port, hedef, durum, teyitMs);
+  return hedef.map(name => {
+    if (durum.excluded.includes(name)) return { name, durum: "atlandi" };
+    const t = sonuc.get(name);
+    return { name, durum: t?.durum ?? "belirsiz", teyit: t?.teyit };
+  });
+}
 
-/** Sıradaki komutun yanıtı en çok bu kadar beklenir (yazıcının en uzun başlangıç hazırlığı bile sığar). */
+export type ExcludeSonucu = "atlandi" | "sirada" | "red" | "belirsiz";
+type IptalTakibi = {
+  durum: ExcludeSonucu;
+  istek: "bekliyor" | "kabul" | "red" | "belirsiz";
+  yanitMs: number;
+  teyit: Promise<ExcludeSonucu>;
+};
+type IsTakibi = { jobKey: string; parcalar: Map<string, IptalTakibi> };
+const atlamaKayitlari = processSingleton("mr_atlama", () => new Map<string, IsTakibi>());
+
+/** Kart ile relay aynı kaydı okur. Eski bir işin geç yanıtı yeni baskıya taşınmaz. */
+export function moonrakerAtlamaGorunumu(host: string, port: number, st: Pick<MoonrakerStatus, "jobKey" | "excludedObjects">) {
+  const pending: string[] = [], failed: string[] = [], unconfirmed: string[] = [];
+  const is = atlamaKayitlari.get(host + ":" + moonrakerPortu(host, port));
+  if (is && is.jobKey === st.jobKey) {
+    for (const [ad, t] of is.parcalar) {
+      if (st.excludedObjects.includes(ad)) continue;
+      if (t.durum === "sirada") pending.push(ad);
+      if (t.durum === "red") failed.push(ad);
+      if (t.durum === "belirsiz") unconfirmed.push(ad);
+    }
+  }
+  return { pending, failed, unconfirmed };
+}
+
 const EXCLUDE_KUYRUK_MS = 15 * 60_000;
-/** Yazıcı "tamam" dedikten sonra parçanın iptal listesinde görünmesi için tanınan süre. */
 const EXCLUDE_KABUL_PAYI_MS = 3_000;
 
 /**
- * Parça iptal komutlarını gönder, sonucu YAZICININ İPTAL LİSTESİNDEN oku.
- *
- * ⚠️ YANIT SÜRESİNE GÜVENİLMEZ. Klipper uzun süren bir komutu işlerken (başlangıçta tabla/nozul
- * ısınması, U1'de kafa değişimindeki `M109`) API'den gelen komutları SIRAYA alır; yanıt ancak o
- * komut bitince gelir. Ölçüldü (4 Ara 2026, U1 Alt, baskı başlangıcı, gcode_store):
- * `EXCLUDE_OBJECT` 17:19:26'da gitti, yazıcı 17:19:51'de uyguladı (25 sn). Eski 10 sn'lik zaman
- * aşımı bunu her seferinde "iptal edilemedi" sayıyordu, oysa parça iptal ediliyordu. İsteği bırakmak
- * komutu geri ALMAZ (Moonraker iletmiştir) → istek uzun süreli gönderilir, teyit listeden yapılır.
- * Durum sorgusu (`/printer/objects/query`) sıraya girmez, yazıcı meşgulken de anında yanıtlar.
- *
- * Parça başına: "atlandi" (iptal listesinde) · "sirada" (istek hâlâ yazıcıda bekliyor; elindeki
- * komutu bitirince uygular) · "red" (yazıcı reddetti / ağ hatası / "tamam" deyip listeye koymadı).
+ * Her gruba tek teyit sorgusu. Ekranın bekleme süresi dolsa da aynı istek izlenir.
+ * HTTP kabulü tek başına yetmez, aynı işin excluded_objects listesi belirleyicidir.
  */
 async function excludeGonderVeTeyit(
-  host: string,
-  port: number,
-  yazimlar: string[],
-  opts: { zatenHaric: string[]; teyitMs: number; onBekle?: () => void },
-): Promise<Map<string, ExcludeSonucu>> {
-  type Takip = { yazim: string; istek: "bekliyor" | "kabul" | "red"; kabulT: number; bitti: Promise<void> };
-  let haric = new Set(opts.zatenHaric);
-  const takip: Takip[] = [...new Set(yazimlar)].map((yazim) => {
-    const t: Takip = { yazim, istek: "bekliyor", kabulT: 0, bitti: Promise.resolve() };
-    if (haric.has(yazim)) { t.istek = "kabul"; return t; }
-    t.bitti = mreq(
-      host, port, "/printer/gcode/script",
-      {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ script: `EXCLUDE_OBJECT NAME=${klipperParamKacisla(yazim)}` }),
-      },
-      EXCLUDE_KUYRUK_MS,
-    )
-      .then(async (res) => {
-        const metin = await res.text().catch(() => "");
-        if (res.ok) { t.istek = "kabul"; t.kabulT = Date.now(); return; }
-        t.istek = "red";
-        console.warn(`[moonraker] ${host}: parça iptali reddedildi (HTTP ${res.status}): ${metin.slice(0, 200)}`);
-      })
-      .catch((e) => {
-        t.istek = "red";
-        console.warn(`[moonraker] ${host}: parça iptali gönderilemedi:`, moonrakerErrorText(e));
-      });
-    return t;
+  host: string, port: number, yazimlar: string[], durum: ExcludeDurumu,
+  teyitMs: number, onBekle?: () => void,
+): Promise<Map<string, IptalTakibi>> {
+  const key = host + ":" + moonrakerPortu(host, port);
+  let is = atlamaKayitlari.get(key);
+  if (!is || is.jobKey !== durum.jobKey) {
+    is = { jobKey: durum.jobKey, parcalar: new Map() };
+    atlamaKayitlari.set(key, is);
+  }
+  const kayitlar = is.parcalar;
+  const hedef = [...new Set(yazimlar)].filter(ad => !durum.excluded.includes(ad));
+  const yeni = hedef.filter(ad => {
+    const onceki = kayitlar.get(ad)?.durum;
+    return onceki !== "sirada" && onceki !== "belirsiz";
   });
-
-  const surmeli = (t: Takip) =>
-    !haric.has(t.yazim) &&
-    (t.istek === "bekliyor" || (t.istek === "kabul" && Date.now() - t.kabulT < EXCLUDE_KABUL_PAYI_MS));
-  const son = Date.now() + opts.teyitMs;
-  while (takip.some(surmeli) && Date.now() < son) {
-    opts.onBekle?.();
-    await new Promise((r) => setTimeout(r, 1000));
-    const d = await excludeDurumu(host, port);
-    if (d) haric = new Set(d.excluded);
+  // İlk await'ten önce kontrol et ve ayır. Başka pencereden gelen bir istek de
+  // yazıcıda henüz görünmeyen iptalleri hesaba katmalı.
+  const kapali = new Set([...durum.excluded, ...hedef]);
+  for (const [ad, t] of kayitlar) {
+    if (t.durum === "sirada" || t.durum === "belirsiz" || t.durum === "atlandi") kapali.add(ad);
+  }
+  if (yeni.length && !durum.objects.some(ad => !kapali.has(ad))) {
+    throw new Error("Son parça iptal edilemez. Tüm baskıyı durdurmak için baskıyı iptal et.");
+  }
+  // Önce bütün adları doğrula. Aynı seçimde iki komutun arasına ayrı bir
+  // HTTP isteği girmesin. Klipper'da bir satır reddedilirse önceki uygulanmış olabilir.
+  const script = yeni.map(ad => "EXCLUDE_OBJECT NAME=" + klipperParamKacisla(ad)).join("\n");
+  const basla = Date.now();
+  const takip = new Map<string, IptalTakibi>();
+  for (const ad of yeni) {
+    const t: IptalTakibi = {
+      durum: "sirada", istek: "bekliyor", yanitMs: 0, teyit: Promise.resolve("sirada"),
+    };
+    takip.set(ad, t);
+    kayitlar.set(ad, t);
+  }
+  if (script) {
+    const yanit = (istek: IptalTakibi["istek"]) => {
+      const yanitMs = Date.now();
+      for (const t of takip.values()) {
+        t.istek = istek;
+        t.yanitMs = yanitMs;
+      }
+    };
+    void mreq(host, port, "/printer/gcode/script", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ script }),
+    }, EXCLUDE_KUYRUK_MS).then(async res => {
+      await res.text().catch(() => "");
+      yanit(res.ok ? "kabul" : "red");
+    }).catch(() => yanit("belirsiz"));
   }
 
-  const sonuc = new Map<string, ExcludeSonucu>();
-  for (const t of takip) {
-    if (haric.has(t.yazim)) sonuc.set(t.yazim, "atlandi");
-    else if (t.istek === "bekliyor") {
-      sonuc.set(t.yazim, "sirada");
-      // Yazıcı komutu sonradan işlediğinde bir kez bak — iz kalsın.
-      void t.bitti.then(async () => {
-        const d = await excludeDurumu(host, port);
-        if (d && !d.excluded.includes(t.yazim)) {
-          console.warn(`[moonraker] ${host}: sıradaki parça iptali uygulanmadı: ${t.yazim}`);
-        }
-      });
-    } else sonuc.set(t.yazim, "red"); // reddedildi ya da "tamam" deyip listeye koymadı
+  async function izle() {
+    while ([...takip.values()].some(t => t.durum === "sirada")) {
+      const onPlanda = Date.now() - basla < teyitMs;
+      if (onPlanda) onBekle?.();
+      await new Promise<void>(resolve => setTimeout(resolve, onPlanda ? 1000 : 3000));
+      const d = await excludeDurumu(host, port, true);
+      for (const [ad, t] of takip) {
+        if (t.durum !== "sirada") continue;
+        const sure = Date.now() - t.yanitMs;
+        if (atlamaKayitlari.get(key) !== is || (d && d.jobKey !== durum.jobKey)) t.durum = "belirsiz";
+        else if (d?.excluded.includes(ad)) t.durum = "atlandi";
+        else if (t.istek === "red") t.durum = d || takip.size === 1 ? "red" : "belirsiz";
+        else if (t.istek !== "bekliyor" && sure >= EXCLUDE_KABUL_PAYI_MS) {
+          t.durum = t.istek === "kabul" && d ? "red" : "belirsiz";
+        } else if (Date.now() - basla >= EXCLUDE_KUYRUK_MS) t.durum = "belirsiz";
+      }
+    }
   }
-  return sonuc;
+
+  if (takip.size) {
+    const bitti = izle();
+    for (const t of takip.values()) t.teyit = bitti.then(() => t.durum);
+    let zamanlayici: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await Promise.race([bitti, new Promise<void>(resolve => { zamanlayici = setTimeout(resolve, teyitMs); })]);
+    } finally {
+      clearTimeout(zamanlayici);
+    }
+  }
+  return kayitlar;
 }
 
 /**
@@ -2990,21 +3173,24 @@ export async function moonrakerFilamentBosalt(
  * komuta yazıcının KENDİ yazımı gider. Dosyaya dokunulmaz → yazıcıdaki hazır dosya sonraki
  * baskılarda yine yeniden kullanılır.
  *
- * Komut, yazıcı elindeki ısınma adımını bitirene dek SIRADA bekler (ölçülen 25 sn) — sıra,
- * ilk parçanın basılmasından önce gelir. `sirada` = teyit süresi doldu ama istek hâlâ yazıcıda
- * bekliyor (uzun tesviye/soğuk tabla); hata DEĞİLDİR, uyarı gösterilmez.
+ * Uzun hazırlıkta ekranın bekleme süresi dolabilir. Sıradaki komutların
+ * sonucu aynı iş için kartta izlenir, ilk katmandan önce uygulanması garanti değildir.
  */
 export async function moonrakerBaslangictaAtla(
   host: string,
   port: number,
   adlar: string[],
-  opts: { azamiMs?: number; teyitMs?: number; onBekle?: () => void } = {},
+  opts: { filename?: string; azamiMs?: number; teyitMs?: number; onBekle?: () => void } = {},
 ): Promise<{ atlanan: string[]; bulunamayan: string[]; sirada: string[] }> {
   const istenen = adlar.map((a) => a.toUpperCase());
   const son = Date.now() + (opts.azamiMs ?? 120_000);
-  let durum: { objects: string[]; excluded: string[] } | null = null;
+  let durum: ExcludeDurumu | null = null;
+  let jobKey: string | undefined;
   while (Date.now() < son) {
     durum = await excludeDurumu(host, port);
+    if (durum && opts.filename && durum.filename !== opts.filename) durum = null;
+    if (durum && jobKey && durum.jobKey !== jobKey) return { atlanan: [], bulunamayan: adlar, sirada: [] };
+    if (durum) jobKey = durum.jobKey;
     if (durum?.objects.length) {
       const yazicida = new Set(durum.objects.map((o) => o.toUpperCase()));
       if (istenen.every((a) => yazicida.has(a))) break;
@@ -3021,15 +3207,15 @@ export async function moonrakerBaslangictaAtla(
     else bulunamayan.push(ad);
   }
   if (!eslesen.length) return { atlanan: [], bulunamayan, sirada: [] };
-  const sonuc = await excludeGonderVeTeyit(host, port, eslesen.map((e) => e.yazim), {
-    zatenHaric: durum.excluded,
-    teyitMs: opts.teyitMs ?? 60_000,
-    onBekle: opts.onBekle,
-  });
+  const hedef = eslesen.map((e) => e.yazim);
+  if (durum.objects.every(ad => durum.excluded.includes(ad) || hedef.includes(ad))) {
+    return { atlanan: [], bulunamayan: adlar, sirada: [] };
+  }
+  const sonuc = await excludeGonderVeTeyit(host, port, hedef, durum, opts.teyitMs ?? 60_000, opts.onBekle);
   const atlanan: string[] = [];
   const sirada: string[] = [];
   for (const e of eslesen) {
-    const s = sonuc.get(e.yazim);
+    const s = durum.excluded.includes(e.yazim) ? "atlandi" : sonuc.get(e.yazim)?.durum;
     if (s === "atlandi") atlanan.push(e.ad);
     else if (s === "sirada") sirada.push(e.ad);
     else bulunamayan.push(e.ad);
@@ -3046,14 +3232,21 @@ export async function moonrakerBaslangictaAtla(
  *
  * Geri alma yalnız BUNDAN SONRAKİ katmanları kurtarır; atlanmış katmanlar geri gelmez.
  */
-export async function moonrakerUnexcludeObject(host: string, port: number, name: string): Promise<void> {
+export async function moonrakerUnexcludeObject(host: string, port: number, name: string, jobKey?: string): Promise<void> {
   if (!name) throw new Error("Parça adı gerekli.");
+  const durum = await excludeDurumu(host, port);
+  if (!durum || (jobKey && jobKey !== durum.jobKey)) throw new Error("Baskı değişti veya doğrulanamadı.");
+  if (!durum.objects.includes(name) || !durum.excluded.includes(name)) throw new Error("Parça iptal listesinde yok.");
   await moonrakerGcodeScript(
     host, port,
     `EXCLUDE_OBJECT RESET=1 NAME=${klipperParamKacisla(name)}`,
     // Yazıcı bir ısınmayı bekliyorsa komut sırada bekler (U1 kafa değişimi ~20 sn).
     { timeoutMs: 45_000, failMessage: "Geri alınamadı." },
   );
+  const son = await excludeDurumu(host, port);
+  if (!son || son.jobKey !== durum.jobKey || son.excluded.includes(name)) throw new Error("Geri alma doğrulanamadı.");
+  const is = atlamaKayitlari.get(host + ":" + moonrakerPortu(host, port));
+  if (is?.jobKey === durum.jobKey) is.parcalar.delete(name);
 }
 
 // ── ÖN ISITMA TELAFİSİ için (bkz. ./isitma-telafisi) ─────────────────────────────────────────

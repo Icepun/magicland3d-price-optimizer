@@ -14,6 +14,7 @@ import {
   updateCommissionRule,
   type CommissionRuleFull,
 } from "@/lib/db/rule-crud";
+import { komisyonFormOrani, komisyonYuzdeMetni } from "@core/komisyon-kurali-donem";
 import { parseTrNumber } from "@/lib/number";
 import { space } from "@/theme/tokens";
 
@@ -57,7 +58,7 @@ function CommissionEditForm({ id, existing }: { id: string; existing: Commission
   const [name, setName] = useState(existing?.name ?? "");
   const [category, setCategory] = useState(existing?.categoryName ?? "");
   // %7 → "7" (eskiden "7.000000000000001" görünüyordu).
-  const [rate, setRate] = useState(existing ? String(Math.round(existing.commissionRate * 10000) / 100).replace(".", ",") : "");
+  const [rate, setRate] = useState(existing ? komisyonYuzdeMetni(existing.commissionRate) : "");
   const [fixed, setFixed] = useState(existing?.fixedCommission ? String(existing.fixedCommission) : "");
   const [minP, setMinP] = useState(existing ? String(existing.minPrice) : "0");
   const [maxP, setMaxP] = useState(existing ? String(existing.maxPrice) : "999999");
@@ -99,7 +100,7 @@ function CommissionEditForm({ id, existing }: { id: string; existing: Commission
       const draft = {
         name: name.trim() || "Komisyon",
         categoryName: category.trim() || null,
-        commissionRate: parsedRate / 100,
+        commissionRate: komisyonFormOrani(parsedRate, existing?.commissionRate),
         fixedCommission: parsedFixed,
         minPrice: parsedMinPrice,
         maxPrice: parsedMaxPrice,

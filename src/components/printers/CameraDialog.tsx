@@ -1,6 +1,7 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
+import { usePageHidden } from "@/lib/client-state";
 import { Camera, Loader2, Maximize2, Minimize2, RotateCw, WifiOff, X } from "lucide-react";
 import { Dialog, DialogContent } from "@/components/ui/dialog";
 import { Button } from "@/components/ui/button";
@@ -16,19 +17,29 @@ import { cn } from "@/lib/utils";
  * ⚠️ `key` ile zorla yeniden kurulum: aynı adrese ikinci kez `src` vermek Chromium'da bazen
  * eski (donmuş) akışı geri getiriyor. Her açılışta taze bir istek gitmeli.
  */
-export function CameraDialog({
-  printerId,
-  printerName,
-  onClose,
-}: {
-  printerId: string;
-  printerName: string;
-  onClose: () => void;
-}) {
-  const [durum, setDurum] = useState<"yukleniyor" | "canli" | "hata">("yukleniyor");
+type CameraProps = { printerId: string; printerName: string; onClose: () => void };
+
+export function CameraDialog(props: CameraProps) {
+  const gizli = usePageHidden();
   const [buyuk, setBuyuk] = useState(false);
+  // Tepside, kilit ekranında ve başka sekmede masaüstü izleyicisini tamamen bırak.
+  // Telefon izliyorsa ortak kaynak onun için çalışmaya devam eder.
+  if (gizli) return null;
+  return <KameraOturumu key={props.printerId} {...props} buyuk={buyuk} setBuyuk={setBuyuk} />;
+}
+
+function KameraOturumu({
+  printerId, printerName, onClose, buyuk, setBuyuk,
+}: CameraProps & { buyuk: boolean; setBuyuk: React.Dispatch<React.SetStateAction<boolean>> }) {
+  const [durum, setDurum] = useState<"yukleniyor" | "canli" | "hata">("yukleniyor");
   // Her açılışta (ve her "Tekrar dene"de) benzersiz adres — tarayıcı donmuş akışı geri getirmesin.
   const [anahtar, setAnahtar] = useState(() => Date.now());
+  const bagla = useCallback((img: HTMLImageElement | null) => {
+    if (!img) return;
+    img.src = `/api/printers/${printerId}/camera?t=${anahtar}`;
+    // DOM'dan ayrılan görselin GC'yi beklerken akışı okumaya devam etmesini önle.
+    return () => img.removeAttribute("src");
+  }, [printerId, anahtar]);
   /** Açılış uzadı mı? (ipucu metni) */
   const [uzun, setUzun] = useState(false);
 
@@ -60,7 +71,7 @@ export function CameraDialog({
     };
     window.addEventListener("keydown", tus);
     return () => window.removeEventListener("keydown", tus);
-  }, []);
+  }, [setBuyuk]);
 
   return (
     <Dialog open onOpenChange={(a) => { if (!a) onClose(); }}>
@@ -137,7 +148,7 @@ export function CameraDialog({
             // eslint-disable-next-line @next/next/no-img-element
             <img
               key={anahtar}
-              src={`/api/printers/${printerId}/camera?t=${anahtar}`}
+              ref={bagla}
               alt=""
               onLoad={() => setDurum("canli")}
               onError={() => setDurum("hata")}

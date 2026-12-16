@@ -21,6 +21,8 @@
  */
 export function normalizeMatchKey(raw: string | null | undefined): string {
   if (typeof raw !== "string") return "";
+  // Boşluksuz, yazdırılabilir ASCII kodlarında Türkçe harf veya ayırıcı olamaz.
+  if (/^[!-~]+$/.test(raw)) return raw.toUpperCase();
   return raw
     .trim()
     .replace(/\s+/g, " ")
@@ -90,7 +92,7 @@ export interface EslesenSatir {
 }
 
 interface Giris<T> {
-  key: string;
+  urunId: string;
   product: T;
 }
 
@@ -115,59 +117,43 @@ export function urunIndeksiKur<P extends EslesenUrun, T>(
   urunler: Iterable<P>,
   deger: (p: P) => T,
 ): UrunIndeksi<T> {
-  const kova = () => ({ entries: [] as Giris<T>[], seen: new Set<string>() });
-  const kovalar = {
-    productBarcode: kova(),
-    listingBarcode: kova(),
-    listingExternalId: kova(),
-    listingSku: kova(),
-    productSku: kova(),
-    any: kova(),
-    name: kova(),
+  const kova = () => new Map<string, Giris<T>>();
+  const ix: UrunIndeksi<T> = {
+    productBarcode: kova(), listingBarcode: kova(), listingExternalId: kova(),
+    listingSku: kova(), productSku: kova(), any: kova(), name: kova(),
   };
-  const ekle = (
-    hedef: ReturnType<typeof kova>,
-    raw: string | null | undefined,
-    urunId: string,
-    product: T,
-    herhangiye = true,
-  ) => {
+  // İlk kaydı sonuna kadar tut. A, B, C aynı kodu verirse C onu yeniden tekil yapamaz.
+  const belirsiz = new Map<Map<string, Giris<T>>, Set<string>>();
+  const yaz = (hedef: Map<string, Giris<T>>, key: string, kayit: Giris<T>) => {
+    const onceki = hedef.get(key);
+    if (!onceki) hedef.set(key, kayit);
+    else if (onceki.urunId !== kayit.urunId) {
+      let sil = belirsiz.get(hedef);
+      if (!sil) belirsiz.set(hedef, sil = new Set());
+      sil.add(key);
+    }
+  };
+  const ekle = (hedef: Map<string, Giris<T>>, raw: string | null | undefined, kayit: Giris<T>) => {
     const key = normalizeMatchKey(raw);
     if (!key) return;
-    const tekil = `${key}\u0000${urunId}`;
-    if (!hedef.seen.has(tekil)) {
-      hedef.seen.add(tekil);
-      hedef.entries.push({ key, product });
-    }
-    if (herhangiye && !kovalar.any.seen.has(tekil)) {
-      kovalar.any.seen.add(tekil);
-      kovalar.any.entries.push({ key, product });
-    }
+    yaz(hedef, key, kayit);
+    if (hedef !== ix.name) yaz(ix.any, key, kayit);
   };
-
   for (const p of urunler) {
-    const m = deger(p);
-    ekle(kovalar.productBarcode, p.barcode, p.id, m);
-    ekle(kovalar.productSku, p.sku, p.id, m);
+    const kayit = { urunId: p.id, product: deger(p) };
+    ekle(ix.productBarcode, p.barcode, kayit);
+    ekle(ix.productSku, p.sku, kayit);
     for (const l of p.listings) {
-      ekle(kovalar.listingBarcode, l.barcode, p.id, m); // platform-bazlı barkod
-      ekle(kovalar.listingExternalId, l.externalId, p.id, m);
-      ekle(kovalar.listingSku, l.externalSku, p.id, m);
+      ekle(ix.listingBarcode, l.barcode, kayit);
+      ekle(ix.listingExternalId, l.externalId, kayit);
+      ekle(ix.listingSku, l.externalSku, kayit);
     }
-    // Shopify ad-eşleştirme: aynı ad birden çok üründeyse belirsiz → hiç eşleştirilmez.
-    ekle(kovalar.name, p.name, p.id, m, false);
+    ekle(ix.name, p.name, kayit);
   }
-
-  const indeks = (k: ReturnType<typeof kova>) => uniqueIndex(k.entries, (e) => e.key);
-  return {
-    productBarcode: indeks(kovalar.productBarcode),
-    listingBarcode: indeks(kovalar.listingBarcode),
-    listingExternalId: indeks(kovalar.listingExternalId),
-    listingSku: indeks(kovalar.listingSku),
-    productSku: indeks(kovalar.productSku),
-    any: indeks(kovalar.any),
-    name: indeks(kovalar.name),
-  };
+  for (const [hedef, sil] of belirsiz) {
+    for (const key of sil) hedef.delete(key);
+  }
+  return ix;
 }
 
 /**
@@ -177,18 +163,24 @@ export function urunIndeksiKur<P extends EslesenUrun, T>(
  * Shopify barkod taşımadığı için orada son çare ürün adıdır.
  */
 export function satiriEsle<T>(ix: UrunIndeksi<T>, satir: EslesenSatir, platform: string): T | null {
-  const adaylar: (readonly [string, Map<string, Giris<T>>])[] = [];
-  const ekle = (degerler: readonly string[], index: Map<string, Giris<T>>) => {
-    for (const d of degerler) adaylar.push([normalizeMatchKey(d), index]);
-  };
-  ekle(satir.barcodes, ix.productBarcode);
-  ekle(satir.barcodes, ix.listingBarcode);
-  ekle(satir.externalIds, ix.listingExternalId);
-  ekle(satir.skus, ix.listingSku);
-  ekle(satir.skus, ix.productSku);
-  ekle([...satir.barcodes, ...satir.externalIds, ...satir.skus], ix.any);
-  if (platform === "shopify") adaylar.push([normalizeMatchKey(satir.name), ix.name]);
-  return matchByPriority(adaylar)?.product ?? null;
+  const barkodlar = satir.barcodes.map(normalizeMatchKey);
+  const barkod = ilkEslesme(ix.productBarcode, barkodlar) ?? ilkEslesme(ix.listingBarcode, barkodlar);
+  if (barkod) return barkod.product;
+  const kimlikler = satir.externalIds.map(normalizeMatchKey);
+  const kimlik = ilkEslesme(ix.listingExternalId, kimlikler);
+  if (kimlik) return kimlik.product;
+  const kodlar = satir.skus.map(normalizeMatchKey);
+  const kayit = ilkEslesme(ix.listingSku, kodlar) ?? ilkEslesme(ix.productSku, kodlar)
+    ?? ilkEslesme(ix.any, barkodlar) ?? ilkEslesme(ix.any, kimlikler) ?? ilkEslesme(ix.any, kodlar)
+    ?? (platform === "shopify" ? ix.name.get(normalizeMatchKey(satir.name)) : null);
+  return kayit?.product ?? null;
+}
+
+function ilkEslesme<T>(indeks: Map<string, Giris<T>>, anahtarlar: string[]) {
+  for (const key of anahtarlar) {
+    const kayit = indeks.get(key);
+    if (kayit) return kayit;
+  }
 }
 
 /** Yalnız dolu metinleri anahtar listesine al (platform alanları boş/sayı gelebiliyor). */

@@ -72,10 +72,10 @@ export interface PanelPrinter {
   status: PrinterStatus;
   online: boolean;
   note: string | null;
-  connection: "ok" | "offline" | "unconfigured" | "unsupported";
+  connection: "ok" | "pending" | "offline" | "unconfigured" | "unsupported";
   statusMessage: string | null;
   warnings: PanelWarning[];
-  /** Bambu: yazıcının son raporundan bu yana geçen süre (sn) — uzunsa kart "bilgi X sn önce" der. */
+  /** Cihazın son durum raporundan bu yana geçen süre (sn). */
   raporYasiSn?: number | null;
   currentFilename: string | null;
   matchedProductId: string | null;
@@ -90,8 +90,8 @@ export interface PanelPrinter {
   light: { supported: boolean; readable: boolean; on: boolean | null };
   /** Mantıksal takım → fiziksel kafa (U1 extruder_map_table). Boş = eşleme bilinmiyor. */
   toolMap?: number[];
-  /** pending: baskı devam edince atlanacak · failed: yazıcı atlamadı (yalnız Bambu). */
-  parts?: { current: string | null; excluded: string[]; count: number; pending?: string[]; failed?: string[] };
+  /** Bekleyen, reddedilen ve bağlantı nedeniyle doğrulanamayan iptaller ayrı gösterilir. */
+  parts?: { current: string | null; excluded: string[]; count: number; pending?: string[]; failed?: string[]; unconfirmed?: string[]; jobKey?: string };
   pauseAtLayer: number | null;
   defectWatch: { supported: boolean; enabled: boolean; spaghetti: boolean; cleanBed: boolean } | null;
   slots: PanelSlot[];
@@ -108,7 +108,7 @@ export const clamp01 = (n: number) => (Number.isFinite(n) ? Math.min(1, Math.max
 // üst çizgide. Renk tek sinyal değil: her tonun kendi ikonu/biçimi var (ikon adı bileşende).
 
 export type StatusTone =
-  | "printing" | "paused" | "finished" | "error" | "idle" | "offline" | "unconfigured" | "unsupported";
+  | "printing" | "paused" | "finished" | "error" | "idle" | "pending" | "offline" | "unconfigured" | "unsupported";
 
 export interface StatusVisual {
   tone: StatusTone;
@@ -151,6 +151,11 @@ const TONE_VISUALS: Record<StatusTone, StatusVisual> = {
     color: "var(--status-idle)", soft: "var(--status-idle-soft)", line: "var(--status-idle-line)",
     emphasize: false,
   },
+  pending: {
+    tone: "pending", label: "Bekleniyor",
+    color: "var(--status-idle)", soft: "var(--status-idle-soft)", line: "var(--status-idle-line)",
+    emphasize: false,
+  },
   offline: {
     tone: "offline", label: "Çevrimdışı",
     color: "var(--status-offline)", soft: "var(--status-offline-soft)", line: "var(--status-offline-line)",
@@ -177,6 +182,7 @@ export function resolveStatusVisual(p: {
 }): StatusVisual {
   const connection = p.connection ?? (p.online ? "ok" : "offline");
   if (p.type !== "sim") {
+    if (connection === "pending") return TONE_VISUALS.pending;
     if (connection === "unsupported") return TONE_VISUALS.unsupported;
     if (connection === "unconfigured") return TONE_VISUALS.unconfigured;
     if (connection === "offline" || !p.online) return TONE_VISUALS.offline;
@@ -296,6 +302,7 @@ export function bedFrameFor(brand: string, model: string): StageFrame | null {
   // ⚠️ `toolhead.axis_maximum` (U1'de 271×335) TABLA DEĞİL — kafa doklarını içeren hareket alanı.
   if (key.includes("snapmaker") && key.includes("u1")) return size(270, 270);
   if (key.includes("a1 mini")) return size(180, 180);
+  if (key.includes("a2l")) return size(330, 320);
   if (key.includes("bambu") || key.includes("a1") || key.includes("p1") || key.includes("x1")) return size(256, 256);
   return null;
 }
@@ -538,6 +545,13 @@ function noteDetail(note: string | null | undefined): string | null {
   return tail.charAt(0).toLocaleUpperCase("tr-TR") + tail.slice(1);
 }
 
+/** Bekleyen yanıtı görmek için ilk boşta yoklamasını 15 sn bekleme.
+ * Tekrar okuma sunucudaki devam eden sorguya katılır, cihazı zorla yenilemez. */
+export function panelYoklamaMs(printers: PanelPrinter[] = [], refreshing = false): number {
+  if (refreshing || printers.some(p => p.connection === "pending")) return 1000;
+  return printers.some(p => p.status === "printing" || p.status === "paused") ? 2000 : 15000;
+}
+
 /** Bağlantı sorununun kullanıcıya dönük iki satırı + eylem etiketi. */
 export function connectionNotice(
   connection: PanelPrinter["connection"] | undefined,
@@ -545,6 +559,9 @@ export function connectionNotice(
   note?: string | null,
 ): ConnectionNotice | null {
   const c = connection ?? (online ? "ok" : "offline");
+  if (c === "pending") {
+    return { title: "Durum bekleniyor", detail: note || "Yanıt geldiğinde kart otomatik güncellenecek.", action: "none" };
+  }
   if (c === "unsupported") {
     return { title: "Desteklenmiyor", detail: "Bu yazıcı uygulamadan yönetilemiyor.", action: "none" };
   }

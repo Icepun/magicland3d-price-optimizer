@@ -1,11 +1,25 @@
 import { computeFullProductCost } from "@/core/cost-calculator";
+import { prisma } from "@/lib/prisma";
 import { computePackagingCost, parsePackagingSettings } from "@/core/packaging";
 import {
+  filamentFiyatHaritasi,
   ekFilamentMaliyeti,
   ekFilamentleriOku,
   ekFilamentleriYaz,
   type FilamentFiyatlari,
 } from "@/core/filament-karisimi";
+
+/** Kayıtta okuma hatası fiyatı sıfır kabul ettirmemeli. Yazmadan önce iki kaynağı birlikte oku. */
+export async function maliyetGirdileriniOku() {
+  const [ayarlar, turler] = await Promise.all([
+    prisma.appSetting.findMany({ select: { key: true, value: true } }),
+    prisma.filamentType.findMany({ select: { id: true, costPerGram: true } }),
+  ]);
+  return {
+    settings: Object.fromEntries(ayarlar.map(s => [s.key, s.value])),
+    fiyatlar: filamentFiyatHaritasi(turler),
+  };
+}
 
 /**
  * Detaylı maliyet kaydının ÖNBELLEK kolonları (materialCost, totalCost…) — ürün kaydı ve

@@ -4,7 +4,8 @@
 import { fetchJson } from "@/lib/fetch-json";
 import { ViewerLoadingShell } from "@/components/printers/ViewerLoadingShell";
 import dynamic from "next/dynamic";
-import { memo, useCallback, useDeferredValue, useMemo, useState } from "react";
+import { memo, useCallback, useDeferredValue, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useVirtualizer } from "@tanstack/react-virtual";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import Link from "next/link";
 import {
@@ -31,7 +32,7 @@ import { bilgiyiIsle, useEksikBilgiyiTamamla } from "@/lib/dosya-bilgisi";
 import { gorunenAd } from "@/lib/model-dosya-gorunum";
 import { aileDosyalari, aileIkizleri, gramajByPrinter, gramajCompareText, missingGramajFiles } from "./models-view";
 import {
-  hucreAciklamasi, kapsamAileleri, kapsamOzeti, modelSatirlari, satirAra, satirSirala, satirUyar, varyantAdi,
+  hucreAciklamasi, kapsamAileleri, kapsamOzeti, modelSatirlari, satirAramasi, satirSirala, satirUyar, varyantAdi,
   type KapsamAilesi, type KapsamFiltresi, type KapsamHucresi, type KapsamSirasi, type ModelSatiri,
 } from "./kapsam-view";
 import { DosyaEkleDialog, type DosyaEkleHedefi } from "./DosyaEkleDialog";
@@ -133,16 +134,18 @@ export default function ModelsPage() {
   const ozet = useMemo(() => kapsamOzeti(tumSatirlar, aileler), [tumSatirlar, aileler]);
   const toplamParca = useMemo(() => tumSatirlar.reduce((s, r) => s + r.parca, 0), [tumSatirlar]);
 
+  const sirali = useMemo(() => satirSirala(tumSatirlar, sira), [tumSatirlar, sira]);
   const { satirlar, eslesenParcalar } = useMemo(() => {
+    const ara = satirAramasi(sorgu);
     const eslesen = new Map<string, number>();
-    const kalan = tumSatirlar.filter((s) => {
-      const a = satirAra(s, sorgu);
+    const kalan = sirali.filter((s) => {
+      const a = ara(s);
       if (!a.eslesti || !satirUyar(s, aileler, filtre)) return false;
       if (a.eslesenParca > 0) eslesen.set(s.anahtar, a.eslesenParca);
       return true;
     });
-    return { satirlar: satirSirala(kalan, sira), eslesenParcalar: eslesen };
-  }, [tumSatirlar, sorgu, aileler, filtre, sira]);
+    return { satirlar: kalan, eslesenParcalar: eslesen };
+  }, [sirali, sorgu, aileler, filtre]);
 
   const acKapa = useCallback((anahtar: string) => {
     setAcik((eski) => {
@@ -357,21 +360,15 @@ export default function ModelsPage() {
                 )}
               </div>
             ) : (
-              <div className="divide-y divide-white/[0.05]">
-                {satirlar.map((s, i) => (
-                  <SatirGorunumu
-                    key={s.anahtar}
-                    satir={s}
-                    aileler={aileler}
-                    kolonlar={kolonlar}
-                    acik={acik.has(s.anahtar)}
-                    eslesenParca={eslesenParcalar.get(s.anahtar) ?? 0}
-                    sira={i}
-                    onAcKapa={acKapa}
-                    onHucre={hucreTikla}
-                  />
-                ))}
-              </div>
+              <ModelListesi
+                satirlar={satirlar}
+                aileler={aileler}
+                kolonlar={kolonlar}
+                acik={acik}
+                eslesenParcalar={eslesenParcalar}
+                onAcKapa={acKapa}
+                onHucre={hucreTikla}
+              />
             )}
           </div>
 
@@ -555,6 +552,80 @@ function Hucre({ h, aciklama, onClick }: { h: KapsamHucresi; aciklama: string; o
 
 const DURUM_RENGI: Record<Satir["durum"], string | null> = { tam: YESIL, eksik: "var(--panel-amber)", yok: null };
 
+/** Kaydırma yalnızca listeyi günceller. Açık varyantlar satır anahtarıyla üst bileşende tutulur. */
+const ModelListesi = memo(function ModelListesi({
+  satirlar, aileler, kolonlar, acik, eslesenParcalar, onAcKapa, onHucre,
+}: {
+  satirlar: Satir[];
+  aileler: KapsamAilesi[];
+  kolonlar: string;
+  acik: ReadonlySet<string>;
+  eslesenParcalar: ReadonlyMap<string, number>;
+  onAcKapa: (anahtar: string) => void;
+  onHucre: (satir: Satir, aileIdx: number, urunIdx: number | null) => void;
+}) {
+  const liste = useRef<HTMLDivElement>(null);
+  const [scrollMargin, setScrollMargin] = useState(0);
+  const getScrollElement = useCallback(() => liste.current?.closest("main") ?? null, []);
+  const getItemKey = useCallback((i: number) => satirlar[i].anahtar, [satirlar]);
+  useLayoutEffect(() => {
+    const el = liste.current;
+    const main = getScrollElement();
+    if (!el || !main) return;
+    const olc = () => setScrollMargin(Math.round(
+      el.getBoundingClientRect().top - main.getBoundingClientRect().top + main.scrollTop
+    ));
+    olc();
+    const observer = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(olc);
+    observer?.observe(main);
+    // Özet kartları ve filtreler dar pencerede ikinci satıra geçebilir.
+    if (el.parentElement?.parentElement) observer?.observe(el.parentElement.parentElement);
+    window.addEventListener("resize", olc);
+    return () => {
+      observer?.disconnect();
+      window.removeEventListener("resize", olc);
+    };
+  }, [getScrollElement]);
+
+  // eslint-disable-next-line react-hooks/incompatible-library
+  const sanal = useVirtualizer({
+    count: satirlar.length,
+    getScrollElement,
+    getItemKey,
+    estimateSize: () => 46,
+    overscan: 8,
+    initialRect: { width: 1100, height: 800 },
+    scrollMargin,
+  });
+  const gorunen = sanal.getVirtualItems();
+  const ilk = gorunen[0];
+  const son = gorunen[gorunen.length - 1];
+  return (
+    <div ref={liste} style={{
+      paddingTop: ilk ? Math.max(0, ilk.start - scrollMargin) : 0,
+      paddingBottom: son ? Math.max(0, sanal.getTotalSize() - (son.end - scrollMargin)) : 0,
+    }}>
+      {gorunen.map(({ index, key }) => {
+        const satir = satirlar[index];
+        return (
+          <div key={key} ref={sanal.measureElement} data-index={index} className="border-b border-white/[0.05] last:border-0">
+            <SatirGorunumu
+              satir={satir}
+              aileler={aileler}
+              kolonlar={kolonlar}
+              acik={acik.has(satir.anahtar)}
+              eslesenParca={eslesenParcalar.get(satir.anahtar) ?? 0}
+              sira={index}
+              onAcKapa={onAcKapa}
+              onHucre={onHucre}
+            />
+          </div>
+        );
+      })}
+    </div>
+  );
+});
+
 /** Bir model: tek satır; varyantları varsa açılır. */
 const SatirGorunumu = memo(function SatirGorunumu({
   satir, aileler, kolonlar, acik, eslesenParca, sira, onAcKapa, onHucre,
@@ -572,8 +643,8 @@ const SatirGorunumu = memo(function SatirGorunumu({
   const renk = DURUM_RENGI[satir.durum];
   return (
     <div
-      className="animate-in fade-in"
-      style={{ animationDelay: `${Math.min(sira, 14) * 18}ms`, animationFillMode: "both", animationDuration: "260ms" }}
+      className={sira < 14 ? "animate-in fade-in" : undefined}
+      style={sira < 14 ? { animationDelay: `${sira * 18}ms`, animationFillMode: "both", animationDuration: "260ms" } : undefined}
     >
       <div
         className={cn("relative grid items-center gap-2 px-3 py-1.5 transition-colors duration-200 hover:bg-white/[0.03]", acik && "bg-white/[0.025]")}
@@ -610,6 +681,7 @@ const SatirGorunumu = memo(function SatirGorunumu({
             ) : (
               <Link
                 href={`/products/${satir.urunler[0].productId}`}
+                prefetch={false}
                 className="block truncate text-[13px] font-medium leading-tight hover:underline"
                 title={satir.ad}
               >
@@ -659,6 +731,7 @@ const SatirGorunumu = memo(function SatirGorunumu({
                 <span className="h-1 w-1 shrink-0 rounded-full bg-[#A9AEFF]/50" />
                 <Link
                   href={`/products/${u.productId}`}
+                  prefetch={false}
                   className="group/v flex min-w-0 items-center gap-1 text-xs text-foreground/85 hover:text-foreground hover:underline"
                   title={u.name}
                 >
@@ -688,12 +761,12 @@ const SatirGorunumu = memo(function SatirGorunumu({
 /** Model görseli — dosya bu bilgisayarda yoksa (yalnız diğer makinede duran yerel görsel) kırık
  * resim yerine boş kutu ikonu. */
 function KartGorseli({ src }: { src: string | null }) {
-  const [kirik, setKirik] = useState(false);
+  const [kirik, setKirik] = useState<string | null>(null);
   const url = src ? thumbUrl(src) : null;
   return (
     <div className="flex h-8 w-8 shrink-0 items-center justify-center overflow-hidden rounded-lg bg-white/[0.04] ring-1 ring-white/[0.08]">
-      {url && !kirik
-        ? <img src={url} alt="" loading="lazy" decoding="async" className="max-h-full max-w-full object-contain" onError={() => setKirik(true)} />
+      {url && url !== kirik
+        ? <img key={url} src={url} alt="" width={32} height={32} loading="lazy" decoding="async" className="max-h-full max-w-full object-contain" onError={() => setKirik(url)} />
         : <Package className="h-4 w-4 text-muted-foreground/35" />}
     </div>
   );

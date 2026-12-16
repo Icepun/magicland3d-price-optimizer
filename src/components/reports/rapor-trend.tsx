@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { memo, useState } from "react";
 import {
   Bar,
   CartesianGrid,
@@ -22,7 +22,7 @@ import { RaporKart } from "./rapor-ortak";
 
 type Kip = "ay" | "hafta";
 
-export function RaporTrend({
+export const RaporTrend = memo(function RaporTrend({
   aylar,
   haftalar,
   secili,
@@ -161,7 +161,7 @@ export function RaporTrend({
       </div>
     </RaporKart>
   );
-}
+});
 
 function Ipucu({ active, payload }: { active?: boolean; payload?: Array<{ payload: TrendNoktasi }> }) {
   if (!active || !payload?.length) return null;

@@ -81,6 +81,19 @@ describe("kamera yayın merkezi", () => {
     birak();
   });
 
+  it("katılım sırasında yeni kare gelirse eski kareye geri dönmez", async () => {
+    const { d, kaynak } = sahteKaynak();
+    const birak = kameraAbone("sira", kaynak, { onKare: vi.fn(), onHata: vi.fn() });
+    d.kare!(Buffer.from("eski"));
+    const al = vi.fn();
+    const ayril = kameraAbone("sira", kaynak, { onKare: al, onHata: vi.fn() });
+    d.kare!(Buffer.from("yeni"));
+    await bekle();
+    expect(al.mock.calls).toEqual([[Buffer.from("yeni")]]);
+    birak();
+    ayril();
+  });
+
   it("farklı yazıcılar ayrı yayın", () => {
     const k1 = sahteKaynak();
     const k2 = sahteKaynak();

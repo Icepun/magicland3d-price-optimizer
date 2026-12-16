@@ -65,6 +65,8 @@ export interface IsitmaPlani {
 export interface IsitmaAtisi {
   /** Baskı bu bayta gelince ısıtma gönderilir. */
   atisPos: number;
+  /** Dosyanın kendi ön ısıtma komutu okunduktan sonra telafiye gerek kalmaz. */
+  onIsitmaPos: number;
   /** Bu kafa değişiminin M109 konumu — buna gelindiyse artık geç. */
   m109Pos: number;
   kafa: number;
@@ -361,7 +363,7 @@ export function isitmaAtislari(plan: IsitmaPlani, iptal: readonly string[]): Isi
     // Soğutmadan önce ısıtmak işe yaramaz (soğutma onu geri alır) → soğutmanın hemen ardı.
     if (d.altSinirPos >= 0 && atisPos <= d.altSinirPos) atisPos = d.altSinirPos + 1;
     if (atisPos >= d.onIsitmaPos) continue; // dilimleyicinin kendi komutundan daha erken olamıyor
-    sonuc.push({ atisPos, m109Pos: d.pos, kafa: d.kafa, sicaklik: d.sicaklik, kayipSn: Math.round(kayip * 10) / 10 });
+    sonuc.push({ atisPos, onIsitmaPos: d.onIsitmaPos, m109Pos: d.pos, kafa: d.kafa, sicaklik: d.sicaklik, kayipSn: Math.round(kayip * 10) / 10 });
   }
   return sonuc;
 }

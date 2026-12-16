@@ -115,7 +115,7 @@ describe("telefonun finans senkronu", () => {
     const satirlar = await finansSatirlari([hb("TAM", "Delivered", 150), hb("EKSIK", "Delivered", null)]);
 
     expect(satirlar.map((s) => s.externalOrderId)).toEqual(["hb-TAM"]);
-    expect(satirlar[0]).toMatchObject({ revenue: 150, statusKind: "active" });
+    expect(satirlar[0]).toMatchObject({ revenue: 150, statusKind: "delivered" });
   });
 
   it("tutarı alınamasa da İADE bilgisi yazılır — kalıcı kayıt 'satıldı'da kalmasın", async () => {

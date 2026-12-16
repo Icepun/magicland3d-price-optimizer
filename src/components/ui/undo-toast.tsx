@@ -46,7 +46,7 @@ export interface UndoToastOptions {
   /** Tek satır, sade Türkçe: "Stok 4 → 3 yapıldı". */
   message: string;
   /** Geri alma işini yapan çağrı. Hata fırlatırsa kullanıcıya bildirilir. */
-  onUndo: () => void | Promise<void>;
+  onUndo: () => void | Promise<void | boolean>;
   /** Geri alma sonrası gösterilecek onay metni. */
   undoneMessage?: string;
   durationMs?: number;
@@ -137,8 +137,8 @@ export function undoToast({
           toast.dismiss(toastId);
           void (async () => {
             try {
-              await onUndo();
-              toast.success(undoneMessage);
+              // Kendi hatasını gösteren işlem false dönebilir.
+              if (await onUndo() !== false) toast.success(undoneMessage);
             } catch {
               toast.error("Geri alınamadı");
             }

@@ -15,9 +15,13 @@
     "start": "next start",
     "lint": "eslint && npm --prefix mobile run lint",
     "test": "vitest run",
+    "lint:desktop": "eslint src electron scripts next.config.ts prisma.config.ts eslint.config.mjs postcss.config.mjs vitest.config.mts",
+    "test:desktop": "vitest run src --minWorkers=1 --maxWorkers=5",
+    "check:release": "prisma generate && next typegen && tsc --noEmit && npm run lint:desktop && npm run test:desktop",
+    "check:initial-js": "node scripts/check-initial-js.mjs",
     "electron:dev": "concurrently \"npm run dev\" \"wait-on http://localhost:3000 && electron .\"",
-    "electron:build": "npm run build && electron-builder",
-    "electron:publish": "npm run build && electron-builder --publish always && node scripts/upload-latest-yml.mjs",
+    "electron:build": "npm run build && npm run check:initial-js && electron-builder --publish never",
+    "electron:publish": "npm run check:release && npm run electron:build && node scripts/upload-latest-yml.mjs --package",
     "seed:tex-cargo": "node scripts/seed-tex-cargo-rules.mjs",
     "icon": "node scripts/generate-icon.mjs"
   },
@@ -68,6 +72,7 @@
     "zod": "^3.24.1"
   },
   "devDependencies": {
+    "@electron/asar": "^3.4.1",
     "@tailwindcss/postcss": "^4",
     "@types/node": "^20",
     "@types/papaparse": "^5.3.14",
@@ -76,10 +81,11 @@
     "@types/three": "^0.185.1",
     "@vitejs/plugin-react": "^4.3.4",
     "concurrently": "^9.1.2",
-    "electron": "^34.0.0",
+    "electron": "45.7.0",
     "electron-builder": "^25.1.8",
     "eslint": "^9",
     "eslint-config-next": "16.2.4",
+    "js-yaml": "^4.1.1",
     "png-to-ico": "^3.0.1",
     "prisma": "^6.3.0",
     "shadcn": "^4.7.0",
@@ -116,15 +122,12 @@
       "src/generated/prisma/**/*",
       "!src/generated/prisma/**/*.tmp*",
       "build/icon.ico",
-      "package.json"
+      "package.json",
+      "!**/*.{db,sqlite,sqlite3}",
+      "!**/*.{db,sqlite,sqlite3}-*"
     ],
     "icon": "build/icon.ico",
-    "extraResources": [
-      {
-        "from": "prisma/dev.db",
-        "to": "prisma/dev.db"
-      }
-    ],
+    "afterPack": "scripts/check-package.cjs",
     "asarUnpack": [
       "src/generated/prisma/**/*.node",
       "node_modules/@libsql/**",

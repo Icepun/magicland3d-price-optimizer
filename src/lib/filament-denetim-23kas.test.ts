@@ -6,14 +6,15 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const db = vi.hoisted(() => ({
   appSetting: { findMany: vi.fn(), upsert: vi.fn(), deleteMany: vi.fn() },
-  filamentSpool: { findUnique: vi.fn(), update: vi.fn(), create: vi.fn() },
+  filamentSpool: { findUnique: vi.fn(), update: vi.fn(), create: vi.fn(), count: vi.fn() },
   $transaction: vi.fn(),
 }));
 const batchWrite = vi.hoisted(() => vi.fn());
+const batchWriteDurumu = vi.hoisted(() => vi.fn<(rows: { sql: string; args: unknown[] }[]) => Promise<string>>());
 const turso = vi.hoisted(() => ({ writeBatch: vi.fn(), execute: vi.fn(), query: vi.fn() }));
 
-vi.mock("@/lib/prisma", () => ({ prisma: db }));
-vi.mock("@/lib/libsql-batch", () => ({ batchWrite }));
+vi.mock("@/lib/prisma", () => ({ prisma: db, remotePrisma: db }));
+vi.mock("@/lib/libsql-batch", () => ({ batchWrite, batchWriteDurumu }));
 vi.mock("@/lib/runtime-schema", () => ({ ensureRuntimeSchema: async () => {} }));
 vi.mock("@/lib/cache-busting", () => ({ bustInventoryAlertCaches: vi.fn(), bustProfitInputCaches: vi.fn() }));
 vi.mock("@/lib/filament-settings", () => ({ watchFilamentGroup: vi.fn(async () => {}), FILAMENT_SETTING_PREFIX: "filament" }));
@@ -49,6 +50,7 @@ const TEMEL = FILAMENT_COLORS.filter((c) => (TEMEL_RENKLER as readonly string[])
 beforeEach(() => {
   vi.clearAllMocks();
   batchWrite.mockResolvedValue(true);
+  batchWriteDurumu.mockResolvedValue("ok");
   turso.writeBatch.mockResolvedValue([]);
 });
 
@@ -119,13 +121,24 @@ describe("toplu makara ekleme", () => {
     const yanit = await topluRota.POST(istek({ quantity: 3, material: "PLA", colorName: "Mor", totalGrams: 1000 }));
     expect(yanit.status).toBe(201);
     expect(await yanit.json()).toEqual({ count: 3 });
-    expect(batchWrite).toHaveBeenCalledTimes(1);
-    expect(batchWrite.mock.calls[0][0]).toHaveLength(3);
+    expect(batchWriteDurumu).toHaveBeenCalledTimes(1);
+    expect(batchWriteDurumu.mock.calls[0][0]).toHaveLength(3);
     expect(db.$transaction).not.toHaveBeenCalled();
   });
 
+  it.each([3, 0, 1])("kayıp yanıtta %i satır bulunduğunda ikinci kez yazmaz", async kayitli => {
+    batchWriteDurumu.mockResolvedValueOnce("basarisiz");
+    db.filamentSpool.count.mockResolvedValueOnce(kayitli);
+    const yanit = await topluRota.POST(istek({ quantity: 3, material: "PLA", colorName: "Mor" }));
+    expect(yanit.status).toBe(kayitli === 3 ? 201 : 503);
+    const yazilan = batchWriteDurumu.mock.calls[0][0];
+    expect(db.filamentSpool.count).toHaveBeenCalledWith({ where: { id: { in: yazilan.map(x => x.args[0]) } } });
+    expect(db.$transaction).not.toHaveBeenCalled();
+    expect(db.filamentSpool.create).not.toHaveBeenCalled();
+  });
+
   it("toplu yazma desteklenmezse tek işlemde yazılır", async () => {
-    batchWrite.mockResolvedValue(false);
+    batchWriteDurumu.mockResolvedValueOnce("uygun-degil");
     db.$transaction.mockResolvedValue([]);
     await topluRota.POST(istek({ quantity: 2, material: "PLA", colorName: "Mor" }));
     expect(db.$transaction).toHaveBeenCalledTimes(1);
@@ -156,6 +169,7 @@ describe("telefon veri katmanı", () => {
   });
 
   it("düzenleme açık/kapalı damgasını gramla eşitler", async () => {
+    turso.writeBatch.mockResolvedValueOnce([{ rowsAffected: 1 }]);
     await telefon.updateSpool("s1", girdi);
     const ifade = (turso.writeBatch.mock.calls[0][0] as Array<{ sql: string }>)[0];
     expect(ifade.sql).toMatch(/openedAt = CASE WHEN \? >= \? - 1 THEN NULL ELSE COALESCE\(openedAt, \?\) END/);

@@ -59,7 +59,9 @@ export function kaliciSorguMu(queryKey: readonly unknown[]): boolean {
  * onlarca kat değiller.
  */
 export function jsonGuvenliMi(deger: unknown, derinlik = 0): boolean {
-  if (derinlik > 6) return true; // makul derinlikten sonra güven — sonsuz döngüye girme
+  if (derinlik > 24) return false; // döngü veya beklenmeyen veri, yalnız bu sorguyu atla
+  if (typeof deger === "number") return Number.isFinite(deger);
+  if (typeof deger === "bigint") return false;
   if (deger == null) return true;
   if (deger instanceof Map || deger instanceof Set || deger instanceof Date) return false;
   if (Array.isArray(deger)) return deger.every((x) => jsonGuvenliMi(x, derinlik + 1));
@@ -78,8 +80,12 @@ export function onbellekGecerliMi(
   simdi: number
 ): boolean {
   if (!dosya || dosya.bicim !== ONBELLEK_BICIMI) return false;
-  const yazilma = typeof dosya.yazilma === "number" ? dosya.yazilma : 0;
-  if (yazilma <= 0) return false;
+  return tarihGecerliMi(dosya.yazilma, simdi);
+}
+
+/** Dosya ve içindeki her sorgu kendi saatine göre eskir. */
+export function tarihGecerliMi(yazilma: unknown, simdi: number): boolean {
+  if (typeof yazilma !== "number" || !Number.isFinite(yazilma) || yazilma <= 0) return false;
   // Gelecek tarihli damga (cihaz saati geri alınmış) → güvenme.
   if (yazilma > simdi + 60_000) return false;
   return simdi - yazilma <= ONBELLEK_MAKSIMUM_YAS_MS;

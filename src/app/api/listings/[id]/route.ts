@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { bustProfitInputCaches } from "@/lib/cache-busting";
 import { prisma } from "@/lib/prisma";
 import { z } from "zod";
+import { jsonError } from "@/lib/api-error";
 import { ensureRuntimeSchema } from "@/lib/runtime-schema";
 
 const UpdateSchema = z.object({
@@ -15,42 +16,50 @@ const UpdateSchema = z.object({
   isActive: z.boolean().optional(),
 });
 
+const Alanlar = ["salePrice", "commissionRate", "barcode"] as const;
+const Korumali = UpdateSchema.pick({ salePrice: true, commissionRate: true, barcode: true });
+const Kayit = Korumali.extend({ expected: Korumali.strict() }).strict().refine(
+  ({ expected, ...patch }) => Object.keys(patch).length > 0 &&
+    Alanlar.every(k => (k in expected) === (k in patch)),
+  { message: "İlanın değiştirilen alanları için başlangıç değeri eksik." },
+);
+
 export async function PATCH(
   req: NextRequest,
   { params }: { params: Promise<{ id: string }> }
 ) {
-  await ensureRuntimeSchema();
-  const { id } = await params;
-  const data = UpdateSchema.parse(await req.json());
-
-  // Manuel fiyat değişikliğini fiyat geçmişine yaz (yalnızca salePrice gerçekten değişince).
-  let before: { productId: string; salePrice: number } | null = null;
-  if (data.salePrice !== undefined) {
-    before = await prisma.listing.findUnique({
-      where: { id },
-      select: { productId: true, salePrice: true },
+  try {
+    await ensureRuntimeSchema();
+    const { id } = await params;
+    const body = await req.json();
+    const expected = body && typeof body === "object" && "expected" in body
+      ? Kayit.parse(body).expected : undefined;
+    const data = UpdateSchema.parse(body);
+    const result = await prisma.$transaction(async tx => {
+      const before = await tx.listing.findUnique({ where: { id } });
+      if (!before) return null;
+      if (expected) {
+        const alanlar = Alanlar.filter(k => k in expected);
+        if (alanlar.some(k => before[k] !== expected[k] && before[k] !== data[k])) return "conflict";
+        if (alanlar.every(k => before[k] === data[k])) return before;
+      }
+      const updated = await tx.listing.update({ where: { id }, data });
+      if (before.salePrice !== updated.salePrice) {
+        await tx.priceHistory.create({ data: {
+          productId: before.productId, oldPrice: before.salePrice, newPrice: updated.salePrice, changeSource: "manual",
+        } });
+      }
+      return updated;
     });
+    bustProfitInputCaches({ matchKeysChanged: data.barcode !== undefined });
+    if (!result) return NextResponse.json({ error: "İlan artık bulunamıyor." }, { status: 404 });
+    if (result === "conflict") {
+      return NextResponse.json({ error: "İlan değişti. Güncel bilgileri kontrol edip yeniden düzenle." }, { status: 409 });
+    }
+    return NextResponse.json(result);
+  } catch (error) {
+    return jsonError(error, error instanceof SyntaxError ? 400 : 500);
   }
-
-  const updated = await prisma.listing.update({ where: { id }, data });
-
-  if (
-    before &&
-    data.salePrice !== undefined &&
-    Math.abs(before.salePrice - data.salePrice) > 0.001
-  ) {
-    await prisma.priceHistory.create({
-      data: {
-        productId: before.productId,
-        oldPrice: before.salePrice,
-        newPrice: data.salePrice,
-        changeSource: "manual",
-      },
-    });
-  }
-
-  bustProfitInputCaches(); // listing komisyonu/fiyatı kârı etkiler → sipariş önbelleği düşsün
-  return NextResponse.json(updated);
 }
 
 export async function DELETE(
@@ -60,6 +69,6 @@ export async function DELETE(
   await ensureRuntimeSchema();
   const { id } = await params;
   await prisma.listing.delete({ where: { id } });
-  bustProfitInputCaches();
+  bustProfitInputCaches({ matchKeysChanged: true });
   return NextResponse.json({ ok: true });
 }

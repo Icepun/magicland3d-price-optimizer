@@ -110,7 +110,8 @@ export function kameraAbone(anahtar: string, kaynak: KameraKaynagi, abone: Kamer
     const kare = mevcut.sonKare;
     if (kare && Date.now() - mevcut.sonKareAt < SON_KARE_TAZE_MS) {
       queueMicrotask(() => {
-        if (mevcut.aboneler.has(abone)) dagit([abone], (a) => a.onKare(kare));
+        // Katıldığı sırada yeni kare geldiyse görüntüyü eski kareye döndürme.
+        if (mevcut.sonKare === kare && mevcut.aboneler.has(abone)) dagit([abone], (a) => a.onKare(kare));
       });
     }
   }

@@ -1,5 +1,8 @@
 import { toDbDate } from "@core/sqlite-date";
-import { query, execute } from "@/lib/turso";
+import { fiyatGecmisiSql } from "@core/price-history";
+import { takmaAdYaz } from "@core/product-alias";
+import { ayniStokIstegi, stokYazma, type StokKaydi } from "@core/stock-sync";
+import { query, execute, writeBatch } from "@/lib/turso";
 
 export interface ProductRow {
   id: string;
@@ -24,24 +27,39 @@ export async function getProducts(): Promise<ProductRow[]> {
 
 /** Tek ürünün stoğunu atomik olarak değiştir ve veritabanındaki son değeri döndür. */
 export async function adjustProductStock(id: string, delta: number): Promise<number> {
-  const result = await execute<{ stock: number }>(
-    `UPDATE Product
-        SET stock = MAX(0, COALESCE(stock, 0) + ?), updatedAt = ?
-      WHERE id = ?
-      RETURNING stock`,
-    [delta, toDbDate(new Date()), id],
-  );
-  const row = result.rows[0];
-  if (!row) throw new Error("Ürün bulunamadı.");
-  return row.stock;
+  const operationId = "mobil-" + Date.now().toString(36) + "-" + Math.random().toString(36).slice(2);
+  const istek = { stockDelta: delta };
+  const ifadeler = stokYazma(id, operationId, istek);
+  const uygula = () => writeBatch([...ifadeler]);
+  const sonuc = await uygula().catch(async (e: unknown) => {
+    // Eski masaüstüyle uyumluluk. Yalnız tablo kesin olarak yoksa eski atomik yazmayı kullan.
+    if (e instanceof Error && /no such table: (?:main\.)?StockOperation\b/i.test(e.message)) {
+      return null;
+    }
+    // Yanıtı kaybolan işlem aynı kimlikle en fazla bir kez daha denenir.
+    return uygula();
+  });
+  if (sonuc === null) {
+    const { rows } = await execute<{ stock: number }>(
+      `UPDATE Product SET stock = MAX(0, COALESCE(stock, 0) + ?), updatedAt = ? WHERE id = ? RETURNING stock`,
+      [delta, toDbDate(new Date()), id],
+    );
+    if (!rows[0]) throw new Error("Ürün bulunamadı.");
+    return rows[0].stock;
+  }
+  const satir = sonuc[3].rows[0] as unknown as StokKaydi | undefined;
+  if (!satir || !ayniStokIstegi(satir, istek)) throw new Error("Stok değişikliği doğrulanamadı.");
+  return Number(satir.stock);
 }
 
-/** Ürün takma adını güncelle (alias — mobilde düzenlenebilir kısa ad). Boş → null. */
-export async function setProductAlias(id: string, alias: string): Promise<void> {
-  await execute(
-    `UPDATE Product SET alias = ?, updatedAt = ? WHERE id = ?`,
-    [alias.trim() || null, toDbDate(new Date()), id]
-  );
+/** Açılan formun gördüğü adı karşılaştır. Başka cihaz değiştirdiyse o değeri döndür. */
+export async function setProductAlias(id: string, alias: string, expectedAlias: string | null) {
+  const hedef = alias.trim() || null;
+  const [, sonuc] = await writeBatch(takmaAdYaz(id, hedef, expectedAlias));
+  const satir = sonuc.rows[0];
+  if (!satir) throw new Error("Ürün bulunamadı.");
+  const guncel = typeof satir.alias === "string" ? satir.alias || null : null;
+  return { alias: guncel, cakisma: guncel !== hedef };
 }
 
 export interface PriceChange {
@@ -55,11 +73,10 @@ export interface PriceChange {
 
 /** Bir ürünün fiyat değişiklik geçmişi (son 20). */
 export async function getPriceHistory(productId: string): Promise<PriceChange[]> {
-  return query<PriceChange>(
-    `SELECT id, oldPrice, newPrice, changeSource, changedAt, note
-       FROM PriceHistory WHERE productId = ? ORDER BY changedAt DESC LIMIT 20`,
-    [productId]
+  const rows = await query<Omit<PriceChange, "changedAt"> & { changedMs: number }>(
+    fiyatGecmisiSql(false), [productId, 20]
   );
+  return rows.map(({ changedMs, ...row }) => ({ ...row, changedAt: changedMs }));
 }
 
 /** Özet sayımlar (Dashboard kartları için). */

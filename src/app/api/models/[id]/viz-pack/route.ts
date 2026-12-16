@@ -16,7 +16,7 @@ export async function GET(_req: Request, { params }: { params: Promise<{ id: str
     await ensureRuntimeSchema();
     const { id } = await params;
     const pack = await getVizPack(id);
-    return new Response(new Uint8Array(pack.bytes), {
+    return new Response(pack.bytes, {
       headers: {
         "Content-Type": "application/octet-stream",
         "Content-Length": String(pack.bytes.byteLength),

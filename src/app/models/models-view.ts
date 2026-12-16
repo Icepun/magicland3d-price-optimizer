@@ -77,15 +77,28 @@ export interface SearchHit {
  * Eskiden yalnız ürün adına bakılıyordu; 470 parçanın adı arama dışındaydı. Oysa dosya adları
  * çoğu zaman aranan bilgiyi taşıyor ("Dark Lord PS5 19s55dk.gcode").
  */
+const nameCache = new WeakMap<object, { source: string; text: string }>();
+function normalized(key: object, source: string): string {
+  const cached = nameCache.get(key);
+  if (cached?.source === source) return cached.text;
+  const text = foldTr(source);
+  nameCache.set(key, { source, text });
+  return text;
+}
+
 export function searchProduct(product: SearchableProduct, query: string): SearchHit {
-  const q = foldTr(query.trim());
+  return searchByText(product, foldTr(query.trim()));
+}
+
+/** Hazırlanmış sorguyu kullan. Parça etiketi varsa da dosyanın özgün adı aranabilir. */
+export function searchByText(product: SearchableProduct, q: string): SearchHit {
   if (!q) return { matches: true, matchedFileIds: [], nameMatched: false };
-
-  const nameMatched = foldTr(product.name).includes(q);
-  const matchedFileIds = product.files
-    .filter((f) => foldTr(f.label || f.originalName).includes(q))
-    .map((f) => f.id);
-
+  const nameMatched = normalized(product, product.name).includes(q);
+  const matchedFileIds: string[] = [];
+  for (const file of product.files) {
+    const source = file.label ? file.label + "\n" + file.originalName : file.originalName;
+    if (normalized(file, source).includes(q)) matchedFileIds.push(file.id);
+  }
   return { matches: nameMatched || matchedFileIds.length > 0, matchedFileIds, nameMatched };
 }
 

@@ -26,6 +26,7 @@ import {
 import { PressableScale } from "@/components/kit/PressableScale";
 import {
   consumeSpool,
+  MakaraDegisti,
   createSpool,
   deleteSpool,
   getSpools,
@@ -240,7 +241,7 @@ function ConsumeModal({ spool, onClose, onConsume }: { spool: Spool; onClose: ()
   const [grams, setGrams] = useState("");
   const [note, setNote] = useState("");
   const g = Number(grams.replace(",", "."));
-  const valid = g > 0;
+  const valid = Number.isFinite(g) && g > 0 && spool.remainingGrams > 0;
 
   function submit() {
     if (!valid) return;
@@ -257,6 +258,7 @@ function ConsumeModal({ spool, onClose, onConsume }: { spool: Spool; onClose: ()
             Kalan: {Math.round(spool.remainingGrams)}g
           </Txt>
           <Input value={grams} onChangeText={setGrams} numeric placeholder="Kaç gram?" suffix="g" autoFocus />
+          {g > spool.remainingGrams && <Txt v="small" tone="dim">Yalnız makarada kalan miktar düşülecek.</Txt>}
           <Input value={note} onChangeText={setNote} placeholder="Not (isteğe bağlı)" />
           <View style={styles.modalActions}>
             <Button label="İptal" variant="secondary" size="sm" onPress={onClose} style={{ flex: 1 }} />
@@ -319,11 +321,16 @@ function SpoolFormModal({ target, onClose, onDone }: { target: Spool | "new"; on
       spoolCost: cost.trim() ? num(cost) : null,
     };
     try {
-      if (initial) await updateSpool(initial.id, payload);
+      if (initial) await updateSpool(initial.id, payload, initial);
       else await createSpool(payload);
       onDone();
-    } catch {
-      Alert.alert("Hata", "Makara kaydedilemedi (bağlantıyı kontrol et).");
+    } catch (error) {
+      if (error instanceof MakaraDegisti) {
+        onDone();
+        Alert.alert("Makara değişti", "Güncel gramı kontrol edip düzenlemeyi yeniden aç.");
+      } else {
+        Alert.alert("Hata", "Makara kaydedilemedi (bağlantıyı kontrol et).");
+      }
     } finally {
       setBusy(false);
     }

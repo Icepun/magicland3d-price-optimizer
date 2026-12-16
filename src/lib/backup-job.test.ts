@@ -7,7 +7,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-const state = vi.hoisted(() => ({ settings: new Map<string, string>() }));
+const state = vi.hoisted(() => ({ settings: new Map<string, string>(), read: vi.fn() }));
 
 vi.mock("./prisma", () => ({
   prisma: {
@@ -25,7 +25,7 @@ vi.mock("./prisma", () => ({
 }));
 
 vi.mock("./backup-payload", () => ({
-  buildBackupPayload: async () => ({ version: 3, products: [{ id: "p1" }] }),
+  buildFileBackupPayload: state.read,
 }));
 
 const envKeys = [
@@ -43,9 +43,14 @@ beforeEach(() => {
     delete process.env[key];
   }
   state.settings.clear();
+  state.read.mockReset().mockResolvedValue({ version: 3, products: [{ id: "p1" }] });
 });
 
 afterEach(() => {
+  vi.useRealTimers();
+  vi.restoreAllMocks();
+  vi.unstubAllGlobals();
+  vi.unstubAllEnvs();
   for (const key of envKeys) {
     if (originalEnv[key] === undefined) delete process.env[key];
     else process.env[key] = originalEnv[key];
@@ -76,6 +81,119 @@ describe("günlük yedek", () => {
     expect(fs.readdirSync(dir).filter((n) => n.endsWith(".tmp"))).toHaveLength(0);
     expect(state.settings.get("lastBackupAt")).toBe(file.at);
     expect(await getLastBackupAt()).toBeTruthy();
+  });
+
+  it("iki paketten gelen üç istek tek dosya ve tek sorgu dizisi oluşturur", async () => {
+    tempBackupDir();
+    const ilk = await import("./backup-job");
+    vi.resetModules();
+    const tekrar = await import("./backup-job");
+    const sonuc = await Promise.all([ilk.runBackupNow(true), tekrar.runBackupNow(), ilk.runBackupNow()]);
+    expect(state.read).toHaveBeenCalledOnce();
+    expect(new Set(sonuc.map(s => s.name)).size).toBe(1);
+    expect(ilk.listBackups()).toHaveLength(1);
+  });
+
+  it("aynı dakikadaki iki tamamlanmış yedeği ve başka bir işin geçici dosyasını korur", async () => {
+    const dir = tempBackupDir();
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const { runBackupNow, listBackups, backupFileName } = await import("./backup-job");
+    const temp = path.join(dir, "." + backupFileName(new Date()) + ".tmp");
+    fs.writeFileSync(temp, "devam ediyor");
+    const ilk = await runBackupNow();
+    state.read.mockResolvedValueOnce({ products: [{ id: "yeni" }] });
+    const son = await runBackupNow();
+    expect(son.name).not.toBe(ilk.name);
+    expect(listBackups().map(f => f.name)).toEqual([son.name, ilk.name]);
+    expect(fs.readFileSync(temp, "utf8")).toBe("devam ediyor");
+    expect(JSON.parse(fs.readFileSync(path.join(dir, ilk.name), "utf8")).products[0].id).toBe("p1");
+    expect(JSON.parse(fs.readFileSync(path.join(dir, son.name), "utf8")).products[0].id).toBe("yeni");
+  });
+
+  it("buluttaki son yedek tarihi, boş dosya ve kullanıcının kendi JSON dosyası yerel yedek sayılmaz", async () => {
+    const dir = tempBackupDir();
+    state.settings.set("lastBackupAt", new Date().toISOString());
+    fs.writeFileSync(path.join(dir, "yedek-2026-02-01-0300.json"), "");
+    fs.writeFileSync(path.join(dir, "yedek-personal.json"), "özel");
+    process.env.MLHUB_BACKUP_MAX_BYTES = "1";
+    const { listBackups, runBackupNow, getLastBackupAt } = await import("./backup-job");
+    expect(getLastBackupAt()).toBeNull();
+    const file = await runBackupNow();
+    expect(listBackups().map(f => f.name)).toEqual([file.name]);
+    expect(fs.readFileSync(path.join(dir, "yedek-personal.json"), "utf8")).toBe("özel");
+  });
+
+  it.each(["uyku", "kaynak", "geri yükleme"])("%s sırasında eksik içerik yayımlanmaz ve önceki yedek budanmaz", async olay => {
+    const dir = tempBackupDir();
+    const { runBackupNow, listBackups } = await import("./backup-job");
+    const { resetOrdersAfterRestore } = await import("./orders-cache");
+    const ilk = await runBackupNow();
+    const eski = fs.readFileSync(path.join(dir, ilk.name));
+    process.env.MLHUB_BACKUP_MAX_BYTES = "1";
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    state.read.mockResolvedValueOnce({ products: (async function* () {
+      yield [{ id: "a".repeat(140_000) }];
+      if (olay === "uyku") vi.stubGlobal("__MLHUB_POWER_GEN__", 23);
+      if (olay === "kaynak") vi.stubEnv("TURSO_DATABASE_URL", "libsql://deneme.invalid");
+      if (olay === "geri yükleme") resetOrdersAfterRestore();
+      yield [{ id: "b" }];
+    })() });
+    await expect(runBackupNow()).rejects.toThrow("oturum değişti");
+    expect(listBackups().map(f => f.name)).toEqual([ilk.name]);
+    expect(fs.readdirSync(dir)).toEqual([ilk.name]);
+    expect(fs.readFileSync(path.join(dir, ilk.name))).toEqual(eski);
+    expect(state.settings.get("lastBackupAt")).toBe(ilk.at);
+  });
+
+  it.each(["disk dolu", "kısa yazma", "ad değişimi"])("%s hatası son sağlam kopyayı korur ve sonraki işi engellemez", async hata => {
+    const dir = tempBackupDir();
+    const { runBackupNow } = await import("./backup-job");
+    const ilk = await runBackupNow();
+    const onceki = fs.readFileSync(path.join(dir, ilk.name));
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    let duzelt: () => void;
+    if (hata === "ad değişimi") {
+      const rename = vi.spyOn(fs.promises, "rename").mockRejectedValueOnce(Error("EACCES"));
+      duzelt = () => rename.mockRestore();
+    } else {
+      const open = fs.promises.open;
+      const broken = vi.spyOn(fs.promises, "open").mockImplementation(async (...args) => {
+        const file = await open(...args);
+        if (hata === "disk dolu") vi.spyOn(file, "sync").mockRejectedValueOnce(Error("ENOSPC"));
+        else vi.spyOn(file, "writeFile").mockResolvedValueOnce(undefined);
+        return file;
+      });
+      duzelt = () => broken.mockRestore();
+    }
+    await expect(runBackupNow()).rejects.toThrow("kaydedilemedi");
+    expect(fs.readdirSync(dir)).toEqual([ilk.name]);
+    expect(fs.readFileSync(path.join(dir, ilk.name))).toEqual(onceki);
+    expect(state.settings.get("lastBackupAt")).toBe(ilk.at);
+    duzelt();
+    expect((await runBackupNow()).size).toBeGreaterThan(0);
+  });
+
+  it("liste, en son tarih ve boyut için aynı dizin okumasını kullanır", async () => {
+    tempBackupDir();
+    const { runBackupNow } = await import("./backup-job");
+    const file = await runBackupNow();
+    const { GET } = await import("../app/api/backups/route");
+    const read = vi.spyOn(fs, "readdirSync");
+    const data = await (await GET()).json();
+    expect(read).toHaveBeenCalledOnce();
+    expect(data.lastBackupAt).toBe(data.backups[0].at);
+    expect(data.totalBytes).toBe(file.size);
+    expect(data.maxBytes).toBe(500 * 1024 * 1024);
+    expect(data.keep).toBe(30);
+  });
+
+  it("okunamayan klasörü boş liste diye sunmaz", async () => {
+    const dir = tempBackupDir();
+    const yol = path.join(dir, "gecersiz");
+    fs.writeFileSync(yol, "dosya");
+    process.env.MLHUB_BACKUP_DIR = yol;
+    const { GET } = await import("../app/api/backups/route");
+    expect((await GET()).status).toBe(500);
   });
 
   it("yalnız son 30 yedeği tutar", async () => {

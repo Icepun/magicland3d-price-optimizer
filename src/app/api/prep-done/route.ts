@@ -1,5 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
-import { prisma } from "@/lib/prisma";
+import { remotePrisma } from "@/lib/prisma";
+import { z } from "zod";
+import { PREP_READ_SQL, prepReadSince, prepStatements } from "@/core/prep-writer";
 import { ensureRuntimeSchema } from "@/lib/runtime-schema";
 
 /**
@@ -11,34 +13,31 @@ import { ensureRuntimeSchema } from "@/lib/runtime-schema";
  */
 export async function GET() {
   await ensureRuntimeSchema();
-  const rows = await prisma.prepDone.findMany({ select: { key: true } });
+  const rows = await remotePrisma.$queryRawUnsafe<{ key: string }[]>(PREP_READ_SQL, prepReadSince());
   return NextResponse.json(
     { keys: rows.map((r) => r.key) },
     { headers: { "Cache-Control": "no-store" } }
   );
 }
 
-export async function POST(req: NextRequest) {
-  await ensureRuntimeSchema();
-  const body = (await req.json()) as { key?: unknown; done?: unknown };
-  const key = typeof body.key === "string" ? body.key.trim() : "";
-  if (!key) return NextResponse.json({ error: "key gerekli" }, { status: 400 });
+const Keys = z.array(z.string().startsWith("v2:").min(4).max(4096)).min(1).max(25_000);
 
-  if (body.done === false) {
-    await prisma.prepDone.deleteMany({ where: { key } });
-  } else {
-    await prisma.prepDone.upsert({
-      where: { key },
-      create: { key },
-      update: { doneAt: new Date() },
-    });
-  }
+async function write(keys: string[], done: boolean) {
+  await ensureRuntimeSchema();
+  const queries = prepStatements(keys, done).map(({ sql, args }) => remotePrisma.$executeRawUnsafe(sql, ...args));
+  if (queries.length === 1) await queries[0];
+  else await remotePrisma.$transaction(queries);
   return NextResponse.json({ ok: true });
 }
 
-/** Paketleme bitti → listeyi sıfırla. */
-export async function DELETE() {
-  await ensureRuntimeSchema();
-  await prisma.prepDone.deleteMany({});
-  return NextResponse.json({ ok: true });
+export async function POST(req: NextRequest) {
+  const body = z.object({ keys: Keys, done: z.boolean() }).safeParse(await req.json().catch(() => null));
+  if (!body.success) return NextResponse.json({ error: "İşaret bilgisi geçersiz." }, { status: 400 });
+  return write(body.data.keys, body.data.done);
+}
+
+export async function DELETE(req: NextRequest) {
+  const body = z.object({ keys: Keys }).safeParse(await req.json().catch(() => null));
+  if (!body.success) return NextResponse.json({ error: "Temizlenecek işaretler gerekli." }, { status: 400 });
+  return write(body.data.keys, false);
 }

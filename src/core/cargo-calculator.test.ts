@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { findCargoRule } from "./cargo-calculator";
+import { simulatePrice } from "./pricing-engine";
 import type { CargoRuleInput } from "./types";
 
 function rule(overrides: Partial<CargoRuleInput>): CargoRuleInput {
@@ -45,4 +46,13 @@ describe("findCargoRule", () => {
 
     expect(findCargoRule(rules, 200, "İç Mekan Dekorasyonu", 1)?.id).toBe("category");
   });
+});
+
+it("çok adetli satışta fiyat aralığını sipariş tutarından seçer", () => {
+  const toplu = rule({ minPrice: 100, maxPrice: 120, cargoCost: 40 });
+  const r = simulatePrice({
+    salePrice: 20, minOrderQty: 6, productCost: 1, packagingCost: 0, categoryName: "",
+    desi: 1, commissionRules: [], cargoRules: [toplu], expenseRules: [],
+  });
+  expect(r.cargoCost).toBe(40);
 });

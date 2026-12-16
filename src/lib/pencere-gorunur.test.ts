@@ -42,6 +42,16 @@ beforeEach(() => {
 afterEach(() => vi.unstubAllGlobals());
 
 describe("pencere görünür mü", () => {
+  it("geç dönen açılış sorgusu tepsiye alınan pencereyi görünür saymaz", async () => {
+    const { kopru, gonder } = sahteKopru(true);
+    const m = await yukle(kopru);
+    const birak = m.gizlilikAbone(vi.fn());
+    gonder(false);
+    await Promise.resolve();
+    expect(m.pencereGizliMi()).toBe(true);
+    birak();
+  });
+
   it("köprü yokken (tarayıcı) yalnız document.hidden'a bakar", async () => {
     const m = await yukle();
     expect(m.pencereSinyaliVar()).toBe(false);
@@ -86,6 +96,41 @@ describe("pencere görünür mü", () => {
     const m = await yukle(kopru);
     await new Promise((r) => setTimeout(r, 0));
     expect(m.pencereGizliMi()).toBe(false);
+  });
+
+  it("yüzlerce kart aynı belge dinleyicisini kullanır, son abonelikle birlikte bırakır", async () => {
+    const m = await yukle();
+    const bildirim = vi.fn();
+    const birak = Array.from({ length: 250 }, () => m.gizlilikAbone(bildirim));
+    expect(sahteBelge.dinleyiciler.size).toBe(1);
+    sahteBelge.gizlilikDegisti();
+    expect(bildirim).toHaveBeenCalledTimes(250);
+    for (const b of birak.slice(1)) { b(); b(); }
+    expect(sahteBelge.dinleyiciler.size).toBe(1);
+    sahteBelge.gizlilikDegisti();
+    expect(bildirim).toHaveBeenCalledTimes(251);
+    birak[0]();
+    expect(sahteBelge.dinleyiciler.size).toBe(0);
+  });
+
+  it("tepsi ve sekme görünürlüğünün ikisi de dönmeden efektleri sürdürmez", async () => {
+    const { kopru, gonder } = sahteKopru(true);
+    const m = await yukle(kopru);
+    const kok = { toggleAttribute: vi.fn(), removeAttribute: vi.fn() };
+    vi.stubGlobal("document", Object.assign(Object.create(sahteBelge), { documentElement: kok }));
+    const birak = m.pencereHareketiniIzle();
+    expect(kok.toggleAttribute).toHaveBeenLastCalledWith("data-hub-gizli", false);
+    gonder(false);
+    expect(kok.toggleAttribute).toHaveBeenLastCalledWith("data-hub-gizli", true);
+    sahteBelge.hidden = true;
+    gonder(true);
+    expect(kok.toggleAttribute).toHaveBeenLastCalledWith("data-hub-gizli", true);
+    sahteBelge.hidden = false;
+    sahteBelge.gizlilikDegisti();
+    expect(kok.toggleAttribute).toHaveBeenLastCalledWith("data-hub-gizli", false);
+    birak();
+    expect(kok.removeAttribute).toHaveBeenCalledWith("data-hub-gizli");
+    expect(sahteBelge.dinleyiciler.size).toBe(0);
   });
 
   it("tarayıcının kendi gizlilik olayı da abonelere ulaşır", async () => {

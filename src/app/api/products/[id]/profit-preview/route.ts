@@ -1,26 +1,9 @@
 import { NextRequest, NextResponse } from "next/server";
-import { vatRateOf } from "@/core/vat";
-import { prisma } from "@/lib/prisma";
-import { simulatePrice } from "@/core/pricing-engine";
-import { platformMinOrderQty, shopifyCargoOverride } from "@/core/platform-rules";
-import { withProductCommissionRule, resolveListingCommissionOverride } from "@/core/product-commission";
-import { filterCargoRulesByPlatform, filterRulesByPlatform } from "@/core/cargo-calculator";
-import { packagingScopeInput, resolveProductCost } from "@/core/product-cost";
-import { ekFilamentleriYaz } from "@/core/filament-karisimi";
-import { filamentFiyatlariOku } from "@/lib/filament-fiyatlari";
+import { computeProfitPreview } from "@/core/client-pricing";
 import { ensureRuntimeSchema } from "@/lib/runtime-schema";
+import { urunFiyatGirdileri } from "@/lib/urun-fiyat-girdileri";
 import { z } from "zod";
 
-/**
- * KAYDETMEDEN kâr önizlemesi.
- *
- * Ürün detay sayfası, maliyet formundaki KAYDEDİLMEMİŞ değerleri buraya POST eder;
- * sunucu aynı hesaplama koduyla (resolveProductCost + simulatePrice) her platform
- * için anlık kârı döner. DB'ye HİÇBİR ŞEY yazmaz.
- *
- * Böylece kullanıcı maliyet inputlarını değiştirdikçe sağ taraftaki platform
- * kartları real-time güncellenir; kaydetmeden çıkarsa hiçbir şey kalıcı olmaz.
- */
 const PreviewSchema = z.object({
   filamentTypeId: z.string().nullable().optional(),
   filamentWeight: z.number().min(0).nullable().optional(),
@@ -44,106 +27,24 @@ export async function POST(
 ) {
   await ensureRuntimeSchema();
   const { id } = await params;
-  const cost = PreviewSchema.parse(await req.json());
-
-  const product = await prisma.product.findUnique({
-    where: { id },
-    include: { listings: { where: { isActive: true }, orderBy: { platform: "asc" } } },
-  });
-  if (!product) {
-    return NextResponse.json({ error: "Not found" }, { status: 404 });
-  }
-
-  const [commissionRules, cargoRules, expenseRules, settings] = await Promise.all([
-    prisma.commissionRule.findMany({ where: { isActive: true } }),
-    prisma.cargoRule.findMany({ where: { isActive: true } }),
-    prisma.expenseRule.findMany({ where: { isActive: true } }),
-    prisma.appSetting.findMany(),
-  ]);
-
-  const settingsMap = Object.fromEntries(settings.map((s) => [s.key, s.value]));
-  const vatRate = vatRateOf(settingsMap);
-
-  // Filament gram fiyatları — ana filament ve ekler aynı haritadan.
-  const filamentFiyatlari = await filamentFiyatlariOku();
-  const filamentCostPerGram = (cost.filamentTypeId ? filamentFiyatlari.get(cost.filamentTypeId) : undefined) ?? 0;
-
-  // Kaydedilmemiş değerlerden maliyeti çöz
-  const resolved = resolveProductCost(
-    {
-      costMode: "detailed",
-      manualCost: null,
-      totalCost: null,
+  const parsed = PreviewSchema.safeParse(await req.json().catch(() => null));
+  if (!parsed.success) return NextResponse.json({ error: "Maliyet bilgileri geçersiz." }, { status: 400 });
+  const cost = parsed.data;
+  const data = await urunFiyatGirdileri(id);
+  if (!data.input) return NextResponse.json({ error: data.error }, { status: data.status });
+  return NextResponse.json(computeProfitPreview({
+    ...data.input,
+    filaments: Array.from(data.filamentFiyatlari, ([id, costPerGram]) => ({ id, costPerGram })),
+    cost: {
+      filamentTypeId: cost.filamentTypeId ?? "",
       filamentWeight: cost.filamentWeight ?? 0,
-      ekFilamentlerJson: ekFilamentleriYaz(cost.ekFilamentler ?? []),
+      ekFilamentler: cost.ekFilamentler,
       printTimeHours: cost.printTimeHours ?? 0,
       wasteRate: cost.wasteRate ?? 0,
-      packagingOptionId: cost.packagingOptionId ?? null,
-      nylonLevel: cost.nylonLevel ?? null,
-      tapeUsed: cost.tapeUsed ?? null,
+      packagingOptionId: cost.packagingOptionId ?? "",
+      nylonLevel: cost.nylonLevel ?? "",
+      tapeUsed: cost.tapeUsed ?? false,
+      desi: cost.desi === undefined ? data.input.product.desi : cost.desi,
     },
-    settingsMap,
-    filamentCostPerGram,
-    filamentFiyatlari
-  );
-
-  const productCost = resolved?.productionCost ?? 0;
-  const packagingCost = resolved?.packagingCost ?? 0;
-  const hasCost = resolved?.productionCostKnown ?? false;
-
-  const productRules = withProductCommissionRule(
-    product,
-    commissionRules as Parameters<typeof simulatePrice>[0]["commissionRules"]
-  );
-
-  const platforms = product.listings.map((listing) => {
-    if (!hasCost) {
-      return {
-        platform: listing.platform,
-        listingId: listing.id,
-        salePrice: listing.salePrice,
-        result: null,
-      };
-    }
-
-    const result = simulatePrice({
-      salePrice: listing.salePrice,
-      productCost,
-      packagingCost,
-      ...packagingScopeInput(resolved),
-      categoryName: product.categoryName,
-      desi: cost.desi ?? product.desi ?? 1,
-      commissionRules: productRules,
-      cargoRules: filterCargoRulesByPlatform(
-        cargoRules as Parameters<typeof simulatePrice>[0]["cargoRules"],
-        listing.platform
-      ),
-      expenseRules: filterRulesByPlatform(
-        expenseRules as Parameters<typeof simulatePrice>[0]["expenseRules"],
-        listing.platform
-      ),
-      vatRate,
-      ...resolveListingCommissionOverride(listing, settingsMap),
-      // Platform kuralları TEK kaynaktan (core/platform-rules).
-      cargoCostOverride:
-        listing.cargoCost ?? shopifyCargoOverride(listing.platform, listing.salePrice),
-      minOrderQty: platformMinOrderQty(listing.platform, listing.salePrice),
-      vatableProductCost: resolved?.filamentCost ?? 0,
-    });
-
-    return {
-      platform: listing.platform,
-      listingId: listing.id,
-      salePrice: listing.salePrice,
-      result,
-    };
-  });
-
-  return NextResponse.json({
-    productionCost: productCost,
-    packagingCost,
-    totalCost: resolved?.totalCost ?? 0,
-    hasCost,
-    platforms,
-  });
+  }));
 }

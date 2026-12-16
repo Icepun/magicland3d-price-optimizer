@@ -84,6 +84,13 @@ afterEach(() => {
 });
 
 describe("duraklat/devam/iptal — komut ÖNCESİ durum doğrulama sayılmaz", () => {
+  it("telefondaki önceki baskının iptalini aynı adlı yeni baskıya iletmez", async () => {
+    fake.state = "printing";
+    const param = "job-v1:" + JSON.stringify([JSON.stringify(["x.gcode", 1000]), "x.gcode"]);
+    await expect(moonrakerControl("10.0.0.1", 7125, "cancel", param)).rejects.toThrow("Baskı değişti");
+    expect(calls.some(c => c.includes("/printer/print/cancel"))).toBe(false);
+  });
+
   it("boştaki yazıcıda 'iptal' SAHTE BAŞARI dönmez", async () => {
     fake.state = "standby";
     fake.controlStatus = 400;
@@ -100,6 +107,24 @@ describe("duraklat/devam/iptal — komut ÖNCESİ durum doğrulama sayılmaz", (
   it("basan yazıcıda 'devam' reddedilir", async () => {
     fake.state = "printing";
     await expect(moonrakerControl("10.0.0.1", 7125, "resume")).rejects.toThrow(/duraklatılmış bir baskı yok/i);
+  });
+
+  it.each([true, false])("yanıt kaybolduğunda tekrar göndermeden kontrol eder, bağlantı %s", async online => {
+    fake.state = "printing";
+    let post = 0;
+    vi.stubGlobal("fetch", vi.fn(async (url: string) => {
+      if (String(url).includes("/printer/print/pause")) {
+        post++;
+        fake.state = "paused";
+        throw new Error("yanıt kayboldu");
+      }
+      if (post && !online) throw new Error("çevrimdışı");
+      return jsonRes(statusPayload());
+    }));
+    const sonuc = moonrakerControl("10.0.0.1", 7125, "pause");
+    if (online) await expect(sonuc).resolves.toMatchObject({ verified: true });
+    else await expect(sonuc).rejects.toThrow("sonucu doğrulanamadı");
+    expect(post).toBe(1);
   });
 
   it("basan yazıcıda 'duraklat' gerçek geçişle doğrulanır", async () => {

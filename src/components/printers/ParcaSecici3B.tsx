@@ -7,7 +7,7 @@
  * Seçim GPU'dan: görünen neyse o seçilir (bkz. lib/gcode-viz/parca-sahne).
  */
 import { useEffect, useMemo, useRef, useState } from "react";
-import { pencereGizliMi } from "@/lib/pencere-gorunur";
+import { gorunurKareler } from "@/lib/gcode-viz/gorunur-kareler";
 import * as THREE from "three";
 import type { ParsedGcode } from "@/lib/gcode-viz/viz-pack";
 import { buildParcaSahnesi, parcaCapalari, type ParcaSahnesi } from "@/lib/gcode-viz/parca-sahne";
@@ -20,7 +20,7 @@ export interface ParcaSecici3BProps {
   parcalar: MappedPart[];
   /** İptal edilmiş parçaların ham adları. */
   iptaller: string[];
-  secili: string | null;
+  secili: string[] | null;
   /** Şu an basılan parçanın ham adı. */
   basilan: string | null;
   /** Listeden gelen vurgu (parça düğmesinin üstüne gelindi). */
@@ -196,14 +196,9 @@ export function ParcaSecici3B({
     tuval.addEventListener("webglcontextlost", kayboldu);
 
     const v = new THREE.Vector3();
-    let raf = 0;
-    let sonT = performance.now();
     let ilk = true;
-    const dongu = (t: number) => {
-      raf = requestAnimationFrame(dongu);
-      if (pencereGizliMi()) { sonT = t; return; }
-      const dt = Math.min(0.1, (t - sonT) / 1000);
-      sonT = t;
+    const dongu = (t: number, saniye: number) => {
+      const dt = Math.min(0.1, saniye);
 
       if (giriste) {
         const u = Math.min(1, (t - girisBas) / girisSure);
@@ -256,10 +251,10 @@ export function ParcaSecici3B({
         geriRef.current.onHazir?.();
       }
     };
-    raf = requestAnimationFrame(dongu);
+    const durdur = gorunurKareler(dongu);
 
     return () => {
-      cancelAnimationFrame(raf);
+      durdur();
       ro.disconnect();
       tuval.removeEventListener("pointerdown", asagi);
       tuval.removeEventListener("pointermove", hareket);
@@ -288,12 +283,12 @@ export function ParcaSecici3B({
       const p = kdenParca[k];
       if (!p) continue;
       sahne.setDurum(k, {
-        secili: p.name === secili,
+        secili: !!secili?.includes(p.name),
         uzerinde: p.name === uzerinde || p.name === disVurgu,
         iptal: iptaller.includes(p.name),
       });
     }
-    sahne.setSoluk(secili ? 0.3 : 0);
+    sahne.setSoluk(secili?.length ? 0.3 : 0);
   }, [kdenParca, secili, uzerinde, disVurgu, iptaller]);
 
   useEffect(() => { sahneRef.current?.setIlerleme(ilerleme); }, [ilerleme, kdenParca]);
@@ -314,7 +309,7 @@ export function ParcaSecici3B({
         {kdenParca.map((p, k) => {
           if (!p) return null;
           const iptal = iptaller.includes(p.name);
-          const sec = p.name === secili;
+          const sec = secili?.includes(p.name);
           const ust = !sec && (p.name === uzerinde || p.name === disVurgu);
           return (
             <div

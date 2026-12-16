@@ -26,7 +26,9 @@ import {
 } from "@/components/kit";
 import { getFilamentTypes, type FilamentType } from "@/lib/db/cost-save";
 import { getSikKomisyonlar } from "@/lib/db/hizli-hesap";
-import { getRules, getSettingsMap } from "@/lib/db/rules";
+import { getRules, getSettingsMap, kurallarReklamBilinmiyor } from "@/lib/db/rules";
+import { targetPriceFloor } from "@core/platform-rules";
+import { ilanGiderSatirlari } from "@core/ilan-dokumu";
 import { formatCurrency, formatPercent } from "@/lib/format";
 import { BOS_FORM, formdanGirdi, hizliHesapBaglami, sayiMetni, type HizliForm } from "@/lib/hizli-hesap";
 import { formuOku, formuYaz } from "@/lib/hizli-hesap-kayit";
@@ -56,7 +58,7 @@ const DILIM: Record<"maliyet" | "komisyon" | "kargo" | "gider" | "kdv" | "kar", 
   maliyet: { ad: "Ürün + paketleme", renk: color.accent },
   komisyon: { ad: "Komisyon", renk: "#D77CF0" },
   kargo: { ad: "Kargo", renk: color.info },
-  gider: { ad: "Hizmet bedeli", renk: "#4FC3C8" },
+  gider: { ad: "Giderler", renk: "#4FC3C8" },
   kdv: { ad: "KDV (net)", renk: color.textFaint },
   kar: { ad: "Net kâr", renk: color.good },
 };
@@ -77,11 +79,12 @@ function baglamiBirlestir([f, a, k]: [
   UseQueryResult<Record<string, string>>,
   UseQueryResult<Rules>,
 ]) {
+  const reklamHata = kurallarReklamBilinmiyor(k.data);
   return {
-    baglam: f.data && a.data && k.data ? hizliHesapBaglami(f.data, a.data, k.data) : null,
+    baglam: f.data && a.data && k.data && !reklamHata ? hizliHesapBaglami(f.data, a.data, k.data) : null,
     filamentler: f.data,
     ayarlar: a.data,
-    hata: f.error ?? a.error ?? k.error,
+    hata: f.error ?? a.error ?? k.error ?? (reklamHata ? new Error("Reklam payı okunamadı.") : null),
     yenileniyor: f.isFetching || a.isFetching || k.isFetching,
     yenile: () => {
       void f.refetch();
@@ -128,7 +131,7 @@ export default function HizliHesapEkrani() {
   // Shopify'da sepet minimumunun üstündeki fiyatın hedefi de üstünde aranır (ürün ekranıyla aynı kural).
   const hedefAnahtari = JSON.stringify({
     ...girdi,
-    fiyat: girdi.platform === "shopify" && (girdi.fiyat ?? 0) >= 150 ? girdi.fiyat : null,
+    fiyat: targetPriceFloor(girdi.platform, girdi.fiyat) ?? null,
   });
 
   const sonuc = kar?.sonuc ?? null;
@@ -326,16 +329,9 @@ export default function HizliHesapEkrani() {
                 <Satir renk={DILIM.maliyet.renk} ad="Ürün + paketleme" tutar={sonuc.productCost + sonuc.packagingCost} />
                 <Satir renk={DILIM.komisyon.renk} ad={`Komisyon${komisyonEtiketi}`} tutar={sonuc.commissionCost} />
                 <Satir renk={DILIM.kargo.renk} ad="Kargo" tutar={sonuc.cargoCost} />
-                {sonuc.appliedExpenseRules
-                  .filter((x) => x.amount !== 0)
-                  .map((x) => (
-                    <Satir
-                      key={x.id}
-                      renk={DILIM.gider.renk}
-                      ad={x.name}
-                      tutar={x.type === "percentage" ? x.amount * sonuc.minOrderQty : x.amount}
-                    />
-                  ))}
+                {ilanGiderSatirlari(form.platform, sonuc).map((x) => (
+                  <Satir key={x.key} renk={DILIM.gider.renk} ad={x.ad} tutar={x.tutar} />
+                ))}
                 {sonuc.adCost > 0 ? <Satir renk={DILIM.gider.renk} ad="Reklam payı" tutar={sonuc.adCost} /> : null}
                 <Satir
                   renk={DILIM.kdv.renk}
@@ -361,7 +357,7 @@ export default function HizliHesapEkrani() {
               {!maliyetBiliniyor ? <Uyari>Filament seç ve gramajı gir.</Uyari> : null}
               {maliyetBiliniyor && kar.desiVarsayildi ? <Uyari>Desi girilmedi — 1 desi sayıldı.</Uyari> : null}
               {kar.kargoFiyatiYok ? <Uyari kirmizi>Bu desiye uyan kargo fiyatı yok — kargo ₺0 sayıldı.</Uyari> : null}
-              {form.platform !== "shopify" && girdi.komisyonPct == null && maliyetBiliniyor ? (
+              {form.platform !== "shopify" && girdi.komisyonPct == null && !sonuc?.appliedCommissionRule && maliyetBiliniyor ? (
                 <Uyari>Komisyonu gir — boşken komisyon kesilmez.</Uyari>
               ) : null}
             </View>
@@ -455,7 +451,7 @@ function HedefFiyatlar({
               strong
               onPress={
                 h.fiyat != null
-                  ? () => setForm((f) => ({ ...f, fiyat: (Math.ceil((h.fiyat ?? 0) * 100) / 100).toFixed(2).replace(".", ",") }))
+                  ? () => setForm((f) => ({ ...f, fiyat: (h.fiyat ?? 0).toFixed(2).replace(".", ",") }))
                   : undefined
               }
               style={[styles.hedef, h.fiyat == null ? { opacity: 0.4 } : null]}

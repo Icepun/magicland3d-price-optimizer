@@ -230,3 +230,18 @@ export function aylaraGore<T extends GiderSatiri>(giderler: T[]): AyGrubu<T>[] {
       };
     });
 }
+
+/**
+ * Henüz gerçekleşmeyen ödemeler ay toplamlarına katılmaz. Yanlış tarihli kaydı da
+ * düzenleyebilmek için dönem listesinden ayrı, en yakın tarih başta gösterilir.
+ */
+export function ileriTarihliGiderler<T extends GiderSatiri>(giderler: T[], simdi: number): AyGrubu<T>[] {
+  const ileri = giderler.filter(g => zamani(g) > simdi);
+  if (!ileri.length) return [];
+  return [{
+    key: "ileri",
+    label: "İleri tarihli",
+    toplam: ileri.reduce((t, g) => t + Math.round(g.amount * 100), 0) / 100,
+    giderler: ileri.sort((a, b) => zamani(a) - zamani(b)),
+  }];
+}

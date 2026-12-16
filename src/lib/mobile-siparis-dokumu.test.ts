@@ -21,12 +21,13 @@ vi.mock("@/lib/api/orders", () => ({
 type Dokum = {
   komisyon: number; komisyonKaynagi: string; komisyonOranlari: number[]; komisyonTahmini: number;
   urunVePaketleme: number; kargo: number; kargoEtiketi: string | null; kargoDesi: number | null; kargoDesiElle: boolean;
+  kismiIadeKargo?: number | null;
   iade: { outboundCargo: number; loss: number } | null;
 };
 type KarModulu = {
   getProductMap: (p: unknown[]) => unknown;
   computeOrderProfit: (o: unknown, pm: unknown, r: unknown, s: Record<string, string>) => {
-    profit: number | null; returnLoss: number | null; dokum: Dokum | null;
+    profit: number | null; returnLoss: number | null; dokum: Dokum | null; cargoContext?: string; actualFees?: number;
   };
 };
 
@@ -140,5 +141,21 @@ describe("telefon sipariş dökümü", () => {
     expect(r.dokum!.iade).not.toBeNull();
     expect(r.dokum!.iade!.outboundCargo).toBeGreaterThan(0);
     expect(r.returnLoss).toBeCloseTo(r.dokum!.iade!.loss, 6);
+  });
+});
+
+it("kısmi iadeyi ayrı satırda gösterir ve gidiş kutusunu finans kaydına verir", async () => {
+  const order = siparis({ items: [{ ...siparis().items[0], iadeAdet: 2 }], kargo: { baremTutari: 900 } });
+  const rules = {
+    ...kurallar, financialByExternalId: new Map([["ty-1", {
+      actualCommission: 30, settlementRevenue: 300, actualCargo: 120, actualReturnCargo: 60,
+    }]]),
+  };
+  const r = await hesapla(order, rules);
+  expect(r.dokum).toMatchObject({ kargo: 120, kismiIadeKargo: 60, kargoDesi: 3 });
+  expect(r.returnLoss).toBeNull();
+  expect(r.actualFees).toBe(180);
+  expect(JSON.parse(r.cargoContext!)).toEqual({
+    baremTutari: 900, iadeKutusu: { adet: 2, desi: 2, bilinmeyenAdet: 0 },
   });
 });

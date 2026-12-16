@@ -1,11 +1,11 @@
 import { NextResponse } from "next/server";
-import { prisma } from "@/lib/prisma";
+import { remotePrisma } from "@/lib/prisma";
 import { jsonError } from "@/lib/api-error";
 
 /** R2 gizli anahtarları kayıtlı mı? Değerleri DEĞİL, yalnız var/yok bilgisini döner. */
 export async function GET() {
   try {
-    const satirlar = await prisma.appSetting.findMany({
+    const satirlar = await remotePrisma.appSetting.findMany({
       where: { key: { in: ["r2AccessKeyId", "r2SecretKey"] } },
       select: { key: true, value: true },
     });

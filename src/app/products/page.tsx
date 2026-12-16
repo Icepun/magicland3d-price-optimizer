@@ -25,13 +25,16 @@ import { Label } from "@/components/ui/label";
 import { formatCurrency, formatPercent } from "@/lib/utils";
 import { Plus, Minus, Search, Trash2, Package, Link2, Loader2, AlertTriangle, EyeOff, Eye, RefreshCw, ChevronRight, Layers, Tag, Hammer, Printer, ArrowUp, ArrowDown, ChevronsUpDown, TrendingUp, SlidersHorizontal, X, ShoppingBag, TrendingDown, Coins, Ruler, PackageX, CheckCircle2, ArrowRight } from "lucide-react";
 import { Adet } from "@/components/reports/rapor-ortak";
-import { PLATFORM_RENGI } from "@/components/reports/rapor-platformlar";
+import { PLATFORM_RENGI } from "@/lib/platform-renkleri";
 import { cn } from "@/lib/utils";
 import { StockInput } from "@/components/products/StockInput";
 import { loadListState, LIST_STATE_EVENT, type ListState, saveListState, scrollContainer } from "@/lib/list-state";
 import { useStockWriter } from "@/lib/use-stock-writer";
+import { stokGeriAlmaBildirimleri } from "@/lib/stock-writer";
 import { useFreshStocks } from "@/lib/use-fresh-stocks";
-import { listeCekiminiDurdur, listeZamani, urunListesiGetir, urunListesiniYamala } from "@/lib/products-cache";
+import { kaldirilanlariGeriKoy, listeCekiminiDurdur, listeZamani, topluDuzenlemeSonrasi, urunAlaniniDegistir, urunListesiGetir, urunListesiniYamala } from "@/lib/products-cache";
+import { useProductAlias } from "@/lib/use-product-alias";
+import { topluDuzenlemeIstegi } from "@/lib/bulk-update-helpers";
 import { thumbUrl } from "@/lib/image";
 import { ProductPrintModal } from "@/components/products/ProductPrintModal";
 import { MatchListingModal } from "@/components/products/MatchListingModal";
@@ -70,23 +73,7 @@ import {
   type ValueRange,
 } from "./product-list-logic";
 
-/**
- * Türkçe-duyarlı arama normalleştirme: küçük harfe indir + diakritikleri sadeleştir
- * ("Kırmızı" → "kirmizi", "ŞıK" → "sik"). Kullanıcı aksansız/eksik yazsa da bulur.
- */
-function normalizeSearch(s: string): string {
-  return s
-    .toLocaleLowerCase("tr-TR")
-    .replace(/ı/g, "i")
-    .replace(/ş/g, "s")
-    .replace(/ğ/g, "g")
-    .replace(/ü/g, "u")
-    .replace(/ö/g, "o")
-    .replace(/ç/g, "c")
-    .replace(/â/g, "a")
-    .replace(/î/g, "i")
-    .replace(/û/g, "u");
-}
+import { byAverageMargin, searchCatalog } from "./catalog-search";
 
 /**
  * Türkçe alfabetik sıralama (ç, ğ, ı, ö, ş, ü doğru yerde — sona atılmaz).
@@ -182,20 +169,6 @@ interface Product {
   variantGroup?: { id: string; name: string; variantCount?: number } | null;
 }
 
-/** Platform renkleri — Raporlar ve Panel ile aynı palet (`PLATFORM_RENGI`). */
-const PLATFORM_COLOR: Record<PlatformKey, string> = {
-  shopify: PLATFORM_RENGI.shopify,
-  trendyol: PLATFORM_RENGI.trendyol,
-  hepsiburada: PLATFORM_RENGI.hepsiburada,
-  n11: PLATFORM_RENGI.n11,
-};
-const PLATFORM_SOFT: Record<PlatformKey, string> = {
-  shopify: `${PLATFORM_RENGI.shopify}24`,
-  trendyol: `${PLATFORM_RENGI.trendyol}24`,
-  hepsiburada: `${PLATFORM_RENGI.hepsiburada}24`,
-  n11: `${PLATFORM_RENGI.n11}24`,
-};
-
 /** Başlık düğmeleri — Panel/Raporlar ile aynı dil. */
 const ANA_DUGME =
   "h-9 rounded-xl border-0 bg-gradient-to-br from-[#8B6CFF] to-[#5B8CFF] px-3.5 text-sm text-white shadow-[0_10px_24px_-12px_rgba(122,126,255,0.95)] transition hover:-translate-y-px hover:brightness-110 active:scale-[0.97] motion-reduce:hover:translate-y-0";
@@ -231,7 +204,7 @@ function ProfitSourceBadge({ platform }: { platform: PlatformKey }) {
   return (
     <span
       className="mt-0.5 inline-flex items-center rounded-full px-1.5 py-px text-[9px] font-semibold leading-[1.4] tracking-tight"
-      style={{ color: PLATFORM_COLOR[platform], backgroundColor: PLATFORM_SOFT[platform] }}
+      style={{ color: PLATFORM_RENGI[platform], backgroundColor: `${PLATFORM_RENGI[platform]}24` }}
       title={`${PLATFORM_LABEL[platform]} fiyatına göre`}
     >
       {PLATFORM_LABEL[platform]}
@@ -310,7 +283,7 @@ const AddProductSchema = z.object({
   categoryName: z.string().min(1, "Kategori zorunlu"),
   currentSalePrice: z.coerce.number().positive("Pozitif olmali"),
   stock: z.coerce.number().int().min(0).default(0),
-  desi: z.coerce.number().positive().optional().or(z.literal("")),
+  desi: z.literal("").or(z.coerce.number().min(0)).optional(),
   productCost: z.coerce.number().min(0).optional().or(z.literal("")),
   packagingCost: z.coerce.number().min(0).optional().or(z.literal("")),
 });
@@ -324,9 +297,9 @@ type SortKey = "profitPerHour" | "profitPerGram";
 
 
 function ProductImage({ src, name }: { src: string | null; name: string }) {
-  const [errored, setErrored] = useState(false);
+  const [failed, setFailed] = useState<string | null>(null);
 
-  if (!src || errored) {
+  if (!src || failed === src) {
     return (
       <div className="w-10 h-10 rounded-lg bg-white/[0.04] ring-1 ring-white/[0.08] flex items-center justify-center flex-shrink-0">
         <Package className="h-5 w-5 text-muted-foreground" />
@@ -339,12 +312,13 @@ function ProductImage({ src, name }: { src: string | null; name: string }) {
       {/* Pazaryeri CDN alan adları kullanıcıya göre değişir; URL zaten küçük thumbnail'e çevriliyor. */}
       {/* eslint-disable-next-line @next/next/no-img-element */}
       <img
+        key={src}
         src={thumbUrl(src, 100) ?? src}
         alt={name}
         width={40}
         height={40}
         className="max-w-full max-h-full object-contain"
-        onError={() => setErrored(true)}
+        onError={() => setFailed(src)}
         loading="lazy"
         decoding="async"
       />
@@ -584,6 +558,7 @@ const ProductRow = memo(function ProductRow({
           )}
           <Link
             href={`/products/${product.id}`}
+            prefetch={false}
             className="font-medium hover:underline line-clamp-1 block text-sm min-w-0"
             title={product.name}
           >
@@ -645,7 +620,7 @@ const ProductRow = memo(function ProductRow({
             {/* Elle giriş: büyük stok değişikliklerinde (+/- ile tek tek imkânsızdı) tıkla-yaz */}
             <StockInput
               value={product.stock}
-              onCommit={(next) => onSetStock(product.id, next, product.stock, product.name)}
+              onCommit={(next, initial) => onSetStock(product.id, next, initial, product.name)}
               className={cn(
                 "text-sm w-[5ch] py-0.5 rounded transition-shadow duration-200",
                 stockPulse && "shadow-[0_0_0_2px_var(--panel-primary-soft)]"
@@ -1107,12 +1082,10 @@ const GroupRow = memo(function GroupRow({
 
 export default function ProductsPage() {
   const [globalFilter, setGlobalFilter] = useState("");
-  // Arama debounce: kutuya yazı ANINDA yazılır (globalFilter), pahalı filtreleme 200ms sonra
-  // (debouncedFilter) çalışır → her tuşta yüzlerce üründe normalize+filtre+grupla+sırala
-  // fırtınası olmaz, yazarken takılma biter.
+  // Sıralama ve gruplamayı her tuşta tekrarlamadan kısa yazma aralarını birleştir.
   const [debouncedFilter, setDebouncedFilter] = useState("");
   useEffect(() => {
-    const t = setTimeout(() => setDebouncedFilter(globalFilter), 200);
+    const t = setTimeout(() => setDebouncedFilter(globalFilter), 100);
     return () => clearTimeout(t);
   }, [globalFilter]);
   const [filterMode, setFilterMode] = useState<FilterMode>("active");
@@ -1153,6 +1126,7 @@ export default function ProductsPage() {
   // Toplu düzenleme — her alan kendi anahtarıyla açılır, kapalı alan OLDUĞU GİBİ kalır.
   // ⚠️ Maliyet alanı bilerek yok: maliyet-kâr rakamını değiştiren düzenlemeler ayrı onay ister.
   const [bulkEditOpen, setBulkEditOpen] = useState(false);
+  const bulkStart = useRef<Pick<Product, "id" | "desi" | "categoryName" | "madeToOrder">[]>([]);
   const [bulkEdit, setBulkEdit] = useState({
     desiOn: false,
     desi: "",
@@ -1161,7 +1135,7 @@ export default function ProductsPage() {
     madeToOrderOn: false,
     madeToOrder: false,
   });
-  const [bulkEditProgress, setBulkEditProgress] = useState<{ done: number; total: number } | null>(null);
+  const [bulkEditPending, setBulkEditPending] = useState(false);
   const [deleteConfirm, setDeleteConfirm] = useState<{ id: string; name: string } | null>(null);
   const [printTarget, setPrintTarget] = useState<{ id: string; name: string } | null>(null);
   const [matchModal, setMatchModal] = useState<{
@@ -1244,7 +1218,7 @@ export default function ProductsPage() {
     }
     if (saved.search) {
       setGlobalFilter(saved.search);
-      setDebouncedFilter(saved.search); // filtre ANINDA uygulansın (200ms debounce'u bekleme)
+      setDebouncedFilter(saved.search); // filtre ANINDA uygulansın (100ms debounce'u bekleme)
     }
     // Kaydırma konumu — liste boyandıktan sonra geri al.
     if (saved.scrollTop) {
@@ -1375,8 +1349,8 @@ export default function ProductsPage() {
     onSettled: (_d, _e, _v, ctx) => {
       if (ctx?.durduruldu) void queryClient.invalidateQueries({ queryKey: ["products"] });
     },
-    onError: (_e, _v, ctx) => {
-      ctx?.prev?.forEach(([key, data]) => queryClient.setQueryData(key, data));
+    onError: (_e, id, ctx) => {
+      kaldirilanlariGeriKoy(queryClient, ctx?.prev, [id]);
       toast.error("Ürün silinemedi — listeye geri alındı");
     },
     onSuccess: () => {
@@ -1386,56 +1360,30 @@ export default function ProductsPage() {
   });
 
   // Optimistic stok: UI anında güncellenir, yazma arka planda + debounce'lu + retry'lı.
-  const { adjustStock, setStock } = useStockWriter();
+  const { adjustStock, setStock, yazimSonucu } = useStockWriter();
 
-  /**
-   * Stok değişikliğine "Geri al" ekle.
-   *
-   * Art arda basılan +/- tıklamaları TEK bildirime toplanır: her tıklamada bildirim çıkarsa
-   * ekran çöp olur. Bekleyen kayıt ilk tıklamadaki değeri (`original`) saklar; 800 ms sessizlik
-   * sonrası tek bildirim çıkar ve geri alma o ilk değere döner.
-   */
-  const stockUndo = useRef<
-    Map<string, { original: number; latest: number; name: string; timer: ReturnType<typeof setTimeout> }>
-  >(new Map());
-  const armStockUndo = useCallback(
-    (id: string, name: string, before: number, after: number) => {
-      const pending = stockUndo.current.get(id);
-      if (pending) clearTimeout(pending.timer);
-      const original = pending?.original ?? before;
-      const timer = setTimeout(() => {
-        const entry = stockUndo.current.get(id);
-        stockUndo.current.delete(id);
-        if (!entry || entry.latest === entry.original) return;
-        undoToast({
-          message: `${entry.name} · stok ${entry.original} → ${entry.latest}`,
-          onUndo: () => setStock(id, entry.original),
-        });
-      }, 800);
-      stockUndo.current.set(id, { original, latest: after, name, timer });
-    },
+  const { planla: armStockUndo, temizle: clearStockUndo } = useMemo(
+    () => stokGeriAlmaBildirimleri((id, name, original, latest) => {
+      undoToast({
+        message: `${name} · stok ${original} → ${latest}`,
+        onUndo: () => setStock(id, original, latest),
+      });
+    }),
     [setStock]
   );
-  // Sayfadan ayrılırken bekleyen bildirim zamanlayıcıları asılı kalmasın.
-  useEffect(() => {
-    const timers = stockUndo.current;
-    return () => {
-      timers.forEach((entry) => clearTimeout(entry.timer));
-      timers.clear();
-    };
-  }, []);
+  useEffect(() => clearStockUndo, [clearStockUndo]);
 
   const handleAdjustStock = useCallback(
     (id: string, delta: number, current: number, name: string) => {
-      adjustStock(id, delta, current);
-      armStockUndo(id, name, current, Math.max(0, current + delta));
+      const next = adjustStock(id, delta, current);
+      if (next !== current) armStockUndo(id, name, current, next, yazimSonucu(id, next));
     },
-    [adjustStock, armStockUndo]
+    [adjustStock, armStockUndo, yazimSonucu]
   );
   const handleSetStock = useCallback(
     (id: string, stock: number, current: number, name: string) => {
-      setStock(id, stock);
-      armStockUndo(id, name, current, Math.max(0, Math.round(stock)));
+      const onay = setStock(id, stock, current);
+      armStockUndo(id, name, current, Math.max(0, Math.round(stock)), onay);
     },
     [setStock, armStockUndo]
   );
@@ -1459,8 +1407,8 @@ export default function ProductsPage() {
       setBulkDeleteOpen(false);
       return { durduruldu, prev };
     },
-    onError: (e: Error, _v, ctx) => {
-      ctx?.prev?.forEach(([key, data]) => queryClient.setQueryData(key, data));
+    onError: (e: Error, ids, ctx) => {
+      kaldirilanlariGeriKoy(queryClient, ctx?.prev, ids);
       toast.error(`Ürünler silinemedi — listeye geri alındı (${e.message})`);
     },
     onSuccess: (data) => toast.success(`${data.deleted} ürün silindi`),
@@ -1496,8 +1444,8 @@ export default function ProductsPage() {
       setSelectedIds(new Set());
       return { durduruldu, prev, kaldirilan: [...kaldirilan.values()] };
     },
-    onError: (e: Error, _v, ctx) => {
-      ctx?.prev?.forEach(([key, data]) => queryClient.setQueryData(key, data));
+    onError: (e: Error, secim, ctx) => {
+      kaldirilanlariGeriKoy(queryClient, ctx?.prev, secim.ids);
       toast.error(`${e.message} — değişiklik geri alındı`);
     },
     onSuccess: (data, variables, ctx) => {
@@ -1518,7 +1466,7 @@ export default function ProductsPage() {
             });
           } catch (error) {
             toast.error(error instanceof Error ? error.message : "Geri alınamadı");
-            return;
+            return false;
           }
           restoreProductRows(ctx?.kaldirilan ?? []);
           dropOtherProductLists();
@@ -1558,8 +1506,8 @@ export default function ProductsPage() {
     onSettled: (_d, _e, _v, ctx) => {
       if (ctx?.durduruldu) void queryClient.invalidateQueries({ queryKey: ["products"] });
     },
-    onError: (_e, _v, ctx) => {
-      ctx?.prev?.forEach(([key, data]) => queryClient.setQueryData(key, data));
+    onError: (_e, secim, ctx) => {
+      kaldirilanlariGeriKoy(queryClient, ctx?.prev, [secim.id]);
       toast.error("İşlem başarısız");
     },
     onSuccess: (_data, variables, ctx) => {
@@ -1578,7 +1526,7 @@ export default function ProductsPage() {
             });
           } catch (error) {
             toast.error(error instanceof Error ? error.message : "Geri alınamadı");
-            return;
+            return false;
           }
           restoreProductRows(ctx?.kaldirilan ? [ctx.kaldirilan] : []);
           dropOtherProductLists();
@@ -1590,41 +1538,7 @@ export default function ProductsPage() {
   // Satır-içi takma ad düzenleme (id + anlık değer + orijinal — değişmediyse yazma yok).
   const [aliasEdit, setAliasEdit] = useState<{ id: string; value: string; original: string } | null>(null);
 
-  const setAliasMutation = useMutation({
-    mutationFn: async ({ id, alias }: { id: string; alias: string | null }) => {
-      const ctrl = new AbortController();
-      const t = setTimeout(() => ctrl.abort(), 12_000);
-      try {
-        const res = await fetch(`/api/products/${id}`, {
-          method: "PATCH",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ alias }),
-          signal: ctrl.signal,
-        });
-        if (!res.ok) throw new Error("alias");
-        return res.json();
-      } finally {
-        clearTimeout(t);
-      }
-    },
-    retry: 2,
-    // Optimistic: çip anında güncellenir; kısa kopmada sessizce tekrar dener, kalıcı hatada geri alır.
-    onMutate: async ({ id, alias }) => {
-      const durduruldu = await listeCekiminiDurdur(queryClient);
-      const prev = queryClient.getQueriesData({ queryKey: ["products"] });
-      urunListesiniYamala<Product>(queryClient, (old) =>
-        old.map((p) => (p.id === id ? { ...p, alias } : p))
-      );
-      return { durduruldu, prev };
-    },
-    onError: (_e, _v, ctx) => {
-      ctx?.prev?.forEach(([key, data]) => queryClient.setQueryData(key, data));
-      toast.error("Takma ad kaydedilemedi — bağlantını kontrol et");
-    },
-    // Optimistic zaten çipi güncelledi → tüm listeyi refetch ETME (refetchType:none = sadece bayat işaretle).
-    onSettled: (_d, _e, _v, ctx) =>
-      queryClient.invalidateQueries({ queryKey: ["products"], refetchType: ctx?.durduruldu ? "active" : "none" }),
-  });
+  const setAliasMutation = useProductAlias();
 
   // aliasEdit'i ref'te tut → commitAlias her render'da yeni closure olmaz (memo kırılmaz).
   const aliasEditRef = useRef(aliasEdit);
@@ -1639,9 +1553,10 @@ export default function ProductsPage() {
   const commitAlias = useCallback(() => {
     const ae = aliasEditRef.current;
     if (!ae) return;
+    aliasEditRef.current = null; // Enter ardından gelen blur aynı kaydı yeniden göndermesin.
     const value = ae.value.trim();
     if (value !== ae.original.trim()) {
-      mutateAlias({ id: ae.id, alias: value || null });
+      mutateAlias({ id: ae.id, alias: value || null, expectedAlias: ae.original || null });
     }
     setAliasEdit(null);
   }, [mutateAlias]);
@@ -1662,7 +1577,10 @@ export default function ProductsPage() {
   const handleAliasChange = useCallback((value: string) => {
     setAliasEdit((prev) => (prev ? { ...prev, value } : prev));
   }, []);
-  const handleAliasCancel = useCallback(() => setAliasEdit(null), []);
+  const handleAliasCancel = useCallback(() => {
+    aliasEditRef.current = null;
+    setAliasEdit(null);
+  }, []);
   const handleMatch = useCallback(
     (productId: string, productName: string, platform: "trendyol" | "hepsiburada" | "n11") =>
       setMatchModal({ productId, productName, platform }),
@@ -1696,14 +1614,10 @@ export default function ProductsPage() {
       }),
     onMutate: async ({ id, madeToOrder }) => {
       const durduruldu = await listeCekiminiDurdur(queryClient);
-      const prev = queryClient.getQueriesData({ queryKey: ["products"] });
-      urunListesiniYamala<Product>(queryClient, (old) =>
-        old.map((p) => (p.id === id ? { ...p, madeToOrder } : p))
-      );
-      return { durduruldu, prev };
+      return { durduruldu, geriAl: urunAlaniniDegistir(queryClient, id, "madeToOrder", madeToOrder) };
     },
     onError: (_e, _v, ctx) => {
-      ctx?.prev?.forEach(([key, data]) => queryClient.setQueryData(key, data));
+      ctx?.geriAl();
       toast.error("İşlem başarısız — değişiklik geri alındı");
     },
     onSettled: (_d, _e, _v, ctx) => {
@@ -1820,13 +1734,11 @@ export default function ProductsPage() {
   /**
    * Seçili ürünleri topluca düzenle.
    *
-   * Kimlikler 200'lük dilimler hâlinde gönderilir: hem tek istek devasa olmaz hem de
-   * ilerleme çubuğu GERÇEKTEN belirli olur (kaçıncı dilim / kaç dilim).
-   *
-   * `ids` dışarıdan verilir: yalnız O AN LİSTEDE GÖRÜNEN seçili ürünler gelsin.
+   * Yalnız o an görünen seçili ürünleri tek istekte yaz. SQL dilimleme sunucuda
+   * aynı işlem içinde yapılır, hata durumunda yarım seçim kaydedilmez.
    */
   const runBulkEdit = async (ids: string[]) => {
-    if (bulkEditProgress) return;
+    if (bulkEditPending) return;
     if (ids.length === 0) {
       toast.error("Seçili ürün kalmadı");
       return;
@@ -1834,16 +1746,16 @@ export default function ProductsPage() {
     const patch: { desi?: number; categoryName?: string; madeToOrder?: boolean } = {};
     if (bulkEdit.desiOn) {
       const value = Number(bulkEdit.desi.replace(",", "."));
-      if (!Number.isFinite(value) || value <= 0 || value > 30) {
-        toast.error("Desi 0'dan büyük, 30'dan küçük olmalı");
+      if (!bulkEdit.desi.trim() || !Number.isFinite(value) || value < 0 || value > 30) {
+        toast.error("Desi için 0 ile 30 arasında bir sayı gir");
         return;
       }
       patch.desi = value;
     }
     if (bulkEdit.categoryOn) {
       const value = bulkEdit.category.trim();
-      if (!value) {
-        toast.error("Kategori boş olamaz");
+      if (!value || value.length > 120) {
+        toast.error("Kategori 1 ile 120 karakter arasında olmalı");
         return;
       }
       patch.categoryName = value;
@@ -1854,38 +1766,45 @@ export default function ProductsPage() {
       return;
     }
 
-    const chunks: string[][] = [];
-    for (let offset = 0; offset < ids.length; offset += 200) {
-      chunks.push(ids.slice(offset, offset + 200));
+    const selected = new Set(ids);
+    const expected = bulkStart.current;
+    if (expected.length !== selected.size || expected.some(p => !selected.has(p.id))) {
+      toast.error("Seçim değişti. Ürünleri yeniden kontrol et.");
+      setBulkEditOpen(false);
+      return;
     }
-    setBulkEditProgress({ done: 0, total: chunks.length });
-    let updated = 0;
+    setBulkEditPending(true);
+    let tamamlandi = false;
     try {
-      for (let index = 0; index < chunks.length; index += 1) {
-        const result = await fetchJson<{ updated: number }>("/api/products/bulk-update", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ ids: chunks[index], ...patch }),
-        });
-        updated += result.updated;
-        setBulkEditProgress({ done: index + 1, total: chunks.length });
-      }
+      const { updated } = await fetchJson<{ updated: number }>("/api/products/bulk-update", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(topluDuzenlemeIstegi(expected, patch)),
+      });
       setBulkEditOpen(false);
       setSelectedIds(new Set());
-      // Desi ve kategori kâr rakamını besliyor → listeyi optimistic yamamak ESKİ kârı ekranda
-      // bırakırdı. Kullanıcı bilerek tetikledi, gerçek tazeleme burada doğru olan.
-      await Promise.all([
-        queryClient.invalidateQueries({ queryKey: ["products"] }),
-        queryClient.invalidateQueries({ queryKey: ["dashboard"] }),
-        queryClient.invalidateQueries({ queryKey: ["orders"], refetchType: "none" }),
-      ]);
-      toast.success(`${updated} ürün güncellendi`);
+      if (updated < selected.size) {
+        toast.warning(`${updated} ürün güncellendi. ${selected.size - updated} ürün artık bulunamadı.`);
+      } else {
+        tamamlandi = updated === selected.size;
+        toast.success(`${updated} ürün güncellendi`);
+      }
     } catch (error) {
-      toast.error(
-        error instanceof Error ? `Güncellenemedi — ${error.message}` : "Ürünler güncellenemedi"
-      );
+      if ((error as { status?: number }).status === 409) setBulkEditOpen(false);
+      toast.error(error instanceof Error ? error.message : "Güncelleme doğrulanamadı");
     } finally {
-      setBulkEditProgress(null);
+      // Bağlantı yanıt gelmeden koparsa da listeyi sunucuyla eşleştir.
+      setBulkEditPending(false);
+      if (tamamlandi) void topluDuzenlemeSonrasi(queryClient, listQueryKey, products, ids, patch);
+      else void queryClient.invalidateQueries({ queryKey: ["products"] });
+      void queryClient.invalidateQueries({ queryKey: ["dashboard"], refetchType: "none" });
+      if (patch.desi !== undefined || patch.categoryName !== undefined) {
+        void queryClient.invalidateQueries({ queryKey: ["orders"], refetchType: "none" });
+      }
+      queryClient.removeQueries({
+        type: "inactive",
+        predicate: ({ queryKey }) => queryKey[0] === "product" && selected.has(String(queryKey[1])),
+      });
     }
   };
 
@@ -1906,7 +1825,7 @@ export default function ProductsPage() {
           categoryName: data.categoryName,
           currentSalePrice: data.currentSalePrice,
           stock: data.stock,
-          desi: data.desi || undefined,
+          desi: data.desi === "" ? undefined : data.desi,
         }),
       });
 
@@ -1920,6 +1839,7 @@ export default function ProductsPage() {
             method: "PATCH",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({
+              expectedCost: { id: product.id, desi: product.desi, cost: null },
               cost: {
                 manualCost: Number(data.productCost) || 0,
                 packagingCost: Number(data.packagingCost) || 0,
@@ -1945,39 +1865,8 @@ export default function ProductsPage() {
   });
 
   const filteredProducts = useMemo(() => {
-    // Sorguyu kelimelere böl; her kelime (sırasız) eşleşmeli. Böylece "vazo kırmızı"
-    // ile "Kırmızı Vazo" da bulunur. Türkçe-duyarlı + aksansız tolere edilir.
-    const tokens = normalizeSearch(debouncedFilter.trim()).split(/\s+/).filter(Boolean);
-    const list = Array.isArray(products) ? products : [];
-
-    const searched = list.filter((product) => {
-      if (tokens.length === 0) return true;
-      const hay = normalizeSearch(
-        [
-          product.name,
-          product.alias,
-          product.barcode,
-          product.sku,
-          product.categoryName,
-          product.variantGroup?.name,
-        ]
-          .filter(Boolean)
-          .join(" ")
-      );
-      return tokens.every((t) => hay.includes(t));
-    });
-
-    // "En Kârlı": ürünün platform listing'lerinin ortalama kâr marjına göre azalan sırala
-    if (filterMode === "most-profitable") {
-      const avgMargin = (p: Product) => {
-        const margins = p.platforms
-          .map((pl) => pl.profitMargin)
-          .filter((m): m is number => m !== null && m !== undefined);
-        if (margins.length === 0) return -Infinity;
-        return margins.reduce((a, b) => a + b, 0) / margins.length;
-      };
-      return [...searched].sort((a, b) => avgMargin(b) - avgMargin(a));
-    }
+    const searched = searchCatalog(Array.isArray(products) ? products : [], debouncedFilter);
+    if (filterMode === "most-profitable") return byAverageMargin(searched);
 
     // "Eşiğe Yakın": küçük bir zamla kârı belirgin artan ürünler — en çok kazandıran başta.
     if (filterMode === "near-threshold") {
@@ -2082,13 +1971,17 @@ export default function ProductsPage() {
       // Kolon sıralaması: grup satırı üyelerinin EN İYİsiyle temsil edilir (grubu açınca aynı sıra).
       // Değeri olmayan ürün her yönde en sona düşer — "—" satırları listenin başını kapatmasın.
       const valueOf = (p: Product) => p[sort.key];
-      const best = (row: DisplayRow) => {
-        const values =
-          row.kind === "group"
-            ? row.members.map(valueOf).filter((v): v is number => v != null)
-            : [valueOf(row.product)].filter((v): v is number => v != null);
-        return values.length ? Math.max(...values) : null;
-      };
+      const values = new Map<DisplayRow, number | null>();
+      for (const row of rows) {
+        let best = row.kind === "product" ? valueOf(row.product) : null;
+        if (row.kind === "group") {
+          for (const member of row.members) {
+            const value = valueOf(member);
+            if (value != null && (best == null || value > best)) best = value;
+          }
+        }
+        values.set(row, best ?? null);
+      }
       const direction = sort.dir === "desc" ? -1 : 1;
       const compare = (a: number | null, b: number | null) => {
         if (a == null && b == null) return 0;
@@ -2096,7 +1989,7 @@ export default function ProductsPage() {
         if (b == null) return -1;
         return (a - b) * direction;
       };
-      rows.sort((a, b) => compare(best(a), best(b)));
+      rows.sort((a, b) => compare(values.get(a) ?? null, values.get(b) ?? null));
       for (const r of rows) {
         if (r.kind === "group") r.members.sort((a, b) => compare(valueOf(a), valueOf(b)));
       }
@@ -2173,6 +2066,7 @@ export default function ProductsPage() {
     // selectedIds/refreshProgress üst toolbar yüksekliğini değiştirebilir → yeniden ölç.
   }, [scrollEl, isLoading, selectedIds.size, refreshProgress]);
 
+  const getRowKey = useCallback((i: number) => flatRows[i]?.key ?? i, [flatRows]);
   // TanStack Virtual callback tabanlı API döndürür; React Compiler bu bileşeni bilinçli olarak atlar.
   // eslint-disable-next-line react-hooks/incompatible-library
   const rowVirtualizer = useVirtualizer({
@@ -2181,13 +2075,13 @@ export default function ProductsPage() {
     estimateSize: () => 64,
     overscan: 10,
     scrollMargin,
-    getItemKey: (i) => flatRows[i]?.key ?? i,
+    getItemKey: getRowKey,
   });
   const virtualItems = rowVirtualizer.getVirtualItems();
   const paddingTop = virtualItems.length > 0 ? Math.max(0, virtualItems[0].start - scrollMargin) : 0;
   const paddingBottom =
     virtualItems.length > 0
-      ? Math.max(0, rowVirtualizer.getTotalSize() - virtualItems[virtualItems.length - 1].end)
+      ? Math.max(0, rowVirtualizer.getTotalSize() - (virtualItems[virtualItems.length - 1].end - scrollMargin))
       : 0;
 
   // Scroll konumunu koru: başka sayfaya geçip Ürünler'e dönünce kaldığın yerden devam (en başa atmaz).
@@ -2329,7 +2223,11 @@ export default function ProductsPage() {
                 variant="outline"
                 className={HAFIF_DUGME}
                 size="sm"
-                onClick={() => setBulkEditOpen(true)}
+                onClick={() => {
+                  bulkStart.current = selectedProducts.map(({ id, desi, categoryName, madeToOrder }) =>
+                    ({ id, desi, categoryName, madeToOrder }));
+                  setBulkEditOpen(true);
+                }}
                 title="Seçili ürünlerin desi, kategori ve sipariş üzerine üretim bilgisini birlikte değiştir"
               >
                 <SlidersHorizontal className="h-4 w-4 mr-2" />
@@ -2527,7 +2425,7 @@ export default function ProductsPage() {
             >
               <span
                 className="h-2 w-2 rounded-full"
-                style={{ backgroundColor: PLATFORM_COLOR[platformParam] }}
+                style={{ backgroundColor: PLATFORM_RENGI[platformParam] }}
               />
               {PLATFORM_LABEL[platformParam]}
               <X className="h-3.5 w-3.5 opacity-70" />
@@ -2872,7 +2770,7 @@ export default function ProductsPage() {
       <Dialog
         open={bulkEditOpen}
         onOpenChange={(open) => {
-          if (bulkEditProgress) return; // iş sürerken kapanmasın
+          if (bulkEditPending) return; // iş sürerken kapanmasın
           setBulkEditOpen(open);
         }}
       >
@@ -2899,7 +2797,7 @@ export default function ProductsPage() {
                   <Input
                     type="number"
                     step="0.1"
-                    min="0.1"
+                    min="0"
                     max="30"
                     placeholder="örn. 2"
                     value={bulkEdit.desi}
@@ -2952,21 +2850,9 @@ export default function ProductsPage() {
             </div>
           </div>
 
-          {bulkEditProgress && (
-            <div className="space-y-1 animate-in fade-in duration-200">
-              <div className="flex items-center justify-between text-[11px]">
-                <span className="text-muted-foreground flex items-center gap-1.5">
-                  <Loader2 className="h-3 w-3 animate-spin" /> Ürünler güncelleniyor…
-                </span>
-                <span className="tabular-nums font-semibold">
-                  {bulkEditProgress.done}/{bulkEditProgress.total} · %
-                  {Math.round((bulkEditProgress.done / Math.max(1, bulkEditProgress.total)) * 100)}
-                </span>
-              </div>
-              <Progress
-                value={(bulkEditProgress.done / Math.max(1, bulkEditProgress.total)) * 100}
-                className="h-1.5"
-              />
+          {bulkEditPending && (
+            <div role="status" className="flex items-center gap-1.5 text-xs text-muted-foreground">
+              <Loader2 className="h-3 w-3 animate-spin" /> {selectedCount} ürün birlikte kaydediliyor…
             </div>
           )}
 
@@ -2974,15 +2860,15 @@ export default function ProductsPage() {
             <Button
               variant="outline"
               onClick={() => setBulkEditOpen(false)}
-              disabled={!!bulkEditProgress}
+              disabled={bulkEditPending}
             >
               İptal
             </Button>
             <Button
               onClick={() => void runBulkEdit(selectedIdList)}
-              disabled={!!bulkEditProgress || selectedCount === 0}
+              disabled={bulkEditPending || selectedCount === 0}
             >
-              {bulkEditProgress ? "Güncelleniyor…" : `${selectedCount} Ürünü Güncelle`}
+              {bulkEditPending ? "Güncelleniyor…" : `${selectedCount} Ürünü Güncelle`}
             </Button>
           </DialogFooter>
         </DialogContent>
@@ -3415,7 +3301,7 @@ function PlatformBasligi({ platform }: { platform: PlatformKey }) {
     <span className={cn("inline-flex items-center gap-1.5", platform === "n11" && "normal-case")}>
       <span
         className="size-2 rounded-full"
-        style={{ backgroundColor: PLATFORM_COLOR[platform], boxShadow: `0 0 0 3px ${PLATFORM_SOFT[platform]}` }}
+        style={{ backgroundColor: PLATFORM_RENGI[platform], boxShadow: `0 0 0 3px ${PLATFORM_RENGI[platform]}24` }}
       />
       {PLATFORM_LABEL[platform]}
     </span>

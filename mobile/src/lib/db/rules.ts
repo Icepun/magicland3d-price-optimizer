@@ -1,11 +1,12 @@
-import { TUM_PLATFORMLAR, reklamOrani, donemGunSayisi, type DonemliButce } from "@core/ad-cost";
+import { reklamCirolari } from "@core/ad-budget-sql";
+import { reklamOrani, donemGunSayisi, type DonemliButce } from "@core/ad-cost";
 // Tarih biçimi bilgisi TEK yerde (ortak çekirdek) — karşılaştırmalar biçimden bağımsız olsun diye.
 import { dbEpochMs } from "@core/sqlite-date";
 import { filamentFiyatHaritasi } from "@core/filament-karisimi";
 import { satirMaliyetiHaritaAnahtari, type SatirMaliyetKaydi } from "@core/order-line-cost";
 import { satirBaglariHaritasi, type SatirBagiKaydi } from "@core/order-line-link";
 import { kargoDesiAnahtari } from "@core/kargo-desi";
-import { batch, query, type SqlValue } from "@/lib/turso";
+import { batch, query } from "@/lib/turso";
 import type {
   CommissionRuleInput,
   CargoRuleInput,
@@ -39,14 +40,6 @@ function normalizeRuleDates<T extends CommissionRuleInput | CargoRuleInput>(row:
  * Üç kural setini TEK round-trip'te getir (batch). Ekranlardaki ["rules"] sorgusu bunu kullanır —
  * eski hali 3 ARDIŞIK round-trip'ti (~100-400ms boşa; açılışın kritik yolunda).
  */
-/** Ham SQL tarih kolonu (epoch-ms sayı ya da ISO metin) → ms. */
-function ruleMs(v: unknown): number | null {
-  if (v == null) return null;
-  if (typeof v === "number") return Number.isFinite(v) ? v : null;
-  const t = Date.parse(String(v));
-  return Number.isNaN(t) ? null : t;
-}
-
 /**
  * Reklam bütçesi okunamadığında kurallara eklenen işaret. Veride durur (önbellek ve kalıcı
  * önbellekte kaybolmaz); `Rules` tipine ait değildir, yalnız aşağıdaki yardımcıyla okunur.
@@ -142,77 +135,30 @@ export async function getRules(): Promise<Rules> {
   let adBudgets: DonemliButce[] = [];
   let reklamIsareti: ReklamIsareti = {};
   try {
-    const b = await query<Record<string, unknown>>(
-      `SELECT platform, dailyAmount, validFrom, validTo, isActive
-         FROM AdBudget WHERE isActive = 1`
+    const rows = await query<Record<string, unknown>>(
+      `SELECT platform, dailyAmount, ${dbEpochMs("validFrom")} AS bas, ${dbEpochMs("validTo")} AS bit
+         FROM AdBudget WHERE isActive = 1 ORDER BY bas, id`
     );
     const simdi = Date.now();
-    adBudgets = [];
-    const satirlar = b as unknown as {
-      platform: string; dailyAmount: number; validFrom: unknown; validTo: unknown; isActive: unknown;
-    }[];
-
-    /**
-     * ⚠️ TARİH KARŞILAŞTIRMASI `dbEpochMs()` ÜZERİNDEN YAPILIR.
-     *
-     * Eskiden pencere sınırları ham MİLİSANİYE olarak bağlanıyordu; kolon ise ISO METİN.
-     * SQLite'ta tamsayı DAİMA metinden küçüktür → `orderedAt <= <sayı>` hiçbir satırı tutmadı,
-     * ciro 0 çıktı, reklam oranı 0 oldu ve telefon her ürünü/siparişi masaüstünden DAHA KÂRLI
-     * gösterdi (Fiyat Lab'ın önerdiği fiyat da hedef marjı tutturmadı). `dbEpochMs()` kolonu
-     * hangi biçimde yazılmışsa olsun sayıya çevirir → karışık kayıtlarda bile doğru çalışır.
-     *
-     * N+1 KALKTI: her bütçe için ayrı ağ turu atılıyordu (7 ekranın açılışını yavaşlatıyordu).
-     * Tüm dönemler TEK sorguda toplanıyor; satırlar sıra numarasıyla eşleşiyor.
-     */
-    const donemler = satirlar.map((row) => ({
-      row,
-      basMs: ruleMs(row.validFrom) ?? 0,
-      bitMs: ruleMs(row.validTo) ?? simdi,
-      tumu: row.platform === TUM_PLATFORMLAR,
+    const donemler = rows.map(r => ({
+      platform: String(r.platform ?? ""),
+      dailyAmount: Number(r.dailyAmount) || 0,
+      bas: r.bas == null ? NaN : Number(r.bas),
+      bit: r.bit == null ? null : Number(r.bit),
+    })).filter(b => Number.isFinite(b.bas));
+    const cirolar = await reklamCirolari(donemler, simdi, (sql, args) => query<Record<string, unknown>>(sql, args));
+    adBudgets = donemler.map((d, i) => ({
+      platform: d.platform,
+      dailyAmount: d.dailyAmount,
+      validFrom: d.bas,
+      validTo: d.bit,
+      isActive: true,
+      oran: reklamOrani({
+        gunlukTutar: d.dailyAmount,
+        gunSayisi: donemGunSayisi(d.bas, d.bit, simdi),
+        pencereCirosu: cirolar[i],
+      }).oran,
     }));
-
-    let cirolar: number[] = [];
-    if (donemler.length > 0) {
-      const ms = dbEpochMs("orderedAt");
-      const parcalar = donemler.map((d, i) =>
-        `SELECT ${i} AS i, COALESCE(SUM(revenueKurus), 0) / 100.0 AS ciro
-           FROM OrderFinanceSnapshot
-          WHERE ${ms} >= ? AND ${ms} <= ?
-            AND (statusKind IS NULL OR statusKind <> 'cancelled')
-            ${d.tumu ? "" : "AND platform = ?"}`
-      );
-      const args: SqlValue[] = [];
-      for (const d of donemler) {
-        args.push(d.basMs, d.bitMs);
-        if (!d.tumu) args.push(d.row.platform);
-      }
-      const sonuc = await query<{ i: number; ciro: number }>(parcalar.join(" UNION ALL "), args);
-      cirolar = donemler.map((_, i) => {
-        const bulunan = (sonuc as unknown as { i: number; ciro: number }[]).find((r) => Number(r.i) === i);
-        return Number(bulunan?.ciro) || 0;
-      });
-    }
-
-    donemler.forEach((d, i) => {
-      /**
-       * PAYDA masaüstüyle AYNI olmalı: "tüm platformlar" bütçesinde TOPLAM ciro, platform
-       * bütçesinde o platformun cirosu. Marka reklamı tüm satışları beslediği için paydasını
-       * tek kanala daraltmak o kanalı haksız yere ezerdi.
-       */
-      const o = reklamOrani({
-        gunlukTutar: Number(d.row.dailyAmount) || 0,
-        gunSayisi: donemGunSayisi(ruleMs(d.row.validFrom), ruleMs(d.row.validTo), simdi),
-        pencereCirosu: cirolar[i] ?? 0,
-      });
-      adBudgets.push({
-        platform: d.row.platform,
-        dailyAmount: Number(d.row.dailyAmount) || 0,
-        validFrom: ruleMs(d.row.validFrom),
-        validTo: ruleMs(d.row.validTo),
-        isActive: true,
-        oran: o.oran,
-      });
-    });
   } catch {
     // Reklam payı okunamadı: ekranlar reklamsız gösterebilir ama oran 0 DEĞİL, BİLİNMİYOR —
     // kurallar işaretlenir, finans geçmişi bu kurallarla YAZILMAZ (bkz. kurallarReklamBilinmiyor).

@@ -4,7 +4,7 @@ import { fileURLToPath } from "node:url";
 import { QueryClient } from "@tanstack/react-query";
 import { describe, expect, it } from "vitest";
 
-import { enEskiStokOkumasi, stoklariYama } from "../../mobile/src/lib/stock-cache";
+import { enEskiStokOkumasi, stokDurumu, stoklariYama, stokYazimiBaslat } from "../../mobile/src/lib/stock-cache";
 
 /**
  * TELEFONDA STOK TAZELİĞİ — varyant grubu dahil DÖRT önbellek birlikte güncellenir.
@@ -89,6 +89,20 @@ describe("enEskiStokOkumasi", () => {
   });
 });
 
+describe("mobil stok yazımı", () => {
+  it("ikinci dokunuş sürerken ilk yanıtı ekrana basmaz, son hatada doğrulanmış stoğu korur", () => {
+    const qc = mobil(new QueryClient());
+    const d = stokDurumu(qc);
+    d.tur = new Set();
+    const ilk = stokYazimiBaslat(qc, "a", 5);
+    const ikinci = stokYazimiBaslat(qc, "a", 6);
+    expect(ilk(8)).toBeNull();
+    expect(ikinci()).toEqual({ stock: 8 });
+    expect(d.tur.has("a")).toBe(true);
+    expect(d.yazilan.size).toBe(0);
+  });
+});
+
 describe("ekranlar bağlı", () => {
   it("ürün detayı stok değişince varyant grubunu da güncelliyor", () => {
     const detay = oku("mobile/src/app/product/[id].tsx");
@@ -103,7 +117,9 @@ describe("ekranlar bağlı", () => {
   });
 
   it("değişen stok sorgusu masaüstüyle aynı biçimden bağımsız karşılaştırma", () => {
-    expect(oku("mobile/src/lib/fresh-stocks.ts")).toContain('dbEpochMs("updatedAt")');
+    expect(oku("mobile/src/lib/fresh-stocks.ts")).toContain("stokSorgusu(");
+    expect(oku("mobile/src/core/stock-sync.ts")).toContain('dbEpochMs("updatedAt")');
+    expect(oku("mobile/src/core/stock-sync.ts")).toBe(oku("src/core/stock-sync.ts"));
   });
 });
 

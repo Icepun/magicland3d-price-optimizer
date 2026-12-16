@@ -1,4 +1,5 @@
 import os from "node:os";
+import { barkodKullanilabilir } from "@/core/kargo-gonderisi";
 import { remotePrisma } from "@/lib/prisma";
 import { ensureRuntimeSchema } from "@/lib/runtime-schema";
 import { etiketIstegiBayat } from "@/core/etiket-uygunluk";
@@ -106,6 +107,8 @@ export async function bekleyenleriIsle(): Promise<void> {
         // Shopify siparişine uygulamadan açılan HepsiJet gönderisi (barkod = etiket anahtarı).
         const barkod = takipNoTemizle(istek.trackingNumber);
         if (!barkod) throw new EtiketBasilamadi("Bu siparişin kargosu oluşturulmamış.");
+        const gonderi = await remotePrisma.cargoShipment.findUnique({ where: { barcode: barkod }, select: { status: true } });
+        if (!gonderi || !barkodKullanilabilir(gonderi.status)) throw new EtiketBasilamadi("Gönderi doğrulanmadı veya iptal edildi.");
         await hepsijetEtiketiBas(barkod);
       } else {
         throw new EtiketBasilamadi("Bu platformun etiketi uygulamadan basılamıyor.");

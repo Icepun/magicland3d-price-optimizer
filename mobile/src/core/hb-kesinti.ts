@@ -115,7 +115,7 @@ export function hbKalemHesabi(
  * istisnalar teslimden sonra gerçek kayıtla düzelir.
  */
 export function hbHizmetBedeli(
-  kalemler: ReadonlyArray<{ dispatchDays?: number | null }>,
+  kalemler: readonly { dispatchDays?: number | null }[],
   settings?: Record<string, string | undefined>
 ): number {
   const kesilir = kalemler.some(

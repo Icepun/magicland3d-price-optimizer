@@ -1,4 +1,4 @@
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, vi } from "vitest";
 import { computeClientPricing, type ClientPricingInput } from "./client-pricing";
 import { simulatePrice, trendyolMinQty } from "./pricing-engine";
 import { resolveListingCommissionOverride } from "./product-commission";
@@ -91,7 +91,7 @@ describe("computeClientPricing", () => {
       productCost: 100,
       packagingCost: 0,
       categoryName: "Dekor",
-      desi: 2, // cost.desi ?? product.desi ?? 1
+      desi: 2, // canlı formdaki desi
       commissionRules: [], // product.commissionRate null → ürün-kuralı eklenmez
       cargoRules: [],
       expenseRules: [],
@@ -222,6 +222,21 @@ describe("computeClientPricing", () => {
     isActive: true,
   };
 
+  it("desi temizlenince eski değeri kullanmaz, 0 ve boş için kargo alt sınırı 1 desidir", () => {
+    const input = baseInput({ cargoRules: [
+      { ...CARGO_88, maxDesi: 0, cargoCost: 10 },
+      { ...CARGO_88, id: "bir", minDesi: 1, maxDesi: 1, cargoCost: 30 },
+      { ...CARGO_88, id: "dort", minDesi: 4, maxDesi: 4, cargoCost: 90 },
+    ] });
+    input.product.desi = 4;
+    const test = (desi: number | null) =>
+      computeClientPricing({ ...input, cost: { ...input.cost, desi } });
+    expect(test(4).preview.platforms[0].result?.cargoCost).toBe(90);
+    expect(test(0).preview.platforms[0].result?.cargoCost).toBe(30);
+    expect(test(null).preview.platforms[0].result?.cargoCost).toBe(30);
+    expect(test(null).priceLab).toEqual(test(1).priceLab);
+  });
+
   /** Ürünler/Panel yüzeyinin bugünkü hesabı — referans (Fiyat Lab buna hizalanmalı). */
   function urunlerSayfasiGibi(price: number, discountBuffer = 0) {
     return simulatePrice({
@@ -341,5 +356,67 @@ describe("computeClientPricing", () => {
     const { preview } = computeClientPricing(input);
     const ty = preview.platforms.find((p) => p.platform === "trendyol");
     expect(ty?.result?.commissionCost).toBe(0);
+  });
+});
+
+describe("En düşük güvenilir hedef fiyat", () => {
+  it("Trendyol'da 200 TL kargo artışının altındaki ucuz aralığı kaçırmaz", ({ onTestFinished }) => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    onTestFinished(() => { vi.useRealTimers(); });
+    vi.setSystemTime(new Date("2026-12-16T09:00:00Z"));
+    const input = baseInput();
+    input.cost.filamentWeight = 71.5;
+    const listing = input.product.listings[1];
+    listing.commissionRate = 0;
+    const { priceLab } = computeClientPricing(input);
+    const price = priceLab.targets![1].rows[0].price!;
+    const margin = (salePrice: number) => simulatePrice({
+      salePrice, productCost: 71.5, vatableProductCost: 71.5, packagingCost: 0,
+      categoryName: "Dekor", desi: 2, commissionRules: [], cargoRules: [], expenseRules: [],
+      vatRate: 20, ...resolveListingCommissionOverride(listing, SETTINGS),
+    }).profitMargin;
+    expect(margin(199.99)).toBeGreaterThan(0.2);
+    expect(margin(200)).toBeLessThan(0.2);
+    expect(price).toBe(199.37);
+    expect(margin(price)).toBeGreaterThanOrEqual(0.2 - 1e-12);
+    expect(margin(price - 0.01)).toBeLessThan(0.2);
+  });
+
+  it("bilinen güncel komisyonla bile kapsam dışı ucuz bir fiyat önermez", () => {
+    const input = baseInput({ commissionRules: [{
+      id: "k", name: "Sınırlı", commissionRate: 0.1, fixedCommission: 0, platform: "trendyol",
+      minPrice: 250, maxPrice: 300, isActive: true, priority: 1,
+    }] });
+    input.product.listings[1].cargoCost = 0;
+    const lab = computeClientPricing(input).priceLab.targets![1];
+    expect(lab.komisyonEksik).toBe(false);
+    expect(lab.rows[0].price).toBe(250);
+    expect(lab.rows.every(r => r.price == null || (r.price >= 250 && r.price <= 300))).toBe(true);
+  });
+
+  it("marka ve kanal paylarını önizleme, hedef ve kampanyada birer kez toplar", () => {
+    const withBoth = computeClientPricing(baseInput({ adRates: { all: 0.05, shopify: 0.025 } }));
+    const combined = computeClientPricing(baseInput({ adRates: { shopify: 0.075, trendyol: 0.05 } }));
+    expect(withBoth.preview.platforms[0].result?.adCost).toBeCloseTo(15);
+    expect(withBoth.preview.platforms[1].result?.adCost).toBeCloseTo(15);
+    expect(withBoth.priceLab.targets![0].rows).toEqual(combined.priceLab.targets![0].rows);
+    expect(withBoth.priceLab.campaign?.rows[0].profit).toBeCloseTo(combined.priceLab.campaign!.rows[0].profit);
+  });
+
+  it("6 adetlik siparişte sabit gideri sepetten, yüzde giderini birim fiyattan seçer", () => {
+    const rule = { id: "g", platform: "trendyol", name: "Hizmet", priority: 0, isActive: true };
+    const input = baseInput({ expenseRules: [
+      { ...rule, type: "per_order", minPrice: 120, maxPrice: 200, value: 30 },
+      { ...rule, id: "g2", type: "percentage", minPrice: 0, maxPrice: 24.99, value: 0.05 },
+    ] });
+    const listing = input.product.listings[1];
+    Object.assign(listing, { commissionRate: 0, salePrice: 20, cargoCost: 0 });
+    input.cost.filamentWeight = 15.99;
+    const { preview, priceLab } = computeClientPricing(input);
+    expect(preview.platforms[1].result?.fixedExpenses).toBe(30);
+    expect(preview.platforms[1].result?.variableExpenses).toBeCloseTo(6);
+    input.cost.filamentWeight = 14.99;
+    expect(computeClientPricing(input).priceLab.targets![1].rows[0].price).toBe(19.99);
+    expect(priceLab.targets![1].rows[0].price).toBeGreaterThan(20);
   });
 });

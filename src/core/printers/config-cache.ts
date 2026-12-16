@@ -45,11 +45,12 @@ export async function printerCfgCached<T = Satir>(id: string): Promise<T | null>
   const ucus = prisma.printerConfig
     .findUnique({ where: { id } })
     .then((r) => {
-      onbellek.set(id, { at: Date.now(), cfg: (r as Satir | null) ?? null, ucus: null });
+      // Ayar kaydedilirken başlayan yeni sorguyu geç gelen yanıtla ezme.
+      if (onbellek.get(id)?.ucus === ucus) onbellek.set(id, { at: Date.now(), cfg: (r as Satir | null) ?? null, ucus: null });
       return (r as Satir | null) ?? null;
     })
     .catch((e) => {
-      onbellek.delete(id); // hatayı önbelleğe alma — sonraki istek yeniden dener
+      if (onbellek.get(id)?.ucus === ucus) onbellek.delete(id); // hatayı önbelleğe alma — sonraki istek yeniden dener
       throw e;
     });
 

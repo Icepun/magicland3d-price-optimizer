@@ -5,7 +5,7 @@ import { remotePrisma } from "@/lib/prisma";
 import { ensureRuntimeSchema } from "@/lib/runtime-schema";
 import type { ShopifyOrder } from "@/services/shopify-client";
 import { hepsijetKimligi } from "@/services/hepsijet-settings";
-import { kargoGonderisiAc, kargoHazirligi, KargoMesgul, type KargoHazirligi, type KargoOlusturGirdisi } from "./hepsijet-gonder";
+import { kargoGonderisiAc, kargoHazirligi, KargoMesgul, KargoDogrulamaGerekli, type KargoHazirligi, type KargoOlusturGirdisi } from "./hepsijet-gonder";
 import { siparisinAcikGonderisi } from "./kargo-gonderileri";
 import {
   OTO_BASLANGIC,
@@ -237,6 +237,7 @@ async function tekSiparis(o: ShopifyOrder, k: string, onceki: OtoDurum | null, s
   } catch (e) {
     if (e instanceof KargoMesgul) return; // başka bilgisayar şu an açıyor — sonraki tur bakar
     sonuc.hata++;
+    if (e instanceof KargoDogrulamaGerekli) return onayaAl(o, k, e.message, simdi, sonuc);
     // Gönderi başka yoldan açılmış olabilir ("zaten oluşturuldu").
     if (await siparisinAcikGonderisi(PLATFORM, o.id).catch(() => null)) {
       bellek.islenmis.add(k);

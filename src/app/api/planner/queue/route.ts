@@ -13,6 +13,7 @@ export const dynamic = "force-dynamic";
 export async function GET(req: NextRequest) {
   try {
     const params = new URL(req.url).searchParams;
+    const taze = params.get("fresh") === "1";
     const target = parseTarget(params.get("target"));
     const mod = parseHedefModu(params.get("mod"));
     const kapsamGun = parseKapsamGun(params.get("kapsam"));
@@ -20,13 +21,13 @@ export async function GET(req: NextRequest) {
     // ⚠️ Anahtar hedef kuralının TAMAMINI taşımalı: mod/kapsam anahtara girmezse mod
     // değiştirildiğinde eski kuralla hesaplanmış kuyruk servis edilir ve ekran yalan söyler.
     const data = await swr(
-      `planner-queue:v2:${target ?? "auto"}:${mod}:${kapsamGun}`,
+      `planner-queue:v3:${target ?? "auto"}:${mod}:${kapsamGun}`,
       20_000,
-      () => computeQueue(target, { mod, kapsamGun }),
-      // Kuyruk canlı stok ve yazıcı durumuna bağlı: birkaç dakikadan eski gövde ANINDA verilmez.
-      { bayatSiniriMs: 5 * 60_000 }
+      () => computeQueue(target, { mod, kapsamGun }, taze),
+      // Süre aşımında önceki turu geri vermek her dakikalık yoklamayı bir tur geriden getiriyordu.
+      { tazeZorla: taze, bayatSiniriMs: 20_000 }
     );
-    return NextResponse.json(data);
+    return NextResponse.json(data, { headers: { "Cache-Control": "no-store" } });
   } catch (error) {
     return jsonError(error);
   }

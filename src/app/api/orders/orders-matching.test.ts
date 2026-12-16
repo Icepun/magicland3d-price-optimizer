@@ -12,6 +12,7 @@ import type { NextRequest } from "next/server";
 const h = vi.hoisted(() => ({
   state: {
     products: [] as any[],
+    settings: [] as { key: string; value: string }[],
     manualOrders: [] as any[],
     trendyolOrders: [] as any[],
     trendyolCall: 0,
@@ -30,6 +31,7 @@ vi.mock("@/lib/route-cache", () => ({
 }));
 vi.mock("@/lib/orders-cache", () => ({
   getOrdersCache: () => null,
+  watchOrdersSource: () => () => true,
   isOrdersRefreshing: () => false,
   setOrdersRefreshing: () => {},
   computeOrdersShared: (compute: () => Promise<any>) => compute(),
@@ -40,6 +42,8 @@ vi.mock("@/lib/orders-cache", () => ({
 }));
 vi.mock("@/lib/push-notify", () => ({ pushToAllDevices: vi.fn(async () => {}) }));
 vi.mock("@/lib/order-finance-snapshots", () => ({
+  lastOrderFinanceSnapshotWrite: () => null,
+  orderFinanceSnapshotWriteInFlight: () => false,
   // Yazım artık "ateşle ve unut" (yanıt yolunda değil) → senkron çağrı, Promise döndürmez.
   scheduleOrderFinanceSnapshots: vi.fn((orders: any[], items?: Map<string, any[]>) => {
     h.state.persistedOrders = orders;
@@ -59,10 +63,16 @@ vi.mock("@/lib/prisma", () => {
   return {
     prisma: {
       product: { findMany: vi.fn(async () => h.state.products) },
+      $queryRaw: vi.fn(async (sql: TemplateStringsArray) =>
+        sql[0].includes("ilanKodlari") ? h.state.products.map(p => ({
+          ...p,
+          ilanKodlari: JSON.stringify(p.listings.map((l: Record<string, string>) =>
+            [l.externalId, l.externalSku, l.barcode])),
+        })) : []),
       commissionRule: empty(),
       cargoRule: empty(),
       expenseRule: empty(),
-      appSetting: empty(),
+      appSetting: { findMany: vi.fn(async () => h.state.settings) },
       platformOrderFinancial: empty(),
       notification: empty(),
       filamentType: empty(),
@@ -70,8 +80,12 @@ vi.mock("@/lib/prisma", () => {
       orderLineLink: { findMany: vi.fn(async () => h.state.lineLinks) },
       orderFinanceSnapshot: { deleteMany: vi.fn(async () => ({ count: 0 })) },
       $executeRawUnsafe: vi.fn(async () => 0),
+      $queryRawUnsafe: vi.fn(async () => []),
     },
-    remotePrisma: { manualOrder: { findMany: vi.fn(async () => h.state.manualOrders) } },
+    remotePrisma: {
+      manualOrder: { findMany: vi.fn(async () => h.state.manualOrders) },
+      $queryRawUnsafe: vi.fn(async () => []),
+    },
   };
 });
 vi.mock("@/services/shopify-settings", () => ({ getShopifyCredentials: vi.fn(async () => ({})) }));
@@ -83,9 +97,13 @@ vi.mock("@/services/shopify-client", () => ({
     }
   },
 }));
+vi.mock("@/services/n11-settings", () => ({ n11KimligiVarsa: async () => null }));
 vi.mock("@/services/trendyol-settings", () => ({ getTrendyolCredentials: vi.fn(async () => ({})) }));
 vi.mock("@/services/trendyol-client", () => ({
   TrendyolClient: class {
+    async listClaims() {
+      return { content: [], totalPages: 1 };
+    }
     async listOrders() {
       return { content: h.state.trendyolCall++ === 0 ? h.state.trendyolOrders : [] };
     }
@@ -150,6 +168,7 @@ async function fetchOrders(): Promise<any> {
 
 beforeEach(() => {
   h.state.products = [];
+  h.state.settings = [];
   h.state.manualOrders = [];
   h.state.trendyolOrders = [];
   h.state.trendyolCall = 0;
@@ -222,6 +241,35 @@ describe("sipariş satırı ↔ ürün eşleştirmesi", () => {
 describe("siparişe özel maliyet", () => {
   const tutarMaliyeti = (tutar: number) =>
     JSON.stringify({ mod: "tutar", tutar, ekFilamentler: [], packagingOptionId: null, nylonLevel: null, tapeUsed: null });
+
+  it("kodsuz satırın elle girilen maliyeti ve kârı başka siparişin barkoduna bağlı kalmaz", async () => {
+    const first = trendyolOrder({ productName: "Kodsuz set", commission: 21 });
+    h.state.trendyolOrders = [first];
+    h.state.settings = [
+      { key: "vatRate", value: "10" },
+      { key: "cardPrice", value: "80" },
+      { key: "cardQty", value: "10" },
+    ];
+    const [raw] = (await fetchOrders()).orders;
+    h.state.lineCosts = [{
+      platform: "trendyol", externalOrderId: raw.id,
+      lineKey: raw.items[0].satirAnahtari, lineName: "Kodsuz set",
+      costJson: tutarMaliyeti(30), desi: 1,
+    }];
+    h.state.trendyolCall = 0;
+    const [alone] = (await fetchOrders()).orders;
+    h.state.trendyolCall = 0;
+    h.state.trendyolOrders = [first, { ...trendyolOrder({ barcode: "DIGER" }), id: 2, orderNumber: "TY-2" }];
+    const together = (await fetchOrders()).orders.find((o: any) => o.id === raw.id);
+    expect(alone.items[0].ozelMaliyet).toBe(true);
+    expect(alone.profit).not.toBeNull();
+    expect(alone.profit).toBe(together.profit);
+    h.state.trendyolCall = 0;
+    h.state.trendyolOrders = [first];
+    h.state.settings = [];
+    const [defaults] = (await fetchOrders()).orders;
+    expect(alone.profit).not.toBe(defaults.profit);
+  });
 
   it("eşleşmeyen satır: özel maliyet uygulanır, kâr eksik kalmaz", async () => {
     h.state.trendyolOrders = [trendyolOrder({ commission: 21, barcode: "ESKI-1" })];

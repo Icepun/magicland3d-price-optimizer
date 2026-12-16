@@ -1,3 +1,5 @@
+import { GIDER_ISTEK_KIMLIGI, giderOdemeTarihi } from "@/core/gider-odeme";
+import { tlToKurus } from "./monthly-finance";
 import { randomUUID } from "node:crypto";
 import { NextResponse } from "next/server";
 import { z } from "zod";
@@ -77,18 +79,29 @@ export async function deleteCategory(id: string) {
 
 /* ─────────────────────── Tekrarlayan giderler ─────────────────────── */
 
+const tekrarTarihi = z.string().trim().transform(giderOdemeTarihi).pipe(z.date({ message: "Ödeme tarihi geçersiz." }));
 export const RecurringInput = z.object({
   name: z.string().trim().min(1, "Gider adı boş olamaz").max(120),
   category: z.string().trim().max(60).nullable().optional(),
-  amount: z.number().finite().positive("Tutar sıfırdan büyük olmalı").max(21_474_836.47),
+  amount: z.number().finite().min(0.005, "Tutar en az bir kuruşa yuvarlanmalı").max(21_474_836.47),
   dayOfMonth: z.number().int().min(1).max(31),
-  startsAt: z.coerce.date(),
-  endsAt: z.coerce.date().nullable().optional(),
+  startsAt: tekrarTarihi,
+  endsAt: tekrarTarihi.nullable().optional(),
   isActive: z.boolean().optional(),
   note: z.string().trim().max(500).nullable().optional(),
   /** Üretilen kayıtların KDV oranı (Yok / %1 / %10 / %20). Boş = KDV indirilmez. */
   vatRate: GiderKdvOraniInput,
-});
+}).refine(v => v.endsAt == null || v.endsAt >= v.startsAt, "Bitiş başlangıçtan önce olamaz.");
+
+export const NewRecurringInput = RecurringInput.and(z.object({
+  requestId: z.string().regex(GIDER_ISTEK_KIMLIGI, "İşlem kimliği geçersiz.").optional(),
+}));
+
+class TekrarHatasi extends Error {
+  constructor(message: string, readonly status: number) {
+    super(message);
+  }
+}
 
 export interface TekrarSatiri {
   id: string;
@@ -128,36 +141,46 @@ export async function listRecurring(): Promise<TekrarSatiri[]> {
 }
 
 export async function createRecurring(input: z.infer<typeof RecurringInput>) {
+  return (await createRecurringOnce(input)).rows;
+}
+
+/** Ağ yanıtı kaybolunca aynı formun tekrar gönderimi ikinci bir aylık kural oluşturmamalı. */
+export async function createRecurringOnce(input: z.infer<typeof NewRecurringInput>) {
   const now = toDbDate(new Date());
-  await remotePrisma.$executeRawUnsafe(
+  const id = input.requestId ? "rec:" + input.requestId : randomUUID();
+  const amountKurus = tlToKurus(input.amount);
+  const vatRate = gecerliGiderKdvOrani(input.vatRate);
+  const inserted = await remotePrisma.$executeRawUnsafe(
     `INSERT INTO "RecurringExpense"
        ("id","name","category","amountKurus","dayOfMonth","startsAt","endsAt","isActive","note","vatRate","createdAt","updatedAt")
-     VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`,
-    randomUUID(),
-    input.name,
-    input.category ?? null,
-    Math.round(input.amount * 100),
-    input.dayOfMonth,
-    toDbDate(input.startsAt),
-    input.endsAt ? toDbDate(input.endsAt) : null,
-    input.isActive === false ? 0 : 1,
-    input.note ?? null,
-    gecerliGiderKdvOrani(input.vatRate),
-    now,
-    now
+     VALUES (?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT("id") DO NOTHING`,
+    id, input.name, input.category ?? null, amountKurus, input.dayOfMonth, toDbDate(input.startsAt),
+    input.endsAt ? toDbDate(input.endsAt) : null, input.isActive === false ? 0 : 1,
+    input.note ?? null, vatRate, now, now
   );
-  return listRecurring();
+  const rows = await listRecurring();
+  if (!inserted) {
+    const saved = rows.find(row => row.id === id);
+    if (!saved || saved.name !== input.name || saved.category !== (input.category ?? null)
+      || saved.amount !== amountKurus / 100 || saved.dayOfMonth !== input.dayOfMonth
+      || saved.startsAt !== input.startsAt.toISOString() || saved.endsAt !== (input.endsAt?.toISOString() ?? null)
+      || saved.isActive !== (input.isActive !== false) || saved.note !== (input.note ?? null)
+      || saved.vatRate !== vatRate) {
+      throw new TekrarHatasi("Sabit gider farklı bilgilerle kaydedilmiş. Listeyi yenileyip kontrol et.", 409);
+    }
+  }
+  return { rows, created: inserted === 1 };
 }
 
 export async function updateRecurring(id: string, input: z.infer<typeof RecurringInput>) {
-  await remotePrisma.$executeRawUnsafe(
+  const updated = await remotePrisma.$executeRawUnsafe(
     `UPDATE "RecurringExpense"
         SET "name"=?, "category"=?, "amountKurus"=?, "dayOfMonth"=?, "startsAt"=?, "endsAt"=?,
             "isActive"=?, "note"=?, "vatRate"=?, "updatedAt"=?
       WHERE "id"=?`,
     input.name,
     input.category ?? null,
-    Math.round(input.amount * 100),
+    tlToKurus(input.amount),
     input.dayOfMonth,
     toDbDate(input.startsAt),
     input.endsAt ? toDbDate(input.endsAt) : null,
@@ -167,6 +190,7 @@ export async function updateRecurring(id: string, input: z.infer<typeof Recurrin
     toDbDate(new Date()),
     id
   );
+  if (!updated) throw new TekrarHatasi("Sabit gider bulunamadı. Listeyi yenile.", 404);
   return listRecurring();
 }
 
@@ -199,6 +223,8 @@ export async function deleteRecurring(id: string) {
 }
 
 export function expenseAdminValidationError(error: unknown) {
+  if (error instanceof TekrarHatasi) return NextResponse.json({ error: error.message }, { status: error.status });
+  if (error instanceof SyntaxError) return NextResponse.json({ error: "Geçersiz bilgi" }, { status: 400 });
   if (!(error instanceof z.ZodError)) return null;
   return NextResponse.json(
     { error: error.issues[0]?.message ?? "Geçersiz bilgi" },

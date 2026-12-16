@@ -100,7 +100,11 @@ export function countsInSummary(order: FilterableOrder): boolean {
  * Sipariş SATIŞ sayılır mı (dönemden bağımsız) — "bugün/dün" toplamları bunu kullanır: ayın
  * 1'inde dünün siparişleri önceki aydır ama "Dün" kutusunda yine sayılmalı.
  */
-export function countsAsSale(order: FilterableOrder): boolean {
+export type SaleStatus = Pick<FilterableOrder, "outsideWindow" | "statusUnknown" | "dataIncomplete" | "currency"> & {
+  statusKind: string;
+};
+
+export function countsAsSale(order: SaleStatus): boolean {
   // Listede duran eski açık elle sipariş kendi ayında sayıldı (sunucu da saymıyor).
   if (order.outsideWindow) return false;
   if (order.statusKind === "cancelled") return false;

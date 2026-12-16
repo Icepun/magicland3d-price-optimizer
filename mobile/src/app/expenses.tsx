@@ -1,6 +1,6 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import * as Haptics from "expo-haptics";
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { Alert, ScrollView, StyleSheet, View } from "react-native";
 
 import { Chip, Pill } from "@/components/kit/Chip";
@@ -8,6 +8,7 @@ import { Button, EmptyState, ErrorState, FadeInView, Glass, IconButton, Input, M
 import {
   PERIYOTLAR,
   araliktakiler,
+  ileriTarihliGiderler,
   aylaraGore,
   donemOzeti,
   kategoriDagilimi,
@@ -15,9 +16,11 @@ import {
   type GiderSatiri,
   type PeriyotTipi,
 } from "@core/expense-view";
+import { giderOdemeTarihi } from "@core/gider-odeme";
 import { GIDER_KDV_ORANLARI, giderKdvEtiketi } from "@core/gider-kdv";
 import {
   createActualExpense,
+  yeniGiderIstekKimligi,
   deleteActualExpense,
   getActualExpenses,
   getExpenseCategories,
@@ -31,6 +34,7 @@ import { color, space } from "@/theme/tokens";
 
 interface Draft {
   id: string | null;
+  requestId?: string;
   name: string;
   amount: string;
   paidDate: string;
@@ -58,7 +62,7 @@ function todayInIstanbul(): string {
 }
 
 function emptyDraft(): Draft {
-  return { id: null, name: "", amount: "", paidDate: todayInIstanbul(), category: "", note: "", vatRate: null };
+  return { id: null, requestId: yeniGiderIstekKimligi(), name: "", amount: "", paidDate: todayInIstanbul(), category: "", note: "", vatRate: null };
 }
 
 function expenseDraft(expense: ActualExpense): Draft {
@@ -75,16 +79,6 @@ function expenseDraft(expense: ActualExpense): Draft {
     note: expense.note ?? "",
     vatRate: expense.vatRate ?? null,
   };
-}
-
-function paidDateIso(value: string): string | null {
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) return null;
-  const date = new Date(`${value}T12:00:00.000+03:00`);
-  if (!Number.isFinite(date.getTime())) return null;
-  const parts = new Intl.DateTimeFormat("en-CA", { timeZone: "Europe/Istanbul", year: "numeric", month: "2-digit", day: "2-digit" }).formatToParts(date);
-  const part = (type: Intl.DateTimeFormatPartTypes) => parts.find((item) => item.type === type)?.value ?? "";
-  if (`${part("year")}-${part("month")}-${part("day")}` !== value) return null;
-  return date.toISOString();
 }
 
 /**
@@ -106,7 +100,7 @@ export default function ExpensesScreen() {
   const save = useMutation({
     mutationFn: async (value: Draft) => {
       const amount = parseTrNumber(value.amount);
-      const paidAt = paidDateIso(value.paidDate);
+      const paidAt = giderOdemeTarihi(value.paidDate)?.toISOString();
       if (!value.name.trim()) throw new Error("Gider adı boş olamaz.");
       if (value.name.trim().length > 120) throw new Error("Gider adı en fazla 120 karakter olabilir.");
       if (amount == null || amount <= 0) throw new Error("Tutar sıfırdan büyük olmalı.");
@@ -123,11 +117,11 @@ export default function ExpensesScreen() {
         vatRate: value.vatRate,
       };
       if (value.id) await updateActualExpense(value.id, input);
-      else await createActualExpense(input);
+      else await createActualExpense(input, value.requestId);
     },
-    onSuccess: () => {
+    onSuccess: (_, submitted) => {
       void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
-      setDraft(null);
+      setDraft(current => current === submitted ? null : current);
       refreshFinance();
     },
     onError: (error) => Alert.alert("Kaydedilemedi", error instanceof Error ? error.message : "Bilinmeyen hata"),
@@ -135,8 +129,8 @@ export default function ExpensesScreen() {
 
   const remove = useMutation({
     mutationFn: deleteActualExpense,
-    onSuccess: () => {
-      setDraft(null);
+    onSuccess: (_, id) => {
+      setDraft(current => current?.id === id ? null : current);
       refreshFinance();
     },
     onError: (error) => Alert.alert("Silinemedi", error instanceof Error ? error.message : "Bilinmeyen hata"),
@@ -149,11 +143,15 @@ export default function ExpensesScreen() {
    * "bu ay", Türkiye takvimine göre. Ekran bir tur TÜM ZAMANLARIN toplamını gösteriyordu;
    * kullanıcı aylık bakıyor ("PC'deki gibi aylık olması lazım").
    *
-   * "Şimdi" = listenin çekildiği an (`dataUpdatedAt`): render sırasında `Date.now()` React
-   * Compiler hatası verir. Liste her kayıtta yeniden çekildiği için sınır güncel kalır.
+   * Sayfa gece açık kalırsa yeni güne geçmek için tekrar veri indirmek gerekmez.
    */
   const [periyot, setPeriyot] = useState<PeriyotTipi>("ay");
-  const simdi = expensesQuery.dataUpdatedAt;
+  const [saat, setSaat] = useState(() => Date.now());
+  useEffect(() => {
+    const timer = setInterval(() => setSaat(Date.now()), 60_000);
+    return () => clearInterval(timer);
+  }, []);
+  const simdi = Math.max(saat, expensesQuery.dataUpdatedAt);
   const donem = useMemo(() => {
     const satirlar: (GiderSatiri & { kaynak: ActualExpense })[] = (expensesQuery.data ?? []).map((e) => ({
       id: e.id,
@@ -169,7 +167,7 @@ export default function ExpensesScreen() {
     const icindekiler = araliktakiler(satirlar, aralik.basMs, aralik.sonMs);
     return {
       ozet: donemOzeti(satirlar, aralik),
-      aylar: aylaraGore(icindekiler),
+      aylar: [...aylaraGore(icindekiler), ...ileriTarihliGiderler(satirlar, simdi)],
       kategoriler: kategoriDagilimi(icindekiler, () => color.accent),
     };
   }, [expensesQuery.data, periyot, simdi]);

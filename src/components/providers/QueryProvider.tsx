@@ -2,7 +2,8 @@
 
 import { QueryClient, QueryClientProvider, focusManager } from "@tanstack/react-query";
 import { useEffect, useState } from "react";
-import { gizlilikAbone, pencereGizliMi, pencereSinyaliVar } from "@/lib/pencere-gorunur";
+import { gizlilikAbone, pencereGizliMi, pencereHareketiniIzle, pencereSinyaliVar } from "@/lib/pencere-gorunur";
+import { uyanisiIzle } from "@/lib/uyanis";
 import { StartupSync } from "./StartupSync";
 import { GlobalBusyOverlay } from "@/components/ui/global-busy-overlay";
 import { PerfHud } from "@/components/perf/PerfHud";
@@ -59,14 +60,14 @@ export function QueryProvider({ children }: { children: React.ReactNode }) {
     });
   }, []);
 
-  // Bilgisayar uyanınca sayfa silinmez; görünen bütün veriler arka planda tazelenir.
-  useEffect(() => {
-    const kopru = typeof window === "undefined" ? undefined : window.trendyolPriceOptimizer?.uygulama;
-    if (!kopru) return;
-    return kopru.onUyanis(() => {
-      void queryClient.invalidateQueries();
-    });
-  }, [queryClient]);
+  useEffect(pencereHareketiniIzle, []);
+
+  useEffect(() => uyanisiIzle(queryClient, {
+    ag: window,
+    gizli: pencereGizliMi,
+    gorunurluk: gizlilikAbone,
+    onUyanis: window.trendyolPriceOptimizer?.uygulama?.onUyanis,
+  }), [queryClient]);
 
   return (
     <QueryClientProvider client={queryClient}>

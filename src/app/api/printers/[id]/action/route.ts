@@ -6,12 +6,13 @@ import { jsonError } from "@/lib/api-error";
 import {
   moonrakerControl, moonrakerStartExisting, moonrakerSetSpeed, moonrakerSetLight,
   moonrakerSetPauseAtLayer, moonrakerChangeFilament, fetchMoonrakerCaps, fetchMoonrakerStatus,
-  moonrakerExcludeObject, moonrakerUnexcludeObject,
+  moonrakerExcludeObject, moonrakerExcludeObjects, moonrakerUnexcludeObject, type ExcludeSonucu,
 } from "@/core/printers/moonraker";
-import { bambuControl, bambuSetSpeedLevel, bambuSkipObjects, getBambuStatus, BAMBU_SPEED_LEVELS } from "@/core/printers/bambu";
-import { bambuParcaBilgisi } from "@/lib/bambu-parts";
+import { bambuControl, bambuSetSpeedLevel, BAMBU_SPEED_LEVELS } from "@/core/printers/bambu";
+import { bambuCanliIptal } from "@/lib/bambu-parts";
 import { validateSpeedChange, validatePauseLayer } from "@/core/printers/controls";
 import { bumpMoonrakerStatus, bumpBambuStatus } from "@/core/printers/status-cache";
+import { tryAcquirePrintLock, releasePrintLock } from "@/core/printers/print-lock";
 
 /** Yetenekler o an okunamadı — "desteklemiyor" DEĞİL, "şu an bilinmiyor". */
 const NOT_DISCOVERED = "Yazıcı şu an yanıt vermiyor — biraz sonra tekrar dene.";
@@ -24,6 +25,8 @@ const Schema = z.object({
   ]),
   /** Parça iptali: yazıcının bildirdiği HAM nesne adı (istemci uydurmaz, listeden gelir). */
   objectName: z.string().optional(),
+  objectNames: z.array(z.string().min(1)).min(1).optional(),
+  jobKey: z.string().min(1).optional(),
   filename: z.string().optional(),
   /** speed: Moonraker'da yüzde (%50–200 kademeleri), Bambu'da profil (1–4). */
   speedPercent: z.number().optional(),
@@ -34,6 +37,13 @@ const Schema = z.object({
   layer: z.number().nullable().optional(),
 });
 
+function iptalYaniti(sonuclar: { name: string; durum: ExcludeSonucu }[]) {
+  const results = sonuclar.map(({ name, durum }) => ({ name, durum }));
+  const bekliyor = results.some(r => r.durum === "sirada");
+  const verified = results.every(r => r.durum === "atlandi");
+  return NextResponse.json({ ok: verified || bekliyor, verified, bekliyor, results }, { status: bekliyor ? 202 : 200 });
+}
+
 export async function POST(req: NextRequest, { params }: { params: Promise<{ id: string }> }) {
   try {
     await ensureRuntimeSchema();
@@ -43,8 +53,12 @@ export async function POST(req: NextRequest, { params }: { params: Promise<{ id:
 
     const cfg = await prisma.printerConfig.findUnique({ where: { id } });
     if (!cfg) return NextResponse.json({ error: "Yazıcı bulunamadı" }, { status: 404 });
+    if (!cfg.enabled) return NextResponse.json({ error: "Yazıcı devre dışı." }, { status: 409 });
 
-    if (cfg.type === "bambu") {
+    if (body.objectNames && (action !== "excludeObject" || body.objectName !== undefined)) {
+      return NextResponse.json({ error: "Geçersiz parça seçimi." }, { status: 400 });
+    }
+    if (cfg.type === "bambu" || cfg.brand === "bambu") {
       if (!cfg.accessCode || !cfg.serial) {
         return NextResponse.json({ error: "Kurulum tamamlanmadı — access code ve seri no gerekiyor." }, { status: 400 });
       }
@@ -69,19 +83,15 @@ export async function POST(req: NextRequest, { params }: { params: Promise<{ id:
        * yazıcıya hiç gitmez). Bambu'da geri alma YOK: atlanan parça bir daha basılmaz.
        */
       if (action === "excludeObject") {
-        const kimlik = Number((body.objectName ?? "").trim());
-        if (!Number.isFinite(kimlik) || kimlik <= 0) {
-          return NextResponse.json({ error: "Parça seçilmedi." }, { status: 400 });
+        if (!body.jobKey) return NextResponse.json({ error: "Parça listesini yeniden aç." }, { status: 409 });
+        try {
+          const r = await bambuCanliIptal(cfg.id, cfg.host, cfg.accessCode, cfg.serial, body.jobKey,
+            body.objectNames ?? [body.objectName ?? ""]);
+          bumpBambuStatus(cfg.host, cfg.serial);
+          return iptalYaniti(r);
+        } catch (e) {
+          return jsonError(e, 409);
         }
-        const s = await getBambuStatus(cfg.host, cfg.accessCode, cfg.serial);
-        const bilgi = s.filename ? await bambuParcaBilgisi(cfg.id, s.filename) : null;
-        if (!bilgi?.etiketli || !bilgi.nesneler.some((n) => n.id === kimlik)) {
-          return NextResponse.json({ error: "Bu parça şu anki baskıda bulunamadı." }, { status: 400 });
-        }
-        // Duraklatılmışken gönderilmez — baskı devam edince gönderilir (bkz. bambuSkipObjects).
-        const r = await bambuSkipObjects(cfg.host, cfg.accessCode, cfg.serial, [kimlik]);
-        bumpBambuStatus(cfg.host, cfg.serial);
-        return NextResponse.json({ ok: true, bekliyor: !!r.bekliyor });
       }
       if (action === "unexcludeObject") {
         return NextResponse.json({ error: "Bambu'da atlanan parça geri alınamaz." }, { status: 400 });
@@ -109,9 +119,16 @@ export async function POST(req: NextRequest, { params }: { params: Promise<{ id:
       if (!filename) return NextResponse.json({ error: "Dosya seçilmedi" }, { status: 400 });
       // Marka-doğru başlatma: Snapmaker U1 native WITH_PARAMETERS akışına girmezse sahte
       // "filament runout" (id=523) verir — düz moonrakerStart bu yüzden yeterli değil.
-      await moonrakerStartExisting(cfg.host, cfg.port, filename, cfg.brand);
-      bumpMoonrakerStatus(cfg.host, cfg.port);
-      return NextResponse.json({ ok: true });
+      if (!tryAcquirePrintLock(id)) {
+        return NextResponse.json({ error: "Yazıcı için başka bir işlem sürüyor." }, { status: 409 });
+      }
+      try {
+        await moonrakerStartExisting(cfg.host, cfg.port, filename, cfg.brand);
+        return NextResponse.json({ ok: true });
+      } finally {
+        releasePrintLock(id);
+        bumpMoonrakerStatus(cfg.host, cfg.port);
+      }
     }
 
     if (action === "speed") {
@@ -181,10 +198,24 @@ export async function POST(req: NextRequest, { params }: { params: Promise<{ id:
      * hariç tutulduğunu teyit eder. Klipper uydurma adı hatasız kabul ettiği için bu şart.
      */
     if (action === "excludeObject" || action === "unexcludeObject") {
+      if (!body.jobKey) return NextResponse.json({ error: "Parça listesini yeniden aç." }, { status: 409 });
+      if (body.objectNames) {
+        try {
+          const r = await moonrakerExcludeObjects(cfg.host, cfg.port, body.objectNames, body.jobKey);
+          bumpMoonrakerStatus(cfg.host, cfg.port);
+          return iptalYaniti(r);
+        } catch (e) {
+          return jsonError(e, 409);
+        }
+      }
       const ad = (body.objectName ?? "").trim();
       if (!ad) return NextResponse.json({ error: "Parça seçilmedi." }, { status: 400 });
-      if (action === "excludeObject") await moonrakerExcludeObject(cfg.host, cfg.port, ad);
-      else await moonrakerUnexcludeObject(cfg.host, cfg.port, ad);
+      if (action === "excludeObject") {
+        const { verified, bekliyor } = await moonrakerExcludeObject(cfg.host, cfg.port, ad, body.jobKey);
+        bumpMoonrakerStatus(cfg.host, cfg.port);
+        return NextResponse.json({ ok: true, verified, bekliyor }, { status: bekliyor ? 202 : 200 });
+      }
+      await moonrakerUnexcludeObject(cfg.host, cfg.port, ad, body.jobKey);
       bumpMoonrakerStatus(cfg.host, cfg.port);
       return NextResponse.json({ ok: true });
     }

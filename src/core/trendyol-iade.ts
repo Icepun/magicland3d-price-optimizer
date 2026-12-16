@@ -158,12 +158,12 @@ const kurus = (tl: number) => Math.round(tl * 100) / 100;
  * satırı aşıyor, fiyat geçersiz) null döner — çağıran eski davranışa (yalnız işaret) düşer.
  */
 export function trendyolKismiIade(
-  satirlar: ReadonlyArray<{
+  satirlar: readonly {
     id?: string | number | null;
     lineId?: string | number | null;
     quantity?: number | string | null;
     price?: number | string | null;
-  }>,
+  }[],
   iade: TrendyolPaketIadesi | undefined,
   paketTutari: number
 ): TrendyolKismiIade | null {

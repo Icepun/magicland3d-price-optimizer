@@ -275,6 +275,11 @@ describe("MADDE 15 — iptal onayı neyi kaybettiğini söyler", () => {
 });
 
 describe("MADDE 18 — üst özet", () => {
+  it("bekleyen kart bağlantı hatası üretmez ve baskı komutlarını açmaz", () => {
+    const p = printer({ online: false, connection: "pending", status: "idle", job: null });
+    expect(troubleList([p])).toEqual([]);
+    expect(transportControls(p)).toEqual({ canStart: false, canResume: false, canCancel: false, canPause: false });
+  });
   const nowMs = 1_000_000;
 
   it("sıradaki bitiş EN YAKIN baskıdır", () => {

@@ -120,6 +120,12 @@ export function SiparisDokumKarti({
       />
     );
   }
+  if (d.kismiIadeKargo != null && d.kismiIadeKargo > 0) {
+    ekle(
+      "kismi-iade-kargo",
+      <Satir ad="Kısmi iade dönüş kargosu" rozet={<Pill color={color.good}>gerçek</Pill>} tutar={d.kismiIadeKargo} />
+    );
+  }
   if (d.fazlaDesi) {
     ekle(
       "fazla-desi",
@@ -292,7 +298,8 @@ function IadeDokumu({ d, baslangic }: { d: SiparisDokumu; baslangic: number }) {
           <Satir ad="KDV indirimi" tutar={z.inputVatCredit} isaret="+" ton="good" />
         </FadeInView>
       ) : null}
-      {z.cargoRuleMissing ? <Not metin="Gidiş kargosu için kural yok — zarar eksik olabilir." vurgu /> : null}
+      {z.cargoRuleMissing ? <Not metin="Gidiş kargosu belirlenemedi. İade zararı eksik olabilir." vurgu /> : null}
+      {z.returnCargoMissing ? <Not metin="Dönüş kargosu belirlenemedi. İade zararı eksik olabilir." vurgu /> : null}
       <View style={styles.cizgi} />
       <View style={styles.satir}>
         <Txt v="bodyStrong">İade zararı</Txt>

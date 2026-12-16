@@ -19,21 +19,23 @@ type MiniBatchClient = {
   batch: (stmts: unknown[], mode?: string) => Promise<unknown>;
 };
 
-let cached: MiniBatchClient | null = null;
-let tried = false;
+let istemci: Promise<MiniBatchClient | null> | undefined;
 
-async function getClient(): Promise<MiniBatchClient | null> {
-  if (tried) return cached;
-  tried = true;
+function getClient(): Promise<MiniBatchClient | null> {
+  // İlk import sürerken eşzamanlı ikinci çağrı da aynı sonucu beklesin.
+  return istemci ??= istemciyiKur();
+}
+
+async function istemciyiKur(): Promise<MiniBatchClient | null> {
   try {
-    if (process.env.MLHUB_NO_BATCH_WRITE === "1") return (cached = null);
+    if (process.env.MLHUB_NO_BATCH_WRITE === "1") return null;
     const usingReplica =
       Boolean(process.env.TURSO_REPLICA_PATH?.trim()) &&
       process.env.TURSO_DISABLE_EMBEDDED_REPLICA?.trim() !== "1";
     const url = process.env.TURSO_DATABASE_URL?.trim();
-    if (usingReplica || !url) return (cached = null);
+    if (usingReplica || !url) return null;
     const mod = await import("@libsql/client");
-    cached = mod.createClient({
+    return mod.createClient({
       url: url.replace(/^libsql:\/\//i, "https://").replace(/^wss?:\/\//i, "https://"),
       authToken: process.env.TURSO_AUTH_TOKEN?.trim() || undefined,
       // ZAMAN AŞIMI ŞART (19 Kas 2026 denetimi): bu istemcide hiç yoktu. Yarı ölü bir sokette
@@ -43,9 +45,8 @@ async function getClient(): Promise<MiniBatchClient | null> {
       fetch: zamanAsimliFetch,
     } as Parameters<typeof mod.createClient>[0]) as unknown as MiniBatchClient;
   } catch {
-    cached = null;
+    return null;
   }
-  return cached;
 }
 
 /**
@@ -54,6 +55,24 @@ async function getClient(): Promise<MiniBatchClient | null> {
  */
 export async function batchWrite(statements: BatchStatement[]): Promise<boolean> {
   return (await batchWriteDurumu(statements)) === "ok";
+}
+
+/** Birbirinden bağımsız ürün dilimlerini tek işlemde yaz. Bağlantı hatasını yeni bir
+ * yazma denemesine dönüştürme. Yalnız gerçekten eşleşen satırları say. */
+export async function batchUpdateCount(statements: BatchStatement[]): Promise<number | null> {
+  const client = await getClient();
+  if (!client) return null;
+  const results = await client.batch(statements, "write") as { rowsAffected: number }[];
+  return results.reduce((sum, result) => sum + result.rowsAffected, 0);
+}
+
+/** Aynı işlemde yazıp son sorgunun sonucunu al. null yalnız toplu istemci kullanılamıyorsa
+ * döner. Ağda yanıt kaybolduysa hata üst katmana ulaşmalı, işlem parçalara bölünmemeli. */
+export async function batchWriteReturning<T>(statements: readonly BatchStatement[]): Promise<T[] | null> {
+  const client = await getClient();
+  if (!client) return null;
+  const results = await client.batch([...statements], "write") as { rows: T[] }[];
+  return results[results.length - 1].rows;
 }
 
 /** Toplu isteğin tavan süresi. En büyük meşru iş (24 MB'lık kolon taşıma) ~4 sn sürüyor. */

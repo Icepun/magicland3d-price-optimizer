@@ -16,7 +16,7 @@ import {
   jobImageCandidates,
   pickImage,
   slotLabel,
-  connectionNotice,
+  connectionNotice, panelYoklamaMs,
   formatClock,
   formatRemaining,
   intraLayerFraction,
@@ -202,6 +202,7 @@ describe("MADDE 7 — katman rozeti ve nozul noktası", () => {
     expect(bedFrameFor("elegoo", "Neptune 4 Plus")?.maxX).toBe(320);
     expect(bedFrameFor("snapmaker", "U1")?.maxX).toBe(270);
     expect(bedFrameFor("bambu", "A1")?.maxX).toBe(256);
+    expect(bedFrameFor("bambu", "A2L")).toEqual({ minX: 0, minY: 0, maxX: 330, maxY: 320 });
   });
 });
 
@@ -410,6 +411,20 @@ describe("MADDE 3 — görsel zinciri: biri düşerse sıradakine geçilir", () 
  * Çözüm baskının bittiği ANI yakalamak. Bu karar sessizce bozulursa kimse fark etmez —
  * bu yüzden burada kilitli.
  */
+describe("durumu beklenen yazıcı", () => {
+  it("beklerken bağlantı hatası veya tekrar dene düğmesi göstermez", () => {
+    expect(connectionNotice("pending", false)).toMatchObject({ title: "Durum bekleniyor", action: "none" });
+    expect(resolveStatusVisual({ type: "bambu", connection: "pending", online: false, status: "idle" }).tone).toBe("pending");
+  });
+  it("bekleme bitince aktif ve boşta yenileme aralıklarına döner", () => {
+    const idle = { status: "idle", connection: "ok" } as PanelPrinter;
+    expect(panelYoklamaMs([{ ...idle, connection: "pending" }])).toBe(1000);
+    expect(panelYoklamaMs([idle], true)).toBe(1000);
+    expect(panelYoklamaMs([{ ...idle, status: "printing" }])).toBe(2000);
+    expect(panelYoklamaMs([idle])).toBe(15000);
+  });
+});
+
 describe("baskiYeniBittiMi", () => {
   it("basıyordu → bitti: YAKALANIR", () => {
     expect(baskiYeniBittiMi("printing", "finished")).toBe(true);

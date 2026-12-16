@@ -1,24 +1,17 @@
 import { NextResponse } from "next/server";
+import { warmupResponse } from "@/lib/route-warmup";
 import { kisaNeden } from "@/core/yazici-uyari";
-import { prisma, remotePrisma } from "@/lib/prisma";
+import { remotePrisma } from "@/lib/prisma";
+import { bildirimleriBirlestir, bildirimSirasi, yaziciUyariMetni } from "@/core/bildirim-listesi";
+import { yaziciDurumuGuncel } from "@/lib/panel-bugun";
+import { parseDbDate } from "@/core/sqlite-date";
 import { ensureRuntimeSchema } from "@/lib/runtime-schema";
-import { swr } from "@/lib/route-cache";
-import { buildFilamentAlerts, groupSpools } from "@/core/filament-groups";
-import { loadFilamentSettings } from "@/lib/filament-settings";
+import { bildirimEnvanteri, envanterKayitlari, envanterKayitlariniDusur } from "@/lib/bildirim-envanter";
 import { masaustuKapaliOku, masaustundeKapali } from "@/lib/bildirim-tercihleri";
 import { okunmamisBildirimBellegi } from "@/lib/okunmamis-bildirimler";
 
-/**
- * Bildirim ucu — zil bunu SIK yoklar (~20 sn), bu yüzden turu ucuz tutulur:
- *
- *   - Kalıcı bildirim satırları ve yazıcı durumu HER istekte taze okunur (olay anı budur).
- *   - Düşük stok / sitede tükenen / azalan filament taraması KISA ÖMÜRLÜ önbellekten gelir:
- *     bu değerler dakikalar içinde değişir, her yoklamada dört tabloyu taramak gereksizdi.
- *
- * Eşiği ilk geçen stok/filament durumları ayrıca kalıcı satıra yazılır (lib/order-watch) →
- * telefona da düşer. O satırlar buradaki anlık uyarılarla AYNI kimliği taşır, aşağıda tek
- * kayda indirgenir (zilde çift görünmez).
- */
+/** Masaüstü zili ve arka plan, okunmamış olayları 8 saniye ve envanter
+ * taramasını 90 saniye paylaşır. Yazıcıların canlı durumu her zil isteğinde okunur. */
 export type AlertSeverity = "critical" | "warning" | "success";
 
 export interface AppAlert {
@@ -34,11 +27,10 @@ export interface AppAlert {
   /** Bu bilgisayarda kapatılmış türde (yalnız scope=events): arka plan ekrana çıkarmadan
       "bildirildi" sayar — tür sonradan açılınca eski olaylar birden patlamasın. */
   sessiz?: boolean;
+  olayId?: string;
+  hamTip?: string;
+  anlik?: boolean;
 }
-
-/** Stok/filament taraması bu kadar süre önbellekte kalır (zil 20 sn'de bir yokluyor). */
-const INVENTORY_TTL_MS = 90_000;
-const INVENTORY_CACHE_KEY = "notifications-inventory:v1";
 
 /** Kalıcı satırın tipi → zildeki simge grubu. */
 function alertTypeOf(type: string | null | undefined): AppAlert["type"] {
@@ -49,112 +41,27 @@ function alertTypeOf(type: string | null | undefined): AppAlert["type"] {
   return "order";
 }
 
-/** Düşük stok / sitede tükenen / azalan filament — ucuz ama her yoklamada gereksiz olan tarama. */
 async function inventoryAlerts(): Promise<AppAlert[]> {
-  const alerts: AppAlert[] = [];
-
-  const lowStock = await prisma.product.findMany({
-    // Sipariş üzerine üretilende stok 0 normaldir — uyarı üretmez (Panel ile aynı kural).
-    where: { isActive: true, hidden: false, madeToOrder: false, stock: { lte: 1 } },
-    select: { id: true, name: true, stock: true },
-    take: 50,
-  });
-  // Mağaza sayfası satışa kapanmış ürünler. İlan stokları normalde yüksek tutulduğu için
-  // 0'a düşmesi "farkında olmadan tükendi" demektir — uygulamadaki gerçek stoktan bağımsız
-  // olarak haber verilir. Sipariş üzerine üretilenler hariç (onlarda stok tutulmuyor).
-  const siteOutOfStock = await prisma.listing
-    .findMany({
-      where: {
-        platform: "shopify",
-        isActive: true,
-        stock: { lte: 0 },
-        product: { isActive: true, hidden: false, madeToOrder: false },
-      },
-      select: { id: true, product: { select: { id: true, name: true } } },
-      take: 50,
-    })
-    .catch(() => []);
-
-  for (const p of lowStock) {
-    const empty = p.stock <= 0;
-    alerts.push({
-      id: `stock-${p.id}`,
-      type: "stock",
-      severity: empty ? "critical" : "warning",
-      title: empty ? "Stok bitti" : "Stok kritik",
-      body: `${p.name} — ${p.stock} adet`,
-      href: `/products/${p.id}`,
-    });
-  }
-
-  for (const l of siteOutOfStock) {
-    if (!l.product) continue;
-    alerts.push({
-      id: `site-stock-${l.product.id}`,
-      type: "stock",
-      severity: "warning",
-      title: "Sitede stok bitti",
-      body: `${l.product.name} — mağaza sayfası satışa kapandı`,
-      href: `/products/${l.product.id}`,
-    });
-  }
-
-  // FİLAMENT — v37: gram eşiği DEĞİL, grup (tür ailesi + renk tonu) başına KAPALI MAKARA SAYISI.
-  //
-  // Makara sorgusu da bu try/catch'in İÇİNDE: bu blok patlarsa stok + yazıcı + sipariş uyarıları
-  // da sessizce yok olurdu (dış catch her şeyi yutuyor) — üstelik sonuç 90 sn önbelleğe girdiği
-  // için kayıp sonraki yoklamalara da taşınırdı; kullanıcı bildirimlerinin gittiğini fark etmezdi.
-  try {
-    const spools = await prisma.filamentSpool.findMany({
-      where: { isActive: true },
-      select: {
-        id: true, name: true, material: true, brand: true,
-        colorName: true, colorHex: true, colorKey: true,
-        totalGrams: true, remainingGrams: true, openedAt: true,
-      },
-    });
-    const filamentSettings = await loadFilamentSettings();
-    alerts.push(...buildFilamentAlerts(groupSpools(spools), filamentSettings));
-  } catch (filamentError) {
-    console.error("[notifications] filament uyarıları üretilemedi:", filamentError);
-  }
-
-  return alerts;
+  const [{ rows }, stored] = await Promise.all([bildirimEnvanteri(), envanterKayitlari()]);
+  const read = new Map(stored.filter((n) => n.acknowledgedAt).map((n) => [n.id, n.severity]));
+  return rows.filter((r) => read.get(r.id) !== r.severity)
+    .map((r) => ({ ...r, type: alertTypeOf(r.type), anlik: true }));
 }
 
-/** Yazıcı canlı durumu (relay yazar): hata = baskı durdu → acil; duraklatıldı = uyarı. */
 async function printerAlerts(): Promise<AppAlert[]> {
-  const printers = await remotePrisma.printerSnapshot
-    .findMany({
-      // Yalnız hata/duraklatılmış satırlar okunur — diğerleri zaten uyarı üretmiyor.
-      where: { status: { in: ["error", "paused"] } },
-      select: {
-        printerConfigId: true,
-        name: true,
-        status: true,
-        statusMessage: true,
-        online: true,
-        productName: true,
-      },
-    })
-    .catch(() => []);
-  // Silinmiş/kapatılmış yazıcının son durum satırı "hata"da kalmışsa zilde KALICI hayalet uyarı
-  // olurdu. Yalnız kayıtlı ve açık yazıcılar sayılır.
-  const kayitli =
-    printers.length === 0
-      ? new Set<string>()
-      : new Set(
-          (
-            await remotePrisma.printerConfig
-              .findMany({ where: { enabled: true }, select: { id: true } })
-              .catch(() => printers.map((p) => ({ id: p.printerConfigId })))
-          ).map((c) => c.id)
-        );
+  // Durum ve etkin cihazı aynı anda kontrol et. Silinmiş bir yazıcının
+  // eski hata satırı veya ulaşılamayan bir ayar kaydı canlı uyarı olmasın.
+  const printers = await remotePrisma.$queryRaw<Array<{
+    printerConfigId: string; name: string; status: string; statusMessage: string | null;
+    productName: string | null; updatedAt: Date | string | number;
+  }>>`SELECT s.printerConfigId, s.name, s.status, s.statusMessage, s.productName, s.updatedAt
+      FROM PrinterSnapshot s JOIN PrinterConfig c ON c.id = s.printerConfigId
+      WHERE c.enabled = 1 AND s.online = 1 AND s.status IN ('error', 'paused')`;
   const alerts: AppAlert[] = [];
+  const now = Date.now();
   for (const pr of printers) {
-    if (!kayitli.has(pr.printerConfigId)) continue;
-    const job = pr.productName ? ` — ${pr.productName}` : "";
-    const reason = pr.statusMessage ? ` · ${pr.statusMessage}` : "";
+    if (!yaziciDurumuGuncel(parseDbDate(pr.updatedAt)?.getTime() ?? null, now)) continue;
+    const body = yaziciUyariMetni(pr);
     // Neden biliniyorsa başlık onu söyler ("Filament bitti") — telefon bildirimiyle aynı kural.
     const neden = kisaNeden(pr.statusMessage);
     if (pr.status === "error") {
@@ -163,16 +70,18 @@ async function printerAlerts(): Promise<AppAlert[]> {
         type: "printer",
         severity: "critical",
         title: neden === "Baskı iptal edildi" ? neden : "Baskı hatayla durdu",
-        body: `${pr.name}${job}${reason}`,
+        body,
+        anlik: true,
         href: "/printers",
       });
-    } else if (pr.status === "paused" && pr.online) {
+    } else if (pr.status === "paused") {
       alerts.push({
         id: `printer-${pr.printerConfigId}-paused`,
         type: "printer",
         severity: "warning",
         title: neden ?? "Baskı duraklatıldı",
-        body: `${pr.name}${job}${reason}`,
+        body,
+        anlik: true,
         href: "/printers",
       });
     }
@@ -190,12 +99,15 @@ async function printerAlerts(): Promise<AppAlert[]> {
 async function storedAlerts(): Promise<AppAlert[]> {
   const stored = await okunmamisBildirimBellegi.al(() =>
     remotePrisma.notification
-      .findMany({ where: { acknowledgedAt: null }, orderBy: { createdAt: "desc" }, take: 100 })
-      .catch(() => [])
+      .findMany({
+        where: { acknowledgedAt: null }, orderBy: [{ createdAt: "desc" }, { id: "asc" }], take: 100,
+        select: { id: true, type: true, severity: true, title: true, body: true, href: true, createdAt: true },
+      })
   );
   return stored.map((n) => ({
     id: n.id,
     type: alertTypeOf(n.type),
+    hamTip: n.type ?? undefined,
     severity: (n.severity === "critical"
       ? "critical"
       : n.severity === "success"
@@ -210,8 +122,7 @@ async function storedAlerts(): Promise<AppAlert[]> {
 
 function withCounts(alerts: AppAlert[]) {
   // Sıralama: kritik (kırmızı) → uyarı (sarı) → başarı (yeşil)
-  const rank = (s: AlertSeverity) => (s === "critical" ? 0 : s === "warning" ? 1 : 2);
-  const sorted = [...alerts].sort((a, b) => rank(a.severity) - rank(b.severity));
+  const sorted = [...alerts].sort(bildirimSirasi);
   const critical = sorted.filter((a) => a.severity === "critical").length;
   const warning = sorted.filter((a) => a.severity === "warning").length;
   const success = sorted.filter((a) => a.severity === "success").length;
@@ -225,6 +136,7 @@ export async function GET(req: Request) {
   // scope=events: yalnız kalıcı OLAY satırları (tek sorgu). Masaüstü uygulamasının arka planı
   // işletim sistemi bildirimini bundan üretir — pencere kapalıyken bile çalışır.
   const eventsOnly = new URL(req.url).searchParams.get("scope") === "events";
+  const options = { headers: { "Cache-Control": "no-store" } };
 
   try {
     await ensureRuntimeSchema();
@@ -236,51 +148,46 @@ export async function GET(req: Request) {
       const olaylar = (await storedAlerts()).map((a) =>
         masaustundeKapali(a, kapali) ? { ...a, sessiz: true } : a
       );
-      return NextResponse.json(withCounts(olaylar));
+      return NextResponse.json(withCounts(olaylar), options);
     }
 
-    const live = [
-      ...(await swr(INVENTORY_CACHE_KEY, INVENTORY_TTL_MS, inventoryAlerts)),
-      ...(await printerAlerts()),
-    ];
-    const stored = await storedAlerts();
-
-    // Aynı kimlik hem anlık hem kalıcı gelebilir (stok/filament eşikleri). Anlık metin daha
-    // günceldir; kalıcı satırdan yalnız oluşturulma zamanı taşınır (yaş sınırı için gerekli).
-    const byId = new Map<string, AppAlert>();
-    for (const a of live) byId.set(a.id, a);
-    for (const s of stored) {
-      const existing = byId.get(s.id);
-      byId.set(s.id, existing ? { ...existing, createdAt: s.createdAt } : s);
+    const warmed = warmupResponse(req);
+    if (warmed) {
+      await inventoryAlerts();
+      return warmed;
     }
-    return NextResponse.json(
-      withCounts([...byId.values()].filter((a) => !masaustundeKapali(a, kapali)))
-    );
+    const [inventory, printers, stored] = await Promise.all([inventoryAlerts(), printerAlerts(), storedAlerts()]);
+    const all = bildirimleriBirlestir([...inventory, ...printers], stored, (a) => a.hamTip);
+    return NextResponse.json(withCounts(all.filter((a) => !masaustundeKapali(a, kapali))), options);
   } catch {
-    /* tablo yoksa boş dön */
-    return NextResponse.json(withCounts([]));
+    // Başarısız okumayı "hiç bildirim yok" sayma. İstemci son başarılı listeyi korur.
+    return NextResponse.json({ error: "Bildirimler okunamadı." }, { status: 503 });
   }
 }
 
-/**
- * Bildirim(ler)i "okundu" işaretle — KALICI (sipariş) bildirimleri için cihazlar-arası.
- * Anlık hesaplanan (stok/filament/yazıcı) id'ler hiçbir satırla eşleşmez → zararsız no-op
- * (onlar istemcide localStorage ile gizlenir).
- */
 export async function POST(req: Request) {
-  try {
-    const body = (await req.json()) as { ids?: unknown };
-    const ids = Array.isArray(body.ids) ? body.ids.filter((x): x is string => typeof x === "string") : [];
-    if (ids.length > 0) {
-      await ensureRuntimeSchema();
-      await remotePrisma.notification.updateMany({
-        where: { id: { in: ids } },
-        data: { acknowledgedAt: new Date() },
-      });
-      okunmamisBildirimBellegi.dusur(); // okundu işareti zilde hemen görünsün
-    }
-  } catch {
-    /* ignore */
+  const body = await req.json().catch(() => null) as { ids?: unknown } | null;
+  if (!Array.isArray(body?.ids) || !body.ids.length || body.ids.length > 25_000 ||
+      !body.ids.every((id) => typeof id === "string" && id.trim() && id.length <= 4096)) {
+    return NextResponse.json({ error: "Bildirim seçimi geçersiz." }, { status: 400 });
   }
-  return NextResponse.json({ ok: true });
+  const ids = [...new Set<string>(body.ids)];
+  try {
+    await ensureRuntimeSchema();
+    const queries = [];
+    const acknowledgedAt = new Date();
+    for (let i = 0; i < ids.length; i += 400) {
+      queries.push(remotePrisma.notification.updateMany({
+        where: { acknowledgedAt: null, id: { in: ids.slice(i, i + 400) } },
+        data: { acknowledgedAt },
+      }));
+    }
+    if (queries.length === 1) await queries[0];
+    else await remotePrisma.$transaction(queries);
+    okunmamisBildirimBellegi.dusur();
+    if (ids.some((id) => /^(stock|site-stock|filament|spool)-/.test(id))) envanterKayitlariniDusur();
+    return NextResponse.json({ ok: true });
+  } catch {
+    return NextResponse.json({ error: "Bildirimler okundu olarak kaydedilemedi." }, { status: 503 });
+  }
 }

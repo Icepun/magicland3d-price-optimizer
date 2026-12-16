@@ -1,5 +1,7 @@
 import { adRateSnapshot, adRateFor, reklamOraniYakindaOkunamadi } from "@/lib/ad-rate";
 import { prisma } from "@/lib/prisma";
+import { profitProductSelect, readOrderSettings } from "@/lib/order-queries";
+import { PROFIT_SETTING_KEYS } from "@/lib/pricing-inputs";
 import { resolveProductCost } from "@/core/product-cost";
 import type { FilamentFiyatlari } from "@/core/filament-karisimi";
 import {
@@ -25,13 +27,14 @@ import {
   type ReturnLossActual,
 } from "@/core/order-profit";
 import type { KargoBaglami } from "@/core/kargo-tarife";
-import { hepsiburadaKargoBaglami } from "@/core/siparis-kargo";
+import { hepsiburadaKargoBaglami, kargoBaglamiYaz } from "@/core/siparis-kargo";
+export { kargoBaglamiYaz };
 import type {
   CargoRuleInput,
   CommissionRuleInput,
   ExpenseRuleInput,
 } from "@/core/types";
-import { batchWrite } from "./libsql-batch";
+import { batchUpdateCount } from "./libsql-batch";
 import { parseDbDate, toDbDate } from "./sqlite-date";
 import {
   FINANCE_CALCULATION_VERSION,
@@ -175,17 +178,6 @@ export function kargoBaglamiOku(metin: string | null | undefined): KargoBaglami 
   } catch {
     return null;
   }
-}
-
-/** Kargo bağlamı → saklanacak metin; boş alanlar atılır (aynı bağlam hep aynı metni üretsin). */
-export function kargoBaglamiYaz(baglam: KargoBaglami | null | undefined): string | null {
-  if (!baglam) return null;
-  const temiz: Record<string, unknown> = {};
-  for (const anahtar of ["firma", "hizliTeslimat", "gecKargolandi", "kargoyaVermeGunu", "baremTutari", "odeyen"] as const) {
-    const deger = baglam[anahtar];
-    if (deger !== undefined && deger !== null && deger !== "") temiz[anahtar] = deger;
-  }
-  return Object.keys(temiz).length > 0 ? JSON.stringify(temiz) : null;
 }
 
 /** Tek kaynak çekirdekte (telefon ve siparişe özel maliyet de aynı biçimi kullanıyor). */
@@ -567,13 +559,23 @@ function itemTrimStatement(
   };
 }
 
-/** Yazımı TEK turda gönder. Uzak-HTTP'de tek istek; yerel/replica modunda aynı ifadeler sırayla. */
-async function flushWrites(statements: WriteStatement[]): Promise<void> {
-  if (statements.length === 0) return;
-  if (await batchWrite(statements)) return;
-  for (const statement of statements) {
-    await prisma.$executeRawUnsafe(statement.sql, ...statement.args);
+/** Her siparişi kalemleriyle aynı işlemde tut. Uzak sunucu yazmış olabilir,
+ * bağlantı hatası tekil tekrar denemelerine dönüşmesin. */
+async function flushWrites(gruplar: Iterable<WriteStatement[]>): Promise<void> {
+  const yaz = async (ifadeler: WriteStatement[]) => {
+    if (await batchUpdateCount(ifadeler) !== null) return;
+    // Toplu istemci olmayan yerel kurulumda da ya bütün grup yazılır ya hiçbiri.
+    await prisma.$transaction(ifadeler.map(i => prisma.$executeRawUnsafe(i.sql, ...i.args)));
+  };
+  let dilim: WriteStatement[] = [];
+  for (const grup of gruplar) {
+    if (dilim.length && dilim.length + grup.length > 500) {
+      await yaz(dilim);
+      dilim = [];
+    }
+    dilim.push(...grup);
   }
+  if (dilim.length) await yaz(dilim);
 }
 
 /**
@@ -972,14 +974,20 @@ export async function persistOrderFinanceSnapshots(
     }
   }
 
-  const itemStatements: WriteStatement[] = [];
+  const gruplar = new Map<string, WriteStatement[]>();
+  for (const { platform, externalOrderId, data } of pending) {
+    gruplar.set(snapshotKey(platform, externalOrderId), [snapshotStatement(platform, externalOrderId, data)]);
+  }
+  let kalemSayisi = 0;
   const itemWriteReasons: Record<string, number> = {};
   if (itemPlans.length > 0) {
     const existingItems = await readExistingItems([
       ...new Set(itemPlans.map((plan) => plan.externalOrderId)),
     ]);
     for (const plan of itemPlans) {
-      const stored = existingItems.get(snapshotKey(plan.platform, plan.externalOrderId)) ?? [];
+      const anahtar = snapshotKey(plan.platform, plan.externalOrderId);
+      const itemStatements: WriteStatement[] = [];
+      const stored = existingItems.get(anahtar) ?? [];
       const storedByIndex = new Map(stored.map((row) => [row.lineIndex, row]));
       plan.rows.forEach((row, lineIndex) => {
         const existing = storedByIndex.get(lineIndex);
@@ -1000,24 +1008,24 @@ export async function persistOrderFinanceSnapshots(
           itemTrimStatement(plan.platform, plan.externalOrderId, plan.rows.length)
         );
       }
+      if (itemStatements.length) {
+        kalemSayisi += itemStatements.length;
+        const grup = gruplar.get(anahtar);
+        if (grup) grup.push(...itemStatements);
+        else gruplar.set(anahtar, itemStatements);
+      }
     }
   }
 
-  // Özet ve kalemler AYNI turda gider: uzak-HTTP'de tek istek, ek gidiş-dönüş yok.
-  await flushWrites([
-    ...pending.map(({ platform, externalOrderId, data }) =>
-      snapshotStatement(platform, externalOrderId, data)
-    ),
-    ...itemStatements,
-  ]);
+  await flushWrites(gruplar.values());
 
   // Sağlıklı bir yenilemede burası hiç çalışmaz. Çalışıyorsa sebebi TEK satırda görünsün:
   // "hangi alan yüzünden kaç satır" bilgisi olmadan bu sorunun kaynağını bulmak elle
   // veritabanı arkeolojisi gerektiriyordu.
-  if (pending.length > 0 || itemStatements.length > 0) {
+  if (pending.length > 0 || kalemSayisi > 0) {
     console.info(
       `[finance-snapshot] ${valid.length} siparişten ${pending.length} özet + ` +
-        `${itemStatements.length} kalem yazıldı. Sipariş sebepleri: ` +
+        `${kalemSayisi} kalem yazıldı. Sipariş sebepleri: ` +
         `${JSON.stringify(writeReasons)} · Kalem sebepleri: ${JSON.stringify(itemWriteReasons)}`
     );
   }
@@ -1025,7 +1033,7 @@ export async function persistOrderFinanceSnapshots(
   return {
     eligibleOrders: valid.length,
     writtenOrders: pending.length,
-    writtenItems: itemStatements.length,
+    writtenItems: kalemSayisi,
     writeReasons,
     itemWriteReasons,
   };
@@ -1296,10 +1304,7 @@ async function readRecalcProducts(
   for (let offset = 0; offset < productIds.length; offset += READ_CHUNK) {
     const products = await prisma.product.findMany({
       where: { id: { in: productIds.slice(offset, offset + READ_CHUNK) } },
-      include: {
-        cost: { include: { filamentType: { select: { costPerGram: true } } } },
-        listings: true,
-      },
+      select: profitProductSelect,
     });
     for (const product of products) {
       const resolved = resolveProductCost(
@@ -1444,6 +1449,7 @@ async function readRecalcFinancials(rows: RecalcSnapshotRow[]): Promise<
       settlementRevenue: kurusToTl(financial.grossRevenueKurus),
       // Gerçek kargo (kargo faturası kalemi) — yoksa tahmin kalır.
       actualCargo: tl(financial.cargoKurus),
+      actualReturnCargo: tl(financial.returnCargoKurus),
     });
     // Trendyol hizmet bedeli sipariş başına kayıtta yok → kuraldan (null).
     result.iade.set(anahtar, { outboundCargo: tl(financial.cargoKurus), returnCargo: tl(financial.returnCargoKurus) });
@@ -1520,8 +1526,8 @@ export async function recalculateFinanceMonth(
  * NEDEN çok aylı tek tur: her ay için ayrı tur açmak kuralları, ayarları, ürünleri ve
  * komisyon kayıtlarını ay sayısı kadar yeniden okur. Uzak-HTTP'de her sorgu ~96ms ve HEPSİ
  * süreç genelinde SIRALI — 4 aylık bir düzeltme yalnız okuma yüzünden onlarca saniye
- * uygulamayı kilitlerdi. Burada ortak veriler BİR KEZ okunur, yazım tek `batchWrite()`
- * turunda gider.
+ * uygulamayı kilitlerdi. Burada ortak veriler BİR KEZ okunur, değişiklikler sipariş bazında
+ * gruplanarak topluca yazılır.
  *
  * İdempotent: ikinci kez çalıştırmak hiçbir şey yazmaz (değişen-only kuralı).
  */
@@ -1621,10 +1627,7 @@ export async function recalculateFinanceMonths(
   const commissionRules = await prisma.commissionRule.findMany({ where: { isActive: true } });
   const cargoRules = await prisma.cargoRule.findMany({ where: { isActive: true } });
   const expenseRules = await prisma.expenseRule.findMany({ where: { isActive: true } });
-  const settingRows = await prisma.appSetting.findMany();
-  const settings: Record<string, string | undefined> = Object.fromEntries(
-    settingRows.map((row) => [row.key, row.value])
-  );
+  const settings = await readOrderSettings(PROFIT_SETTING_KEYS);
   const filamentFiyatlari = await filamentFiyatlariOku();
   const productById = await readRecalcProducts([...productIds], settings, filamentFiyatlari);
   const financialByOrder = await readRecalcFinancials(rows);

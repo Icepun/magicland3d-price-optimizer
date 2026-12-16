@@ -11,6 +11,7 @@ import {
   araliktakiler,
   aylaraGore,
   donemOzeti,
+  ileriTarihliGiderler,
   kategoriDagilimi,
   periyotAraligi,
   type GiderSatiri,
@@ -229,4 +230,15 @@ describe("ay gruplama", () => {
   it("tarihsiz kayıt hiçbir aya sokulmaz", () => {
     expect(aylaraGore([gider({ amount: 5, paidAt: null })])).toEqual([]);
   });
+});
+
+it("ileri tarihli kayıtlar ayrı listelenir, ödeme anında yalnız dönem listesinde kalır", () => {
+  const ilk = gider({ amount: 12.9, paidAt: new Date(SIMDI + 1).toISOString() });
+  const son = gider({ amount: 0.1, paidAt: new Date(SIMDI + 2).toISOString() });
+  const liste = [son, gider({ amount: 5, paidAt: null }), ilk];
+  expect(ileriTarihliGiderler(liste, SIMDI)).toMatchObject([{ toplam: 13, giderler: [ilk, son] }]);
+  expect(donemOzeti(liste, periyotAraligi("ay", SIMDI)).toplam).toBe(0);
+  expect(ileriTarihliGiderler(liste, SIMDI + 1)[0].giderler).toEqual([son]);
+  expect(donemOzeti(liste, periyotAraligi("ay", SIMDI + 1)).toplam).toBe(12.9);
+  expect(ileriTarihliGiderler(liste, SIMDI + 2)).toEqual([]);
 });

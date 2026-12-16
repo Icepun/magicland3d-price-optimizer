@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
-import { prisma } from "@/lib/prisma";
+import { remotePrisma } from "@/lib/prisma";
 import { ensureRuntimeSchema } from "@/lib/runtime-schema";
 import { jsonError } from "@/lib/api-error";
 
@@ -73,7 +73,7 @@ function estimatePace(rows: UsageRow[], now: number): UsagePace | null {
 function parseLimit(raw: string | null): number {
   const parsed = Number(raw);
   if (!Number.isFinite(parsed) || parsed <= 0) return DEFAULT_LIMIT;
-  return Math.min(MAX_LIMIT, Math.floor(parsed));
+  return Math.max(1, Math.min(MAX_LIMIT, Math.floor(parsed)));
 }
 
 export async function GET(req: NextRequest, { params }: { params: Promise<{ id: string }> }) {
@@ -84,7 +84,7 @@ export async function GET(req: NextRequest, { params }: { params: Promise<{ id: 
     const cursor = req.nextUrl.searchParams.get("cursor")?.trim() || null;
 
     // take: limit + 1 → "daha var mı" bilgisi ayrı bir COUNT sorgusu olmadan çıkar.
-    const rows: UsageRow[] = await prisma.filamentUsage.findMany({
+    const rows: UsageRow[] = await remotePrisma.filamentUsage.findMany({
       where: { spoolId: id },
       orderBy: [{ createdAt: "desc" }, { id: "desc" }],
       take: limit + 1,

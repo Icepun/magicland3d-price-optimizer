@@ -1,10 +1,11 @@
+import { giderOdemeTarihi } from "@/core/gider-odeme";
 import { NextResponse } from "next/server";
 import { z } from "zod";
 import { GIDER_KDV_ORANLARI, gecerliGiderKdvOrani } from "@/core/gider-kdv";
 import { batchWriteDurumu } from "./libsql-batch";
 import { kurusToTl } from "./monthly-finance";
 import { prisma, remotePrisma } from "./prisma";
-import { parseDbDate, toDbDate } from "./sqlite-date";
+import { dbEpochMs, parseDbDate, toDbDate } from "./sqlite-date";
 
 /**
  * Giderin KDV oranı: Yok (null) / %1 / %10 / %20. 0 da "yok" sayılır.
@@ -25,9 +26,9 @@ export const ActualExpenseInput = z.object({
   amount: z
     .number()
     .finite()
-    .positive("Tutar sıfırdan büyük olmalı")
+    .min(0.005, "Tutar en az bir kuruşa yuvarlanmalı")
     .max(21_474_836.47, "Tutar desteklenen sınırı aşıyor"),
-  paidAt: z.coerce.date(),
+  paidAt: z.string().trim().transform(giderOdemeTarihi).pipe(z.date({ message: "Ödeme tarihi geçersiz" })),
   note: z.string().trim().max(500).nullable().optional(),
   vatRate: GiderKdvOraniInput,
 });
@@ -79,7 +80,26 @@ export function expenseRowResponse(row: Record<string, unknown>) {
   };
 }
 
+/** Eski epoch-ms ve ISO satırlarına panelle aynı zaman aralığını uygula. */
+export async function readFinanceExpenses(from: Date, now: Date) {
+  const rows = await remotePrisma.$queryRawUnsafe<Array<Record<string, unknown>>>(
+    `SELECT "paidAt","amountKurus","category","vatRate" FROM "ActualExpense"
+      WHERE ${dbEpochMs("paidAt")} BETWEEN ? AND ?`,
+    from.getTime(), now.getTime()
+  );
+  return rows.flatMap(row => {
+    const paidAt = parseDbDate(row.paidAt);
+    return paidAt ? [{
+      paidAt,
+      amountKurus: Number(row.amountKurus),
+      category: row.category == null ? null : String(row.category),
+      vatRate: gecerliGiderKdvOrani(row.vatRate),
+    }] : [];
+  });
+}
+
 export function actualExpenseValidationError(error: unknown) {
+  if (error instanceof SyntaxError) return NextResponse.json({ error: "Geçersiz gider bilgisi" }, { status: 400 });
   if (!(error instanceof z.ZodError)) return null;
   return NextResponse.json(
     { error: error.issues[0]?.message ?? "Geçersiz gider bilgisi" },

@@ -87,6 +87,7 @@ export function bambuKameraAkisi(
       minVersion: "TLSv1.2",
     },
     () => {
+      if (kapandi) return;
       try {
         soket.write(kimlikPaketi(accessCode));
       } catch {
@@ -105,10 +106,11 @@ export function bambuKameraAkisi(
   soket.setTimeout(15_000, () => bitir("Kameradan görüntü gelmiyor."));
 
   soket.on("data", (parca: Buffer) => {
+    if (kapandi) return;
     tampon = tampon.length ? Buffer.concat([tampon, parca]) : parca;
     const { kareler, kalan } = kareleriAyikla(tampon);
     tampon = kalan;
-    for (const k of kareler) if (jpegMi(k)) onKare(k);
+    for (const k of kareler) if (!kapandi && jpegMi(k)) onKare(k);
   });
 
   soket.on("error", () => bitir("Kamera bağlantısı koptu."));

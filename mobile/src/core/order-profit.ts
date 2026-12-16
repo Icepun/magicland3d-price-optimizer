@@ -17,6 +17,8 @@ import {
   kargoTahmini,
   kargoTahminiEtiketi,
   type KargoBaglami,
+  type IadeKutusu,
+  gecerliIadeKutusu,
   type KargoTahmini,
 } from "./kargo-tarife";
 import type { CommissionRuleInput, CargoRuleInput, ExpenseRuleInput } from "./types";
@@ -229,6 +231,8 @@ export interface OrderProfitResult {
   cargoBand: { minDesi: number; maxDesi: number } | null;
   /** Kargo desisi elle girildi (siparişin gerçekte çıktığı desi). */
   cargoDesiManual: boolean;
+  /** Kısmi iadede gidiş desisini yeniden kurmak için, satış miktarından ayrı saklanır. */
+  iadeKutusu?: IadeKutusu;
   matchedLines: number;
   unmatchedLines: number;
   unmatchedQty: number;
@@ -319,6 +323,9 @@ export function computeOrderProfit(input: OrderProfitInput): OrderProfitResult {
   let totalDesi = 0;
   let soloCargo: number | null = null;
   // Kargoya çıkıp geri gelen adetler (`iadeAdet`): yalnız gidiş kutusunun desisine girer.
+  let maliyetsizDesi = 0;
+  let desisizAdet = 0;
+  let iadeToplamAdet = 0;
   let iadeDesi = 0;
   let iadeBilinmeyenAdet = 0;
   // Sipariş dökümünde gösterilecek kalem toplamı (kâr hesabına EKSTRA girmez — yalnız rapor).
@@ -344,12 +351,12 @@ export function computeOrderProfit(input: OrderProfitInput): OrderProfitResult {
     // sayıp siparişi boş yere kısmi işaretliyor ya da eşleşmişse motorun qty = max(1, …) tabanı
     // yüzünden İADE EDİLEN ürünün TAM maliyetini kesmeye devam ediyordu.
     const quantity = Number.isFinite(line.quantity) ? line.quantity : 0;
-    const iadeAdet = Number.isFinite(line.iadeAdet) && (line.iadeAdet as number) > 0 ? (line.iadeAdet as number) : 0;
-    if (iadeAdet > 0) {
-      // Desi kuralı satılan satırla aynı: maliyeti bilinen üründe kendi desisi (yoksa 1), bilinmeyende
-      // aşağıda eşleşenlerin ortalaması.
-      const ip = line.product;
-      if (ip && ip.productionCostKnown) iadeDesi += (ip.desi != null && ip.desi >= 0 ? ip.desi : 1) * iadeAdet;
+    const desi = line.product?.desi;
+    const desiVar = desi != null && Number.isFinite(desi) && desi >= 0;
+    const iadeAdet = line.iadeAdet ?? 0;
+    if (Number.isSafeInteger(iadeAdet) && iadeAdet > 0) {
+      iadeToplamAdet += iadeAdet;
+      if (desiVar) iadeDesi += desi * iadeAdet;
       else iadeBilinmeyenAdet += iadeAdet;
     }
     if (quantity <= 0) continue;
@@ -374,13 +381,15 @@ export function computeOrderProfit(input: OrderProfitInput): OrderProfitResult {
       unmatchedLines++;
       unmatchedQty += quantity;
       unmatchedRevenue += lineGross;
+      if (desiVar) maliyetsizDesi += desi * quantity;
+      else desisizAdet += quantity;
       continue;
     }
     // desi = 0 GEÇERLİ bir değerdir (çok küçük ürünler için bilerek girilir) → "girilmemiş"
     // sayılmaz, uyarı üretmez. Yalnız desi HİÇ girilmemişse (null) uyarılır ve 1 varsayılır.
     // Kâr etkisi yok: kargo baremlerinin tamamı 0'dan başlıyor, yani 0 ile 1 aynı barime düşer.
-    const lineDesi = p.desi != null && p.desi >= 0 ? p.desi : 1;
-    if (p.desi == null) {
+    const lineDesi = desiVar ? desi : 1;
+    if (!desiVar) {
       missingDesiLines++;
       missingDesiQty += quantity;
     }
@@ -483,6 +492,12 @@ export function computeOrderProfit(input: OrderProfitInput): OrderProfitResult {
     matchedLines++;
   }
 
+  // Canlı satırlar varsa kayıtlı özeti tekrar ekleme. Sıfır desi de pakette bir üründür.
+  const kayitliKutu = input.kargo?.iadeKutusu;
+  const iadeKutusu = iadeToplamAdet > 0
+    ? { adet: iadeToplamAdet, desi: iadeDesi, bilinmeyenAdet: iadeBilinmeyenAdet }
+    : platform === "trendyol" && gecerliIadeKutusu(kayitliKutu) ? kayitliKutu : undefined;
+
   // HESAPLANAN KDV: cironun tamamı üzerinden, motorun kendi ayrıştırmasıyla. Maliyeti
   // bilinmeyen satırlar da müşteriye satılmıştır; satış KDV'si maliyet bilgisine bağlı değildir.
   const grossRevenue = Number.isFinite(orderTotal) ? orderTotal : lineRevenueGross;
@@ -521,6 +536,7 @@ export function computeOrderProfit(input: OrderProfitInput): OrderProfitResult {
       cargoDesi: null,
       cargoBand: null,
       cargoDesiManual: false,
+      iadeKutusu,
       matchedLines: 0,
       unmatchedLines,
       unmatchedQty,
@@ -538,18 +554,10 @@ export function computeOrderProfit(input: OrderProfitInput): OrderProfitResult {
     };
   }
 
-  // Maliyeti bilinmeyen adetler de KUTUDA — desilerini yok saymak kargo baremini olduğundan ucuz
-  // seçtiriyordu (kâr şişiyordu). Eşleşenlerin ortalamasıyla tahmin et, YUKARI yuvarla (tedbirli).
-  // Ortalama YALNIZ satılan eşleşmiş adetlerden (iade edilenlerin desisi eklenmeden önce).
+  // Desi maliyetten bağımsızdır. Sadece desisi eksik ürünler için ortalamaya başvur.
   const ortalamaDesi = totalDesi / matchedQty;
-  if (unmatchedQty > 0) {
-    totalDesi += Math.ceil(ortalamaDesi * unmatchedQty);
-  }
-  // Komisyonu bilinmeyen satırların desisi BİLİNİYOR → kutuya aynen girer.
-  totalDesi += commissionUnknownDesi;
-  // İade edilen adetler de gidiş kutusundaydı.
-  totalDesi += iadeDesi;
-  if (iadeBilinmeyenAdet > 0) totalDesi += Math.ceil(ortalamaDesi * iadeBilinmeyenAdet);
+  totalDesi += maliyetsizDesi + commissionUnknownDesi + Math.ceil(ortalamaDesi * desisizAdet);
+  if (iadeKutusu) totalDesi += iadeKutusu.desi + Math.ceil(ortalamaDesi * iadeKutusu.bilinmeyenAdet);
 
   // Shopify gibi platformlarda müşteri tarafından ödenen kargo, satır fiyatlarına değil sipariş
   // toplamına girer. Tersine sipariş-geneli indirim de satır toplamını aşağı çekebilir. Farkı KDV
@@ -632,8 +640,7 @@ export function computeOrderProfit(input: OrderProfitInput): OrderProfitResult {
     commissionUnknownLines === 0 &&
     elleDesi == null &&
     // Kutuda iade edilen başka ürün de vardı → tek ürünün ilan kargosu geçerli değil.
-    iadeDesi === 0 &&
-    iadeBilinmeyenAdet === 0 &&
+    !iadeKutusu &&
     soloCargo != null;
   // PAZARYERİ TARİFESİ (Trendyol / Hepsiburada) — siparişin tarihinde tarife varsa kural tablosunun
   // yerine geçer: fiyat; tutar bandı, desi, firma, hızlı teslimat ve kargoya verme süresine göre
@@ -749,6 +756,7 @@ export function computeOrderProfit(input: OrderProfitInput): OrderProfitResult {
     cargoDesi: canUseSoloCargo ? null : baremDesi,
     cargoBand: appliedCargoRule ? { minDesi: appliedCargoRule.minDesi, maxDesi: appliedCargoRule.maxDesi } : null,
     cargoDesiManual: elleDesi != null,
+    iadeKutusu,
     matchedLines,
     unmatchedLines,
     unmatchedQty,
@@ -758,7 +766,7 @@ export function computeOrderProfit(input: OrderProfitInput): OrderProfitResult {
     missingDesiLines,
     missingDesiQty,
     // Desi elle girildiyse kargo tahmine dayanmıyor.
-    desiEstimated: elleDesi == null && (missingDesiLines > 0 || unmatchedQty > 0 || iadeBilinmeyenAdet > 0),
+    desiEstimated: elleDesi == null && (missingDesiLines > 0 || desisizAdet > 0 || (iadeKutusu?.bilinmeyenAdet ?? 0) > 0),
     orderRevenueAdjustment,
     orderRevenueAdjustmentNet,
     outputVat,
@@ -812,7 +820,7 @@ export interface OrderProfitFinancial {
   actualOrderFee?: number | null;
   actualPaymentFee?: number | null;
   actualCargo?: number | null;
-  /** İade edilen siparişin gerçek dönüş kargosu (brüt TL) — yalnız `computeReturnLoss` kullanır. */
+  /** Gerçek dönüş kargosu (brüt TL). Tam iadede iade zararına, kısmi iadede kalan satışa aittir. */
   actualReturnCargo?: number | null;
 }
 
@@ -836,6 +844,7 @@ export interface ResolvedOrderProfit extends OrderProfitResult {
   actualOrderFee: number | null;
   actualPaymentFee: number | null;
   actualCargo: number | null;
+  actualReturnCargo: number | null;
   /** Gerçek kargo gelmeden önceki tahmin (brüt TL) — fazla desi karşılaştırması için. */
   estimatedCargoCost: number;
 }
@@ -866,12 +875,10 @@ export interface ReturnLoss {
   /** Tarifeden hesaplandıysa nasıl (tahminde); yoksa null. */
   outboundDetail: KargoTahmini | null;
   returnDetail: KargoTahmini | null;
-  /**
-   * true = gidiş kargosu için ne tarife ne kargo kuralı ne de gerçek kayıt var → kargo 0 sayıldı,
-   * zarar olduğundan KÜÇÜK. Arayüz "kargo kuralı yok" uyarısı gösterir (sipariş kârındaki
-   * `cargoRuleMissing` ile aynı anlam).
-   */
+  /** Gidiş yönünde ne gerçek kayıt ne fiyat kuralı var. */
   cargoRuleMissing: boolean;
+  /** Dönüş kargosu bilinmiyor. Kesilmediği doğrulanmış sıfır tutar bu uyarıyı vermez. */
+  returnCargoMissing: boolean;
 }
 
 /**
@@ -956,6 +963,7 @@ export function computeReturnLoss(input: OrderProfitInput, actual?: ReturnLossAc
     returnDetail: donusGercek != null ? null : donusDetay,
     // Gerçek gidiş kaydı varsa kural gerekmez; yoksa ve hiçbir kural/tarife uymadıysa eksik.
     cargoRuleMissing: gidisGercek == null && !kuralBulundu,
+    returnCargoMissing: donusGercek == null && !donusDetay && !kuralBulundu,
   };
 }
 
@@ -971,16 +979,17 @@ export function kdvIadesiKalemleri(r: {
   estimatedCommission: number;
   actualCommission?: number | null;
   cargoInputVat?: number;
+  actualReturnCargo?: number | null;
   fixedExpense: number;
   paymentFee: number;
   internationalFee: number;
   variableExpense?: number;
-}): Array<{ anahtar: "komisyon" | "kargo" | "bedeller" | "gider" | "urun"; tutar: number }> {
+}): { anahtar: "komisyon" | "kargo" | "bedeller" | "gider" | "urun"; tutar: number }[] {
   const oran = typeof r.inputVatRate === "number" && r.inputVatRate > 0 ? r.inputVatRate : 0;
   if (!(r.inputVatCredit > 0) || oran <= 0) return [];
   const pay = oran / (100 + oran);
   const komisyon = (r.actualCommission ?? r.estimatedCommission) * pay;
-  const kargo = r.cargoInputVat ?? 0;
+  const kargo = (r.cargoInputVat ?? 0) + (r.actualReturnCargo ?? 0) * pay;
   const bedeller = (r.fixedExpense + r.paymentFee + r.internationalFee) * pay;
   const gider = (r.variableExpense ?? 0) * pay;
   const urun = r.inputVatCredit - komisyon - kargo - bedeller - gider;
@@ -1002,9 +1011,10 @@ export function gercekKesintiToplami(r: {
   actualOrderFee: number | null;
   actualPaymentFee: number | null;
   actualCargo: number | null;
+  actualReturnCargo?: number | null;
 }): number | null {
-  if (r.actualOrderFee == null && r.actualPaymentFee == null && r.actualCargo == null) return null;
-  return Math.round(((r.actualOrderFee ?? 0) + (r.actualPaymentFee ?? 0) + (r.actualCargo ?? 0)) * 100) / 100;
+  if (r.actualOrderFee == null && r.actualPaymentFee == null && r.actualCargo == null && r.actualReturnCargo == null) return null;
+  return Math.round(((r.actualOrderFee ?? 0) + (r.actualPaymentFee ?? 0) + (r.actualCargo ?? 0) + (r.actualReturnCargo ?? 0)) * 100) / 100;
 }
 
 /**
@@ -1052,6 +1062,7 @@ export function resolveOrderProfit(
       actualOrderFee: null,
       actualPaymentFee: null,
       actualCargo: null,
+      actualReturnCargo: null,
       estimatedCargoCost: base.cargoCost,
     };
   }
@@ -1086,6 +1097,7 @@ export function resolveOrderProfit(
   let actualOrderFee: number | null = null;
   let actualPaymentFee: number | null = null;
   let actualCargo: number | null = null;
+  let actualReturnCargo: number | null = null;
   if (applied.applied && profit != null) {
     const yerineKoy = (gercek: number | null | undefined, tahminiBrut: number, tahminiKdv: number) => {
       if (typeof gercek !== "number" || !Number.isFinite(gercek) || gercek < 0) return null;
@@ -1098,6 +1110,11 @@ export function resolveOrderProfit(
     if (actualOrderFee != null) fixedExpense = actualOrderFee;
     actualPaymentFee = yerineKoy(financial.actualPaymentFee, base.paymentFee, base.paymentFee * vatFactor);
     if (actualPaymentFee != null) paymentFee = actualPaymentFee;
+    // Satış cirosu doğrulanmış bir kısmi iadede yalnız faturalanan dönüşü düş.
+    // Gidiş kargosunun gerçek/tahmini farkına ve tam iade zararına karıştırma.
+    if (input.platform === "trendyol" && base.iadeKutusu) {
+      actualReturnCargo = yerineKoy(financial.actualReturnCargo, 0, 0);
+    }
     actualCargo = yerineKoy(financial.actualCargo, base.cargoCost, base.cargoInputVat);
     if (actualCargo != null) {
       cargoCost = actualCargo;
@@ -1122,6 +1139,7 @@ export function resolveOrderProfit(
     actualOrderFee,
     actualPaymentFee,
     actualCargo,
+    actualReturnCargo,
     estimatedCargoCost: base.cargoCost,
   };
 }

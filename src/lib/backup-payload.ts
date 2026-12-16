@@ -1,4 +1,5 @@
 import { Prisma } from "@/generated/prisma/client";
+import { portablePrinter, printerPublicSelect } from "./printer-public";
 import { prisma, remotePrisma } from "./prisma";
 import { ensureRuntimeSchema } from "./runtime-schema";
 import { parseDbDate } from "./sqlite-date";
@@ -27,7 +28,7 @@ export const SECRET_SETTING_KEYS = ["r2AccessKeyId", "r2SecretKey"] as const;
  * gibi zararsız yapılandırma) yedeği gereksiz yere eksiltirdi.
  */
 const SECRET_KEY_PATTERN =
-  /(secret|token|password|credential|apikey|api_key|accesskeyid|privatekey|passphrase)/i;
+  /(secret|token|password|credential|apikey|api_key|accesskeyid|access[_-]?code|privatekey|passphrase)/i;
 
 /** Bu ayar anahtarı gizli mi? (yedeğe yazılmaz) */
 export function isSecretSettingKey(key: string): boolean {
@@ -98,6 +99,7 @@ export const BACKUP_EXCLUDED_MODELS = {
   PrinterStatusSample: "Yazıcı doluluk örnekleri; 30 günden eskileri zaten silinir.",
   PrinterCamera: "Telefonun anlık kamera isteği.",
   PrintCommand: "Telefondan gelen anlık baskı komutu kuyruğu.",
+  StockOperation: "Geçici stok işlem kimlikleri. Güncel stok zaten ürün kaydında taşınır.",
   Notification: "Anlık bildirim kaydı.",
   PushToken: "Cihaza özel bildirim kimliği; başka kurulumda anlamsız ve gizli tutulmalı.",
   PrepDone: "Günlük paketleme 'hazırlandı' işaretleri (geçici).",
@@ -105,6 +107,9 @@ export const BACKUP_EXCLUDED_MODELS = {
 
 /** BİLİNÇLİ olarak gidiş-dönüşte korunmayan kolonlar ve gerekçeleri. */
 export const BACKUP_EXCLUDED_FIELDS: Partial<Record<BackupModel, Readonly<Record<string, string>>>> = {
+  PrinterConfig: {
+    accessCode: "Bambu LAN kodu kurulumda kalır. Yeni yazıcıya kod elle girilir.",
+  },
   ProductModelFile: {
     storedPath:
       "Bu bilgisayardaki mutlak dosya yolu: başka cihazda geçersiz ve kullanıcı klasörünü ifşa eder. Yedekte boş yazılır, geri yüklemede yeni kayda boş girer.",
@@ -136,7 +141,9 @@ export function backupColumns(model: BackupModel): readonly string[] {
   let kolonlar = kolonOnbellegi.get(model);
   if (!kolonlar) {
     const excluded = BACKUP_EXCLUDED_FIELDS[model] ?? {};
-    kolonlar = modelColumns(model).filter((column) => !(column in excluded));
+    kolonlar = model === "PrinterConfig"
+      ? Object.keys(printerPublicSelect)
+      : modelColumns(model).filter((column) => !(column in excluded));
     kolonOnbellegi.set(model, kolonlar);
   }
   return kolonlar;
@@ -211,19 +218,22 @@ export interface BuildBackupOptions {
    * indirme ise mümkün olan en kısa sürede bitmeli (varsayılan davranış korunur).
    */
   sequential?: boolean;
+  /** Uyku, geri yükleme veya kaynak değişiminde sonraki okumayı başlatma. */
+  check?: () => void;
 }
 
 /** Sıralı modda okumaları uç uca zincirler; normal modda hepsini birlikte başlatır. */
-function makeRunner(sequential: boolean) {
+function makeRunner({ sequential, check }: BuildBackupOptions) {
   let chain: Promise<unknown> = Promise.resolve();
   return <T>(fn: () => Promise<T>): Promise<T> => {
-    if (!sequential) return fn();
-    const next = chain.then(fn);
-    // Zincir bir hatada kopmasın; hata çağırana aynen iletilir.
-    chain = next.then(
-      () => undefined,
-      () => undefined
-    );
+    const read = () => {
+      check?.();
+      return fn();
+    };
+    if (!sequential) return read();
+    // İlk hata tüm yedeği geçersiz kılar. Sıradaki tabloları boşa okuma.
+    const next = chain.then(read);
+    chain = next;
     return next;
   };
 }
@@ -239,14 +249,16 @@ const GORSEL_PARCA = 20;
  * bekliyordu. Şimdi önce görselsiz kolonlar (küçük), sonra görseller 20'şerlik parçalarla, arka
  * plan şeridinden okunur; parçalar arasında başka sorgular araya girebilir.
  */
-export async function modelDosyalariniOku() {
+export async function modelDosyalariniOku(check?: () => void) {
   const satirlar = await remotePrisma.productModelFile.findMany();
   const gorseller = new Map<string, string>();
   // Görseller kendi tablosunda (v63, bkz. lib/model-gorseli.ts). Kimlikler PK dizininden gelir.
+  check?.();
   const yeni = (
     await remotePrisma.$queryRawUnsafe<Array<{ fileId: string }>>(`SELECT "fileId" FROM "ProductModelFileThumb"`)
   ).map((r) => String(r.fileId));
   for (let i = 0; i < yeni.length; i += GORSEL_PARCA) {
+    check?.();
     const dilim = yeni.slice(i, i + GORSEL_PARCA);
     const parca = await remotePrisma.$queryRawUnsafe<Array<{ fileId: string; thumbnail: string }>>(
       `SELECT "fileId", "thumbnail" FROM "ProductModelFileThumb" WHERE "fileId" IN (${dilim.map(() => "?").join(",")})`,
@@ -255,6 +267,7 @@ export async function modelDosyalariniOku() {
     for (const g of parca) gorseller.set(String(g.fileId), g.thumbnail);
   }
   // Taşıma henüz koşmadıysa görsel eski kolonda kalmış olabilir. `typeof()` içeriği OKUMAZ.
+  check?.();
   const eski = (
     await remotePrisma.$queryRawUnsafe<Array<{ id: string }>>(
       `SELECT "id" FROM "ProductModelFile" WHERE typeof("thumbnail") = 'text'`
@@ -263,6 +276,7 @@ export async function modelDosyalariniOku() {
     .map((r) => String(r.id))
     .filter((id) => !gorseller.has(id));
   for (let i = 0; i < eski.length; i += GORSEL_PARCA) {
+    check?.();
     const dilim = eski.slice(i, i + GORSEL_PARCA);
     const parca = await remotePrisma.$queryRawUnsafe<Array<{ id: string; thumbnail: string | null }>>(
       `SELECT "id", "thumbnail" FROM "ProductModelFile" WHERE "id" IN (${dilim.map(() => "?").join(",")})`,
@@ -278,9 +292,25 @@ export async function modelDosyalariniOku() {
  * Fiziksel yerel model dosyaları gövdeye gömülmez; R2 kayıtlarında yalnız uzaktaki
  * nesne anahtarı, yerel kayıtlarda ise dosya içermeyen metadata dışa aktarılır.
  */
-export async function buildBackupPayload(options: BuildBackupOptions = {}) {
+export function buildBackupPayload(options: BuildBackupOptions = {}) {
+  return collectBackupPayload(options, async () => {
+    const rows: Array<Record<string, unknown>> = [];
+    for await (const page of satisGecmisiSayfalari(options)) {
+      for (const row of page) rows.push(row);
+    }
+    return rows;
+  });
+}
+
+/** Diskte aynı JSON biçimi kullanılır. Satış geçmişinin tamamını belleğe almadan
+ * ilk sayfa yazıldıktan sonra sonraki sayfayı oku. */
+export function buildFileBackupPayload(options: BuildBackupOptions) {
+  return collectBackupPayload(options, async () => satisGecmisiSayfalari(options));
+}
+
+async function collectBackupPayload<T>(options: BuildBackupOptions, history: () => Promise<T>) {
   await ensureRuntimeSchema();
-  const q = makeRunner(options.sequential === true);
+  const q = makeRunner(options);
 
   const [
     variantGroups,
@@ -339,14 +369,14 @@ export async function buildBackupPayload(options: BuildBackupOptions = {}) {
     q(() => prisma.platformOrderFinancial.findMany()),
     q(() => remotePrisma.manualOrder.findMany()),
     q(() => prisma.priceHistory.findMany()),
-    q(() => prisma.printerConfig.findMany()),
+    q(() => prisma.printerConfig.findMany({ select: printerPublicSelect })),
     q(() => prisma.printFileProduct.findMany()),
-    q(() => modelDosyalariniOku()),
+    q(() => modelDosyalariniOku(options.check)),
     // Ürün bazlı satış geçmişi. Yedeğe girmezse geri yükleme onu KALICI olarak siler ve
     // Üretim Planı'ndaki satış hızı / ölü stok boşalır (geri getirilemez).
     // Kolonlar elle yazılmaz, Prisma alan listesinden gelir: elle yazılmış liste komisyon oranı /
     // KDV / kargoya verme süresini dışarıda bırakıyordu.
-    q(() => satisGecmisiniOku()),
+    q(history),
     // Siparişe özel maliyetler (kullanıcının elle girdiği) — yedeğe girmezse geri yükleme onları siler.
     q(() => prisma.orderLineCost.findMany()),
     // Elle ürün bağları ("Ürüne bağla") — yedeğe girmezse geri yükleme eski siparişleri yeniden koparır.
@@ -395,6 +425,7 @@ export async function buildBackupPayload(options: BuildBackupOptions = {}) {
       localModelFileMetadataCount: localModelFileCount,
       r2ModelReferenceCount: rawProductModelFiles.length - localModelFileCount,
       secretSettingsExcluded: true,
+      printerAccessCodesExcluded: true,
       excludedSettingKeys,
       notes: ["Model dosyalarının fiziksel baytları taşınabilir JSON yedeğine dahil değildir."],
       warnings,
@@ -419,7 +450,7 @@ export async function buildBackupPayload(options: BuildBackupOptions = {}) {
     platformOrderFinancials,
     manualOrders,
     priceHistory,
-    printerConfigs,
+    printerConfigs: printerConfigs.map(portablePrinter),
     printFileProducts,
     productModelFiles,
     orderItemSnapshots,
@@ -435,20 +466,31 @@ export async function buildBackupPayload(options: BuildBackupOptions = {}) {
  * biçimde yazılmış olabilir). Kolon listesi Prisma alanlarından gelir; tarihler depolama
  * biçiminden bağımsız olarak ISO metne çevrilir ki gövde her tabloda aynı biçimi taşısın.
  */
-async function satisGecmisiniOku(): Promise<Array<Record<string, unknown>>> {
-  const kolonlar = backupColumns("OrderItemSnapshot");
-  const satirlar = await prisma.$queryRawUnsafe<Array<Record<string, unknown>>>(
-    `SELECT ${kolonlar.map((k) => `"${k}"`).join(", ")}
-       FROM "OrderItemSnapshot"
-      WHERE "platform" <> 'manual'`
-  );
-  return (satirlar ?? []).map((satir) => {
-    const kopya: Record<string, unknown> = { ...satir };
-    for (const kolon of RAW_DATE_COLUMNS.OrderItemSnapshot) {
-      if (kopya[kolon] != null) kopya[kolon] = parseDbDate(kopya[kolon]) ?? kopya[kolon];
+async function* satisGecmisiSayfalari({ sequential, check }: BuildBackupOptions) {
+  // Arka planda anahtar üzerinden ilerle. OFFSET her sayfada önceki satırları tekrar tarardı.
+  const sorgu = `SELECT ${backupColumns("OrderItemSnapshot").map(k => `"${k}"`).join(", ")}
+       FROM "OrderItemSnapshot" WHERE "platform" <> 'manual'`;
+  const limit = 1_000;
+  let sonId: string | undefined;
+  for (;;) {
+    check?.();
+    const devam = sonId === undefined ? "" : ' AND "id" > ?';
+    const sayfa: Array<Record<string, unknown>> = await prisma.$queryRawUnsafe(
+      sequential ? `${sorgu}${devam} ORDER BY "id" LIMIT ${limit}` : sorgu,
+      ...(sonId === undefined ? [] : [sonId]),
+    );
+    if (!sayfa?.length) return;
+    for (const satir of sayfa) {
+      for (const kolon of RAW_DATE_COLUMNS.OrderItemSnapshot) {
+        if (satir[kolon] != null) satir[kolon] = parseDbDate(satir[kolon]) ?? satir[kolon];
+      }
     }
-    return kopya;
-  });
+    yield sayfa;
+    if (!sequential || sayfa.length < limit) return;
+    const id = sayfa[sayfa.length - 1].id;
+    if (typeof id !== "string" || id === sonId) throw new Error("Satış geçmişi okunamadı.");
+    sonId = id;
+  }
 }
 
 export type BackupPayload = Awaited<ReturnType<typeof buildBackupPayload>>;

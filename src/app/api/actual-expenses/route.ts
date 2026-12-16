@@ -1,3 +1,5 @@
+import { z } from "zod";
+import { ayniGiderOdemesi, GIDER_CAKISMASI, GIDER_ISTEK_KIMLIGI } from "@/core/gider-odeme";
 import { bustFinanceCaches } from "@/lib/cache-busting";
 import { NextRequest, NextResponse } from "next/server";
 import { remotePrisma } from "@/lib/prisma";
@@ -67,20 +69,35 @@ export async function GET(req: NextRequest) {
   });
 }
 
+const CreateInput = ActualExpenseInput.extend({
+  requestId: z.string().regex(GIDER_ISTEK_KIMLIGI, "Ödeme kimliği geçersiz").optional(),
+});
+
 export async function POST(req: NextRequest) {
   try {
     await ensureRuntimeSchema();
-    const data = ActualExpenseInput.parse(await req.json());
-    const expense = await remotePrisma.actualExpense.create({
-      data: {
-        name: data.name,
-        category: optionalExpenseText(data.category),
-        amountKurus: tlToKurus(data.amount),
-        paidAt: data.paidAt,
-        note: optionalExpenseText(data.note),
-        vatRate: kayitKdvOrani(data.vatRate),
-      },
-    });
+    const data = CreateInput.parse(await req.json());
+    const id = data.requestId ? "ae:" + data.requestId : undefined;
+    const values = {
+      name: data.name,
+      category: optionalExpenseText(data.category),
+      amountKurus: tlToKurus(data.amount),
+      paidAt: data.paidAt,
+      note: optionalExpenseText(data.note),
+      vatRate: kayitKdvOrani(data.vatRate),
+    };
+    let expense;
+    try {
+      expense = await remotePrisma.actualExpense.create({ data: { id, ...values } });
+    } catch (error) {
+      // Önce SELECT yapmak eşzamanlı iki isteği engellemez. Benzersizliği veritabanı sağlar.
+      if (!id || (error as { code?: string })?.code !== "P2002") throw error;
+      const saved = await remotePrisma.actualExpense.findUnique({ where: { id } });
+      if (!saved || !ayniGiderOdemesi(saved, values)) {
+        return NextResponse.json({ error: GIDER_CAKISMASI }, { status: 409 });
+      }
+      return NextResponse.json(actualExpenseResponse(saved));
+    }
     // Gerçek gider aylık net kâra girer → finans geçmişi önbelleği tazelensin
     // (bu olmadan gider eklendikten sonra aylık rapor 1 dakika değişmiyordu).
     bustFinanceCaches();

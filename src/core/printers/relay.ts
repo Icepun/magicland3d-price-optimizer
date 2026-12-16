@@ -12,49 +12,51 @@
  * ama uzaktan erişim olmaz (sorun değil).
  */
 import { processSingleton } from "./process-singleton";
+import { gucNesli, komutNesliniDogrula, turGuncel } from "./guc-durumu";
+import { TelefonKomutKuyrugu } from "./command-queue";
 import { kisaNeden } from "../yazici-uyari";
 import fs from "node:fs";
 import { prisma, remotePrisma } from "@/lib/prisma";
 import { ensureRuntimeSchema } from "@/lib/runtime-schema";
-import { resolveModelFileLocal } from "@/lib/model-files";
+import { getObjectBytesWithProgress, getR2Config } from "@/lib/r2";
 import {
-  moonrakerControl, moonrakerUploadAndPrint, moonrakerExcludeObject, fetchMoonrakerObjects,
+  moonrakerControl, moonrakerUploadAndPrint, moonrakerExcludeObject, moonrakerAtlamaGorunumu, type ExcludeSonucu,
   moonrakerFileSize, moonrakerStartExisting,
   type MoonrakerMeta, type MoonrakerState,
 } from "./moonraker";
-import { bambuAtlanmayanBildirimleri, bambuControl, bambuDurumMesaji, bambuSkipObjects, mapBambuState, BAMBU_SPEED_LEVELS } from "./bambu";
-import { bambuAtlamaDenetiminiHazirla } from "@/lib/bambu-parts";
-import { bitisCapasi } from "./bitis-capasi";
+import { bambuAtlanmayanBildirimleri, bambuControl, bambuDurumMesaji, bambuIptalTeyidi, mapBambuState, BAMBU_SPEED_LEVELS } from "./bambu";
+import { bambuAtlamaDenetiminiHazirla, bambuCanliIptal } from "@/lib/bambu-parts";
 import { moonrakerTelefonParcalari, bambuTelefonParcalari } from "./telefon-parcalar";
 import {
-  BOS_DETAY, dakikayaYuvarla, katmanTahmini, type YaziciDetay,
+  BOS_DETAY, dakikayaYuvarla, katmanTahmini, parcaKomutuOku, type YaziciDetay,
 } from "@/core/printer-detail";
 import { fileMatchKey } from "./file-match";
-import { pickProgress, resolveEta } from "./eta";
-import { etaHafizasiOku, etaHafizasiYaz } from "./eta-memory";
+import { bambuKalanSure, moonrakerKalanSure } from "./eta-memory";
 import { printJobDisplayName } from "@/lib/print-job-name";
 import { tryAcquirePrintLock, releasePrintLock } from "./print-lock";
+import { PrintTrace, UnconfirmedPrintStart } from "./print-start";
 // Panel API ile PAYLAŞILAN yoklayıcı — aynı yazıcı 5sn (panel) + 10sn (relay) ayrı ayrı
 // yoklanmıyor; çevrimdışına backoff + tek-kaçak histerezisi de buradan gelir.
 import {
   getMoonrakerStatusCached, getBambuStatusCached, getMoonrakerMetaCached,
-  getMoonrakerThumbDataUrl, getPrintFileMatches, invalidatePrintFileMatches,
+  getMoonrakerThumbDataUrl, getPrintFileMatches, dosyaEslesmeDizini, invalidatePrintFileMatches,
   getMoonrakerExtrasCached, getBambuSlotsCached,
-  getEnabledPrinterConfigs, getMatchedProducts,
+  getEnabledPrinterConfigs, getMatchedProducts, yaziciAyariGuncel,
   SNAPSHOT_IMAGE_MAX_BYTES,
 } from "./status-cache";
 import { runStorageJanitor } from "@/lib/storage-janitor";
 import { pushToAllDevices } from "@/lib/push-notify";
+import { okunmamisBildirimBellegi } from "@/lib/okunmamis-bildirimler";
 import { baskiAktarimiBaslat, yarimKalanAktarimlariBildir } from "@/lib/print-transfer";
 import { buildSignedUploadName } from "@/lib/print-file-signature";
 import { yuklenenBoyutOku, yuklenenBoyutYaz } from "@/lib/yuklenen-boyut";
-import crypto from "node:crypto";
+import { verifyPrintFile } from "@/lib/print-download";
 import { dbEpochMs, toDbDate } from "@/lib/sqlite-date";
 import { sameFamily } from "./printer-family";
 import { startKameraAktarici } from "./camera-relay";
 import { vizDurumu } from "./viz-relay";
 import { slotToolColors } from "./tool-colors";
-import { durumOrnegiYaz } from "./durum-ornegi";
+import { durumOrnegiYaz, type DolulukOlcumu } from "./durum-ornegi";
 import { makaraEtiketleriniIsle } from "./makara-etiketi-izleyici";
 import { isitmaTelafisiniIzle } from "./isitma-telafisi-izleyici";
 import { anlikDurumAnahtari, yazmaKarari, yazmaIfadeleri, type YazmaKalemi } from "./anlik-durum-yazma";
@@ -69,24 +71,12 @@ const SNAPSHOT_IMAGE_MAX_CHARS = Math.round((SNAPSHOT_IMAGE_MAX_BYTES * 4) / 3);
 /** Turun toplu yazması en çok bu kadar beklenir; aşarsa tur bırakır, sonraki tur yeniden yazar.
  *  (Tur `tickingKutu` kilidini tutuyor — asılı bir yazma relay'i süresiz durdurmamalı.) */
 const TUR_YAZMA_UST_SINIR_MS = 15_000;
-/** Bu süreden eski pending komutlar UYGULANMAZ → zaman aşımı. (Masaüstü kapalıyken gönderilen
- *  "start"ın saatler sonra kimse beklemiyorken baskı başlatması / bayat "cancel"ın yeni baskıyı
- *  öldürmesi güvenlik riskiydi.) Baskı BAŞLATAN/SÜRDÜREN komutlar (start/resume) daha da kısa:
- *  kimse 3 dakikadan uzun süredir beklemiyorsa o baskı artık istenmiyordur. */
-// 10 dk idi: telefon 90 sn'de "uygulanmadı" deyip vazgeçiyor, masaüstü uyanınca eski iptal/duraklatmayı
-// yine uyguluyordu (yazıcının başında yeni başlatılan baskıyı öldürebilir). Telefon artık vazgeçtiği
-// komutu kendisi de iptal ediyor; bu süre yalnız telefon o an kapalıysa devreye girer. Telefonun saati
-// birkaç saniye kayabildiği için 90 sn'ye eşitlenmedi (createdAt telefon saatiyle yazılıyor).
-const COMMAND_TTL_MS = 3 * 60_000;
-const START_TTL_MS = 3 * 60_000;
-/** Bu oturumda ZATEN yürütülen komutlar — durum-yazması (done/error) buluta gidemese bile aynı
- *  komut bir sonraki tick'te YENİDEN yürütülmez (çift baskı başlatma koruması). */
-const processedCmdIds = processSingleton("relay_processedCmdIds", () => new Set<string>());
+
 const startedKutu = processSingleton("relay_started", () => ({ v: false }));
 const capsWrittenKutu = processSingleton("relay_capsWritten", () => ({ v: false })); // relay yetenek bildirimi (AppSetting) bir kez yazılır
 /** Önceki oturumda yarıda kalan baskı gönderimleri bu süreçte bir kez bildirildi mi? */
 const yarimKontrolKutu = processSingleton("relay_yarim_aktarim", () => ({ v: false }));
-const tickingKutu = processSingleton("relay_ticking", () => ({ v: false })); // re-entrancy guard — bir tick bitmeden diğeri başlamasın (üst üste binme/birikme yok)
+const tickingKutu = processSingleton("relay_ticking", () => ({ nesil: null as number | null })); // re-entrancy guard — bir tick bitmeden diğeri başlamasın (üst üste binme/birikme yok)
 const commandsRunningKutu = processSingleton("relay_commandsRunning", () => ({ v: false })); // komut koşucusu guard'ı — tick'ten ayrık, tek koşucu
 const tickCountKutu = processSingleton("relay_tickCount", () => ({ v: 0 })); // yalnız düşük öncelikli ilk-tick işlerini açılıştan uzaklaştırmak için
 const lastKey = processSingleton("relay_lastKey", () => new Map<string, string>());
@@ -220,8 +210,8 @@ export function startPrinterRelay() {
   // Telefondan baskı komutu: ortak nabız bekleyen komut olduğunu söyleyince (ya da sayımı
   // okuyamayınca) işlenir. Eskiden her 10 sn'lik turda sorgulanıyordu; şimdi ≤3 sn'de alınır.
   nabizDinle("komut", (nabiz) => {
-    if (nabiz != null && nabiz.komut === 0) return;
-    komutlariIsle();
+    if (nabiz != null && nabiz.komut === 0 && !nabiz.komutTemizle) return;
+    komutlariIsle(nabiz?.komutTemizle);
   });
   startTelefonNabzi();
 }
@@ -258,32 +248,40 @@ function moonrakerStatusName(s: MoonrakerState): string {
   }
 }
 
+/** Bir turdaki bütün yazıcılar aynı okumayı paylaşır. Boşta veya çevrimdışı
+ * cihazlardan oluşan bir tur dosya eşleştirmelerini hiç istemez. */
+function urunBulucu() {
+  let dizin: Promise<ReadonlyMap<string, string>> | undefined;
+  let urunler: ReturnType<typeof getMatchedProducts> | undefined;
+  return async (id: string, filename: string) => {
+    const dosyalar = await (dizin ??= getPrintFileMatches().then(dosyaEslesmeDizini));
+    const urunId = dosyalar.get(`${id}::${fileMatchKey(filename)}`);
+    if (!urunId) return undefined;
+    return (await (urunler ??= getMatchedProducts())).get(urunId);
+  };
+}
+
 async function buildSnapshot(
   c: Cfg,
-  matchMap: Map<string, string>,
-  productMap: ReadonlyMap<string, { name: string; imageUrl: string | null }>
+  urunBul: ReturnType<typeof urunBulucu>,
 ): Promise<SnapFields | null> {
+  const nesil = gucNesli();
   const baseName = c.name;
   if (c.type === "bambu") {
     if (!c.accessCode || !c.serial) return offlineSnap(c);
     const bs = await getBambuStatusCached(c.host, c.accessCode, c.serial);
+    if (!turGuncel(nesil)) return null;
     if (!bs.online) return offlineSnap(c);
     const status = mapBambuState(bs.gcodeState);
-    const matchedId = bs.filename ? matchMap.get(`${c.id}::${fileMatchKey(bs.filename)}`) : undefined;
-    const matched = matchedId ? productMap.get(matchedId) : undefined;
+    const matched = bs.filename ? await urunBul(c.id, bs.filename) : undefined;
+    if (!turGuncel(nesil) || !yaziciAyariGuncel(c)) return null;
     // MADDE 14: duraklatma/hata nedeni telefona da AYNI metinle gitsin.
     const statusMessage = bambuDurumMesaji(status, bs);
-    // MADDE 1: kalan süre yazıcının KENDİ değerinden (mc_remaining_time) — panelle aynı hesap.
-    const picked = pickProgress({ printerPercent: bs.percent });
-    const eta = resolveEta({
-      progress: picked.progress,
-      elapsedSec: bs.startedAtMs != null ? Math.max(0, (Date.now() - bs.startedAtMs) / 1000) : null,
-      slicerEstimateSec: null,
-      printerRemainingSec: bs.remainingSec,
-    });
+
     // Ayrıntı: masaüstü panelinin (/api/printers) AYNI kaynakları — AMS okuması 60 sn önbellekli.
     const isVar = !!bs.filename && (status === "printing" || status === "paused" || status === "finished");
     const slots = await getBambuSlotsCached(c.host, c.accessCode, c.serial).catch(() => []);
+    if (!turGuncel(nesil)) return null;
     const aktifSlot = bs.activeTray != null ? slots.find((s) => s.slot === bs.activeTray) : undefined;
     // İptal edilen parça gerçekten atlanıyor mu: denetimin dosya okuması (gerekirse, beklemez) +
     // yazıcı atlamadıysa bir kez bildirim.
@@ -292,8 +290,8 @@ async function buildSnapshot(
       if (bambuAtlanmayanBildirimleri(c.host, c.serial).length) void notifySkipFailed(c, bs.filename).catch(() => {});
     }
     // Telefondan parça iptali: yalnız süren/duraklamış işte (iş başına önbellekli).
-    const parcaBilgisi = bs.filename && (status === "printing" || status === "paused")
-      ? await bambuTelefonParcalari(c.id, c.host, c.accessCode, c.serial, bs.filename).catch(() => null)
+    const parcaBilgisi = bs.filename && bs.jobKey && (status === "printing" || status === "paused")
+      ? await bambuTelefonParcalari(c.id, c.host, c.accessCode, c.serial, bs.filename, bs.jobKey).catch(() => null)
       : null;
     const detay: YaziciDetay = {
       ...BOS_DETAY,
@@ -313,11 +311,13 @@ async function buildSnapshot(
       // Telefondaki 3B: paket + plaka görseli (hazırsa; değilse arka planda hazırlanır).
       ...(isVar ? vizDurumu(c.id, bs.filename) : {}),
       toolColors: isVar ? slotToolColors(slots) : [],
+      controlJobKey: bs.jobKey ?? null,
       parcalar: parcaBilgisi?.parcalar ?? [],
       iptalParcalar: parcaBilgisi?.iptalParcalar ?? [],
       bekleyenParcalar: parcaBilgisi?.bekleyenParcalar ?? [],
       atlanmayanParcalar: parcaBilgisi?.atlanmayanParcalar ?? [],
     };
+    const { picked, eta } = bambuKalanSure(c.id, bs, status, Date.now());
     return {
       name: baseName, brand: c.brand, status, online: true, statusMessage,
       productName: matched?.name ?? (bs.filename ? printJobDisplayName(bs.filename) || bs.filename : null),
@@ -325,19 +325,16 @@ async function buildSnapshot(
       progress: picked.progress,
       nozzle: bs.nozzle, bed: bs.bed,
       currentFilename: bs.filename,
-      // Bitiş anı yazıcının dakikalık değeri DEĞİŞİNCE kurulur (panelle aynı çapa) → telefona giden
-      // kalan süre yazma anına göre doğru; kalp atışında +30 sn zıplamaz.
-      etaSec: (() => {
-        const bitis = bitisCapasi(`${c.id}|${bs.filename ?? ""}`, bs.remainingSec, eta.remainingSec, Date.now());
-        return bitis == null ? eta.remainingSec : Math.max(0, Math.round((bitis - Date.now()) / 1000));
-      })(),
+      etaSec: eta.remainingSec,
       detail: JSON.stringify(detay),
     };
   }
 
   // Moonraker
   const st = await getMoonrakerStatusCached(c.host, c.port);
+  if (!turGuncel(nesil)) return null;
   if (!st.online) return offlineSnap(c);
+  if (!yaziciAyariGuncel(c)) return null;
   // İptal edilen parça kafa değişiminde beklemesin: ısıtmayı zamanında ver (yalnız gerekirse ağa çıkar).
   isitmaTelafisiniIzle(c.host, c.port);
   // Makara etiketi: tanımlı etiketli makara takıldıysa rengini/türünü yazıcıya gönder (U1).
@@ -352,8 +349,7 @@ async function buildSnapshot(
   let meta: MoonrakerMeta | null = null;
   const isVar = !!st.filename && (st.state === "printing" || st.state === "paused" || st.state === "complete");
   if (st.filename && isVar) {
-    const matchedId = matchMap.get(`${c.id}::${fileMatchKey(st.filename)}`);
-    const matched = matchedId ? productMap.get(matchedId) : undefined;
+    const matched = await urunBul(c.id, st.filename);
     // MADDE 13: eşleşme yoksa ham dosya adı değil, temizlenmiş gösterim adı gitsin (telefonda da).
     productName = matched?.name ?? (printJobDisplayName(st.filename) || st.filename);
     meta = await getMoonrakerMetaCached(c.host, c.port, st.filename); // dosya başına önbellekli — ucuz
@@ -368,28 +364,17 @@ async function buildSnapshot(
       productImage = meta.thumbnailDataUrl;
     }
     if (!productImage && matched?.imageUrl) productImage = matched.imageUrl;
-    // MADDE 1: kalan süre panelle AYNI hesap (src/core/printers/eta.ts) — telefon ve masaüstü
-    // artık farklı rakam göstermez.
-    // Panelle AYNI dondurulmuş hız: telefon ve masaüstü aynı rakamı göstermeli. Hafıza
-    // yazıcı kimliğine bağlı; panel de aynı anahtarı kullanıyor (tek süreç, tek kayıt).
-    const eta = resolveEta({
-      progress: st.progress,
-      elapsedSec: st.printDurationSec,
-      slicerEstimateSec: meta?.estimatedTimeSec ?? null,
-      printerRemainingSec: null,
-      prev: etaHafizasiOku(c.id, st.filename),
-    });
-    etaHafizasiYaz(c.id, st.filename, st.progress, eta.totalSec);
-    etaSec = eta.remainingSec;
+    etaSec = moonrakerKalanSure(c.id, st, meta?.estimatedTimeSec ?? null).remainingSec;
   }
   const statusMessage = status === "error" || status === "paused" ? st.message : null;
   // Yan bilgiler (slot renkleri, firmware uyarıları) YALNIZ süren işte istenir: boştaki U1'e
   // panel kapalıyken 15 sn'de bir ek sorgu bindirmeyelim (aktarım sırasında zaten susuyor).
   const extras = isVar ? await getMoonrakerExtrasCached(c.host, c.port).catch(() => null) : null;
   const toplamKatman = st.totalLayer ?? meta?.totalLayer ?? null;
-  const parcaBilgisi = st.filename && (st.state === "printing" || st.state === "paused")
-    ? await moonrakerTelefonParcalari(c.id, c.host, c.port, st.filename, st.excludedObjects).catch(() => null)
+  const parcaBilgisi = st.jobKey && (st.state === "printing" || st.state === "paused")
+    ? await moonrakerTelefonParcalari(c.id, c.host, c.port, st.jobKey, st.excludedObjects).catch(() => null)
     : null;
+  const atlama = moonrakerAtlamaGorunumu(c.host, c.port, st);
   const detay: YaziciDetay = {
     ...BOS_DETAY,
     model: c.model,
@@ -427,6 +412,7 @@ async function buildSnapshot(
         .map((a) => ({ code: a.code, level: "common" as const, text: a.text })),
     ],
     currentObject: isVar ? st.currentObject : null,
+    partJobKey: st.jobKey ?? null,
     // Telefondaki 3B: paket + plaka görseli (hazırsa; değilse arka planda hazırlanır), nozulun
     // canlı yeri ve gerçek filament renkleri — masaüstü kartıyla aynı kaynaklar.
     ...(isVar ? vizDurumu(c.id, st.filename) : {}),
@@ -436,6 +422,8 @@ async function buildSnapshot(
     toolColors: extras ? slotToolColors(extras.slots, extras.toolMap) : [],
     parcalar: parcaBilgisi?.parcalar ?? [],
     iptalParcalar: parcaBilgisi?.iptalParcalar ?? [],
+    bekleyenParcalar: atlama.pending,
+    atlanmayanParcalar: atlama.failed,
   };
   return {
     name: baseName, brand: c.brand, status, online: true,
@@ -447,27 +435,32 @@ async function buildSnapshot(
   };
 }
 
-async function executeCommand(c: Cfg, cmd: { action: string; modelFileId: string | null; param?: string | null }): Promise<void> {
+async function executeCommand(c: Cfg, cmd: { action: string; modelFileId: string | null; param?: string | null }): Promise<void | { teyit: Promise<ExcludeSonucu> }> {
   /**
    * TELEFONDAN PARÇA İPTALİ — `param` yazıcının parça adıdır (anlık görüntüdeki `parcalar[].ad`).
    * Son kalan parça iptal edilmez: Klipper tüm nesneler dışlanınca baskıyı bitirmiyor, ısıtıcılar
    * dosya sonuna kadar boşa çalışıyor (masaüstü seçicisiyle aynı koruma).
    */
+  const nesil = gucNesli();
   if (cmd.action === "exclude") {
     const ad = cmd.param?.trim();
     if (!ad) throw new Error("Parça belirtilmedi");
     if (c.type === "bambu") {
       if (!c.accessCode || !c.serial) throw new Error("Bambu erişim kodu veya seri no eksik");
-      const id = Number(ad);
-      if (!Number.isInteger(id) || id <= 0) throw new Error("Parça tanınmadı");
-      await bambuSkipObjects(c.host, c.accessCode, c.serial, [id]);
+      const eslesme = /^([^:]+):([1-9]\d*)$/.exec(ad);
+      if (!eslesme) throw new Error("Baskı kimliği eksik. Telefonda parça listesini yenile.");
+      const [, jobKey, id] = eslesme;
+      const [sonuc] = await bambuCanliIptal(c.id, c.host, c.accessCode, c.serial, jobKey, [id]);
+      if (sonuc.durum === "sirada") {
+        return { teyit: bambuIptalTeyidi(c.host, c.accessCode, c.serial, jobKey, Number(id)) };
+      }
+      if (sonuc.durum !== "atlandi") throw new Error("Parça iptali doğrulanamadı.");
       return;
     }
-    const nesneler = await fetchMoonrakerObjects(c.host, c.port);
-    const st = await getMoonrakerStatusCached(c.host, c.port);
-    const kalan = nesneler.filter((n) => !st.excludedObjects.includes(n.name) && n.name !== ad);
-    if (nesneler.length && kalan.length === 0) throw new Error("Son parça iptal edilemez — baskıyı iptal et");
-    await moonrakerExcludeObject(c.host, c.port, ad);
+    // Güncel nesneleri, bekleyen istekleri ve son parçayı aynı kontrolde değerlendir.
+    const parca = parcaKomutuOku(ad);
+    const sonuc = await moonrakerExcludeObject(c.host, c.port, parca.ad, parca.jobKey);
+    if (sonuc.bekliyor) return { teyit: sonuc.teyit };
     return;
   }
   if (cmd.action === "start") {
@@ -498,42 +491,58 @@ async function executeCommand(c: Cfg, cmd: { action: string; modelFileId: string
      * "Baskı başlamadı" bildirimi; dosya İÇERİK İMZALI adla yüklenir (kart dosyayı tanır, sonraki
      * baskılarda "yazıcıda hazır" kısayolu çalışır).
      */
-    const aktarimBitti = baskiAktarimiBaslat({ printerId: c.id, printerName: c.name, label: mf.originalName, fileId: mf.id });
+    const trace = new PrintTrace();
+    const aktarimBitti = baskiAktarimiBaslat({ printerId: c.id, printerName: c.name, label: mf.originalName, fileId: mf.id, trace });
     let eslesmeAdi = mf.originalName;
     try {
       // YAZICIDA HAZIR MI? (masaüstüyle aynı kimlik: imzalı ad + birebir boyut) → indirme/yükleme yok.
       let hazir = false;
-      if (mf.contentMd5) {
+      if (mf.contentMd5 && mf.sizeBytes > 0) {
+        trace.enter("dosyaSorgusu");
         const upName = buildSignedUploadName(mf.originalName, mf.contentMd5);
         const boyut = await moonrakerFileSize(c.host, c.port, upName).catch(() => null);
         const yuklenmis = boyut != null && boyut !== mf.sizeBytes ? await yuklenenBoyutOku(upName) : null;
         if (boyut != null && (boyut === mf.sizeBytes || boyut === yuklenmis)) {
-          await moonrakerStartExisting(c.host, c.port, upName, c.brand ?? undefined);
+          komutNesliniDogrula(nesil);
+          trace.reuse = true;
+          trace.enter("baslatma");
+          await moonrakerStartExisting(c.host, c.port, upName, c.brand ?? undefined, undefined, undefined, trace);
           eslesmeAdi = upName.replace(/\.[^.]+$/, "");
           hazir = true;
         }
       }
       if (!hazir) {
-        const local = await resolveModelFileLocal(mf);
-        try {
-          // async oku — readFileSync büyük gcode'da (100MB+) Electron ana event-loop'unu donduruyordu.
-          const buf = await fs.promises.readFile(local.path);
-          const upName = buildSignedUploadName(mf.originalName, crypto.createHash("md5").update(buf).digest("hex"));
-          // brand ŞART: Snapmaker U1 native WITH_PARAMETERS akışına girmezse print_task_config boş
-          // kalır → sahte "filament runout" (id=523), nozzle ısınmaz. (Eski çağrı brand'siz →
-          // telefondan U1'e her "Tekrar bas" bu hataya çakılıyordu.)
-          const yukleme = await moonrakerUploadAndPrint(c.host, c.port, buf, upName, { brand: c.brand });
-          eslesmeAdi = upName.replace(/\.[^.]+$/, "");
-          if (yukleme.yaziciBoyutu != null && yukleme.yaziciBoyutu !== buf.length) {
-            void yuklenenBoyutYaz(upName, yukleme.yaziciBoyutu);
-          }
-        } finally {
-          local.cleanup();
+        trace.enter("indirme");
+        // R2 dosyasını önce geçici diske yazıp baştan okumak yerine masaüstüyle aynı
+        // devam edebilir indirmeyi kullan. Yerel dosyada da içerik imzası doğrulanır.
+        let buf: Buffer;
+        if (mf.r2Key) {
+          const cfg = await getR2Config();
+          if (!cfg) throw new Error("Bulut depolama (R2) ayarlı değil.");
+          buf = await getObjectBytesWithProgress(mf.r2Key, cfg, undefined, { expectedSize: mf.sizeBytes });
+        } else {
+          if (!mf.storedPath || !fs.existsSync(mf.storedPath)) throw new Error("Dosya bu cihazda yok.");
+          buf = await fs.promises.readFile(mf.storedPath);
+        }
+        trace.enter("paketleme");
+        const md5 = await verifyPrintFile(buf, mf.contentMd5);
+        komutNesliniDogrula(nesil);
+        const upName = buildSignedUploadName(mf.originalName, md5);
+        // Snapmaker'ın kendi başlatma komutunun seçilebilmesi için marka korunur.
+        const yukleme = await moonrakerUploadAndPrint(c.host, c.port, buf, upName, { brand: c.brand, trace });
+        eslesmeAdi = upName.replace(/\.[^.]+$/, "");
+        if (yukleme.yaziciBoyutu != null && yukleme.yaziciBoyutu !== buf.length) {
+          void yuklenenBoyutYaz(upName, yukleme.yaziciBoyutu);
+        }
+        if (!mf.contentMd5 || !mf.sizeBytes) {
+          void prisma.productModelFile.update({
+            where: { id: mf.id }, data: { contentMd5: md5, sizeBytes: buf.length },
+          }).catch(() => {});
         }
       }
       await aktarimBitti({ ok: true }).catch(() => {});
     } catch (e) {
-      await aktarimBitti({ ok: false, sebep: e instanceof Error ? e.message : String(e) }).catch(() => {});
+      await aktarimBitti({ ok: false, sebep: e instanceof Error ? e.message : String(e), belirsiz: e instanceof UnconfirmedPrintStart }).catch(() => {});
       throw e;
     } finally {
       releasePrintLock(c.id);
@@ -549,13 +558,14 @@ async function executeCommand(c: Cfg, cmd: { action: string; modelFileId: string
     return;
   }
   // pause | resume | cancel
-  const action = cmd.action as "pause" | "resume" | "cancel";
+  const action = cmd.action;
+  if (action !== "pause" && action !== "resume" && action !== "cancel") throw new Error("Geçersiz yazıcı komutu.");
   if (c.type === "bambu") {
     if (!c.accessCode || !c.serial) throw new Error("Bambu access code/seri no eksik");
     // await ŞART: hata (bağlı değil / publish reddi) komuta yazılsın — telefon dürüst sonuç görsün.
-    await bambuControl(c.host, c.accessCode, c.serial, action);
+    await bambuControl(c.host, c.accessCode, c.serial, action, cmd.param);
   } else {
-    await moonrakerControl(c.host, c.port, action);
+    await moonrakerControl(c.host, c.port, action, cmd.param);
   }
 }
 
@@ -589,20 +599,31 @@ export function recentNotificationSql(): string {
            WHERE "type" = ? AND "body" = ? AND ${dbEpochMs("createdAt")} >= ?`;
 }
 
-async function bildirimZatenVar(type: string, body: string): Promise<boolean> {
+/** İki bilgisayar aynı olayı gördüğünde yalnız ekleyen push gönderir.
+ * Ayrı bir "var mı?" sorgusu iki süreç arasında yarışır. Yazıcı kimliği
+ * aynı ada sahip başka bir cihazın bildirimini de korur. */
+export async function yaziciOlayiBildir(
+  printerId: string, type: "printer-done" | "printer-error" | "printer-paused" | "printer-skip-failed",
+  title: string, body: string,
+): Promise<void> {
+  const done = type === "printer-done";
+  const prefix = `${done || type === "printer-skip-failed" ? type : "printer-fault"}:${printerId}:`;
+  const now = Date.now();
   try {
-    const rows = await prisma.$queryRawUnsafe<Array<{ n: number | bigint }>>(
-      recentNotificationSql(),
-      type,
-      body,
-      Date.now() - NOTIFY_DEDUPE_MS
+    const inserted = await remotePrisma.$executeRawUnsafe(
+      `INSERT OR IGNORE INTO "Notification" ("id","type","severity","title","body","href","createdAt")
+       SELECT ?, ?, ?, ?, ?, ?, ?
+       WHERE (${recentNotificationSql()} AND substr("id", 1, length(?)) = ?) = 0`,
+      prefix + now, type, done ? "success" : "critical", title, body, "/printers", toDbDate(new Date(now)),
+      type, body, now - NOTIFY_DEDUPE_MS, prefix, prefix
     );
-    const n = rows[0]?.n;
-    return (typeof n === "bigint" ? Number(n) : Number(n ?? 0)) > 0;
+    if (inserted !== 1) return;
+    okunmamisBildirimBellegi.dusur();
   } catch {
-    // Sorgu düşerse bildirimi ENGELLEME — mükerrer bildirim, kaçan bildirimden iyidir.
-    return false;
+    // Yazma doğrulanamadığında eskisi gibi telefonu yine de uyarmayı dene.
+    console.warn("[relay] Yazıcı bildirimi kaydedilemedi, push denenecek.");
   }
+  await pushToAllDevices(title, body, { tur: done ? "baski-bitti" : "baski-sorun" }).catch(() => {});
 }
 
 /** Baskı tamamlandı → kalıcı Notification (masaüstü zili + OS bildirimi) + mobil push (telefona düşer). */
@@ -610,30 +631,7 @@ async function notifyPrintComplete(c: Cfg, snap: SnapFields): Promise<void> {
   const job = snap.productName ? ` — ${snap.productName}` : "";
   const title = "Baskı tamamlandı 🎉";
   const body = `${c.name}${job}`;
-  // Süreçler arası koruma: mobil push da buradan geçtiği için telefon da tek bildirim alır.
-  if (await bildirimZatenVar("printer-done", body)) return;
-  // 1) Kalıcı bildirim — /api/notifications okur; masaüstü zili gösterir + OS bildirimi atar. Benzersiz
-  //    id (zaman damgalı) → her tamamlanma için bir kez (statik id'li eski uyarı tekrar atmıyordu).
-  try {
-    await prisma.$executeRawUnsafe(
-      // createdAt AÇIKÇA yazılır: kolon boş bırakılınca SQLite'ın DEFAULT CURRENT_TIMESTAMP
-      // değeri giriyor ("2026-08-13 07:00:00"). Prisma'nın yazdığı ISO biçimden FARKLI bir
-      // metin ve sıralamada boşluk 'T'den küçük → yazıcı bildirimi zilin en dibine düşüyor,
-      // liste 100 satırı aşınca hiç görünmüyordu.
-      `INSERT OR IGNORE INTO "Notification" ("id","type","severity","title","body","href","createdAt") VALUES (?,?,?,?,?,?,?)`,
-      `printer-done:${c.id}:${Date.now()}`,
-      "printer-done",
-      "success",
-      title,
-      body,
-      "/printers",
-      toDbDate(new Date())
-    );
-  } catch {
-    /* Notification tablosu yoksa sessiz geç */
-  }
-  // 2) Mobil push — telefon kapalıyken de bildirim düşer.
-  await pushToAllDevices(title, body, { tur: "baski-bitti" }).catch(() => {});
+  await yaziciOlayiBildir(c.id, "printer-done", title, body);
 }
 
 /**
@@ -641,25 +639,10 @@ async function notifyPrintComplete(c: Cfg, snap: SnapFields): Promise<void> {
  * Aynı parça için bir kez (çağıran `bambuAtlanmayanBildirimleri` ile süzer).
  */
 async function notifySkipFailed(c: Cfg, filename: string | null): Promise<void> {
-  const title = "Parça atlanmadı ⚠️";
+  const title = "Parça iptalini kontrol et ⚠️";
   const is = filename ? printJobDisplayName(filename) || filename : null;
-  const body = `${c.name}${is ? ` — ${is}` : ""} · Yazıcı iptal edilen parçayı basmaya devam ediyor.`;
-  if (await bildirimZatenVar("printer-skip-failed", body)) return;
-  try {
-    await prisma.$executeRawUnsafe(
-      `INSERT OR IGNORE INTO "Notification" ("id","type","severity","title","body","href","createdAt") VALUES (?,?,?,?,?,?,?)`,
-      `printer-skip-failed:${c.id}:${Date.now()}`,
-      "printer-skip-failed",
-      "critical",
-      title,
-      body,
-      "/printers",
-      toDbDate(new Date())
-    );
-  } catch {
-    /* Notification tablosu yoksa sessiz geç */
-  }
-  await pushToAllDevices(title, body, { tur: "baski-sorun" }).catch(() => {});
+  const body = `${c.name}${is ? ` — ${is}` : ""} · Yazıcı iptal edilen parçayı basmaya devam ediyor olabilir.`;
+  await yaziciOlayiBildir(c.id, "printer-skip-failed", title, body);
 }
 
 /** Baskı hatayla durdu / duraklatıldı → kalıcı Notification (KRİTİK) + mobil push.
@@ -675,40 +658,31 @@ async function notifyPrintFault(c: Cfg, snap: SnapFields): Promise<void> {
     : `${neden ?? "Baskı duraklatıldı"} ⏸`;
   // statusMessage yazıcıdan gelen nedeni taşır (hata kodu vb.); yoksa yazıcı adıyla yetin.
   const body = `${c.name}${job}${snap.statusMessage ? ` · ${snap.statusMessage}` : ""}`;
-  // "Baskı duraklatıldı" da aynı şekilde üçleniyordu (sahada 08:44'te üç satır).
-  if (await bildirimZatenVar(isError ? "printer-error" : "printer-paused", body)) return;
-  try {
-    await prisma.$executeRawUnsafe(
-      // createdAt AÇIKÇA yazılır: kolon boş bırakılınca SQLite'ın DEFAULT CURRENT_TIMESTAMP
-      // değeri giriyor ("2026-08-13 07:00:00"). Prisma'nın yazdığı ISO biçimden FARKLI bir
-      // metin ve sıralamada boşluk 'T'den küçük → yazıcı bildirimi zilin en dibine düşüyor,
-      // liste 100 satırı aşınca hiç görünmüyordu.
-      `INSERT OR IGNORE INTO "Notification" ("id","type","severity","title","body","href","createdAt") VALUES (?,?,?,?,?,?,?)`,
-      `printer-fault:${c.id}:${Date.now()}`,
-      isError ? "printer-error" : "printer-paused",
-      "critical",
-      title,
-      body,
-      "/printers",
-      toDbDate(new Date())
-    );
-  } catch {
-    /* Notification tablosu yoksa sessiz geç */
+  await yaziciOlayiBildir(c.id, isError ? "printer-error" : "printer-paused", title, body);
+}
+
+// Silinen/devre dışı bırakılan yazıcıların plaka görselleri ve son durumları
+// süreç boyunca kalmasın. Çevrimdışı fakat etkin cihazların geçmişi korunur.
+function pasifKayitlariBirak(configs: readonly Cfg[]) {
+  const etkin = new Set(configs.map(c => c.id));
+  for (const tablo of [
+    lastKey, lastWriteAt, lastFullWriteAt, lastImage, lastStatus, gecisDurumu, lastDoneNotify, lastFaultNotify,
+  ]) {
+    for (const id of tablo.keys()) if (!etkin.has(id)) tablo.delete(id);
   }
-  await pushToAllDevices(title, body, { tur: "baski-sorun" }).catch(() => {});
 }
 
 async function tick(): Promise<void> {
-  // UYKU/UYANMA KORUMASI: Mac uyurken/uyanırken DB ağ-op'larını (snapshot yazma + sync) ATLA.
-  // main.js powerMonitor bu globalThis flag'ini set eder. Aksi halde libSQL embedded-replica'nın
-  // native ağ op'u ölü bağlantıda (timeout YOK) asılıp ana event-loop'u DONDURUYOR.
-  if ((globalThis as { __MLHUB_DB_PAUSED__?: boolean }).__MLHUB_DB_PAUSED__) return;
-  if (tickingKutu.v) return; // önceki tick hâlâ sürüyorsa atla — yavaş/çevrimdışı yazıcıda tick'ler üst üste binip birikmesin
-  tickingKutu.v = true;
+  // Önceki oturumdan asılı kalan ağ isteği yeni turu kilitlemesin.
+  const nesil = gucNesli();
+  if (!turGuncel(nesil) || tickingKutu.nesil === nesil) return;
+  tickingKutu.nesil = nesil;
   try {
     await ensureRuntimeSchema();
+    if (!turGuncel(nesil)) return;
     // Kapalıyken biten/hataya düşen baskıyı yakalayabilmek için önceki oturumun durumu.
     await loadNotifyState();
+    if (!turGuncel(nesil)) return;
     tickCountKutu.v++;
     // Uygulama baskı gönderirken kapandıysa: "yarıda kaldı" bildirimi (açılışta bir kez).
     if (!yarimKontrolKutu.v) {
@@ -727,6 +701,7 @@ async function tick(): Promise<void> {
         });
         capsWrittenKutu.v = true;
       } catch { /* sonraki tick dener */ }
+      if (!turGuncel(nesil)) return;
       // Depo hademesi — oturumda bir kez, arka planda (temp artıkları + R2 orphan'ları).
       void runStorageJanitor().catch(() => {});
     }
@@ -740,24 +715,17 @@ async function tick(): Promise<void> {
     // yazıcı ekleme/kapama ve eşleştirme yazmaları onu anında düşürür). Eskiden ikisi de her
     // tur veritabanından okunuyordu: günde 4.600 + 2.800 sorgu (Turso dökümü, 18 Kas 2026).
     const configs: Cfg[] = await getEnabledPrinterConfigs();
+    if (!turGuncel(nesil)) return;
+    pasifKayitlariBirak(configs);
 
-    // Ürün eşleştirmeleri (snapshot'ta ürün adı/görseli için). Anahtar NORMALİZE (fileMatchKey):
-    // print rotası eşleştirmeyi uzantısız kaydediyor, yazıcı ham adla raporluyor — ham anahtarla
-    // eşleşme kaçıyor, telefonda ürün adı/görseli yerine dosya adı görünüyordu.
-    const matches = configs.length ? await getPrintFileMatches() : [];
-    const matchMap = new Map(matches.map((m) => [`${m.printerConfigId}::${fileMatchKey(m.filename)}`, m.productId]));
-    const productMap: ReadonlyMap<string, { name: string; imageUrl: string | null }> = configs.length
-      ? await getMatchedProducts()
-      : new Map();
+    const urunBul = urunBulucu();
 
-    // suspend yukarıdaki (yerel) okumalar sırasında geldiyse buluta yazmaları da atla — defense in depth.
-    if ((globalThis as { __MLHUB_DB_PAUSED__?: boolean }).__MLHUB_DB_PAUSED__) return;
-    // 1) Snapshot'lar — PARALEL (çevrimdışı/yavaş yazıcı diğerlerini bekletmesin; toplam süre = en yavaş yazıcı)
     const yazilacaklar: BekleyenYazma[] = [];
+    const olcumler: DolulukOlcumu[] = [];
     await Promise.all(configs.map(async (c) => {
       let snap: SnapFields | null = null;
-      try { snap = await buildSnapshot(c, matchMap, productMap); } catch { snap = null; }
-      if (!snap) return;
+      try { snap = await buildSnapshot(c, urunBul); } catch { snap = null; }
+      if (!turGuncel(nesil) || !snap || !yaziciAyariGuncel(c)) return;
       // BASKI BİTTİ geçişi (… → finished) → bir kez bildirim + mobil push. Önceki durum kalıcı
       // hafızadan gelir (loadNotifyState) → uygulama kapalıyken biten baskı da açılışta bildirilir;
       // 24 saatten eski hafıza kullanılmaz, o yüzden çok eski baskılar sahte bildirim üretmez.
@@ -790,8 +758,8 @@ async function tick(): Promise<void> {
       // boşta/duraklamış yazıcıda (değerler sabit) yanlış "Canlı değil" alarmı + kontrol/tekrar-bas
       // kilidi üretiyordu.
       const nowMs = Date.now();
-      // Doluluk örneği (5 dk'da bir, satır değişmese de) — beklenmez, relay'i yavaşlatmaz.
-      void durumOrnegiYaz(c.id, snap.status, nowMs);
+      // Doluluk örneği snapshot yazılmayan turlarda da gerekli.
+      olcumler.push({ printerConfigId: c.id, status: snap.status, nowMs });
       // NE yazılacağı burada kararlaştırılır, yazma turun sonunda TEK istekte yapılır
       // (bkz. anlik-durum-yazma.ts — eskiden yazıcı başına ayrı istek, günde 28.800 yazma).
       const anahtar = anlikDurumAnahtari(snap);
@@ -814,17 +782,23 @@ async function tick(): Promise<void> {
       });
     }));
 
-    await anlikDurumlariYaz(yazilacaklar, Date.now());
+    // Diğer bir yazıcı beklenirken hızla yanıt veren cihaz kapatılmış olabilir.
+    if (!turGuncel(nesil)) return;
+    const guncel = new Set(configs.filter(yaziciAyariGuncel).map(c => c.id));
+    // Tek turda birlikte yaz. Telefonun anlık durumunu ve komut kuyruğunu bekletme.
+    if (olcumler.length) void durumOrnegiYaz(olcumler.filter(o => guncel.has(o.printerConfigId)));
+    await anlikDurumlariYaz(yazilacaklar.filter(k => guncel.has(k.printerConfigId)), Date.now());
 
     // Durum/bildirim hafızasını kalıcılaştır (değiştiyse) → uygulama kapansa bile geçişler kaybolmaz.
+    if (!turGuncel(nesil)) return;
     await saveNotifyState();
 
     // 2) Bekleyen komutlar artık ortak NABIZLA (3 sn) fark ediliyor — bkz. startPrinterRelay.
     // Burada yalnız emniyet: nabız bir süredir dönmüyorsa (başlamadı / takıldı) komutlar yine
     // de bu turdan işlenir; telefon komutu asla sahipsiz kalmaz.
-    if (Date.now() - nabizSonAt() > NABIZ_SUSTU_MS) komutlariIsle(configs);
+    if (turGuncel(nesil) && Date.now() - nabizSonAt() > NABIZ_SUSTU_MS) komutlariIsle();
   } finally {
-    tickingKutu.v = false;
+    if (tickingKutu.nesil === nesil) tickingKutu.nesil = null;
   }
 }
 
@@ -836,11 +810,11 @@ const NABIZ_SUSTU_MS = 30_000;
  * (R2 indirme + 180 sn'lik yazıcıya yükleme) eskiden tur kilidini tutup snapshot/heartbeat'i
  * durduruyordu → telefon KENDİ komutu işlenirken "masaüstü kapalı" alarmı veriyordu.
  */
-function komutlariIsle(configs?: Cfg[]): void {
+function komutlariIsle(temizle = true): void {
   if (commandsRunningKutu.v) return;
   commandsRunningKutu.v = true;
-  void (async () => processPendingCommands(configs ?? (await getEnabledPrinterConfigs())))()
-    .catch(() => { /* komut döngüsü kendi hatasını komuta yazar */ })
+  void komutKuyrugu.tara(temizle)
+    .catch(() => { /* Geçici veritabanı hatası. Sonraki nabız yeniden okur. */ })
     .finally(() => { commandsRunningKutu.v = false; });
 }
 
@@ -883,66 +857,14 @@ async function anlikDurumlariYaz(kalemler: BekleyenYazma[], nowMs: number): Prom
   }
 }
 
-/** Bekleyen telefon komutlarını sıralı işle (sıra korunmalı; tek koşucu — commandsRunning guard'ı). */
-async function processPendingCommands(configs: Cfg[]): Promise<void> {
-  let pending: { id: string; printerConfigId: string; action: string; modelFileId: string | null; param: string | null; createdAt: Date }[] = [];
-  try {
-    pending = await remotePrisma.printCommand.findMany({ where: { status: "pending" }, orderBy: { createdAt: "asc" }, take: 10 });
-  } catch { return; }
-
-  for (const cmd of pending) {
-    // Bu oturumda zaten yürütüldüyse ATLA — done/error yazması buluta gidememiş olabilir;
-    // yeniden yürütmek çift baskı demek. (Yazma sonraki tick'lerde tekrar denenir.)
-    if (processedCmdIds.has(cmd.id)) {
-      await remotePrisma.printCommand.update({ where: { id: cmd.id }, data: { status: "done", processedAt: new Date() } }).catch(() => {});
-      continue;
-    }
-    // TTL: masaüstü KAPALIYKEN gönderilip birikmiş bayat komutlar uygulanmaz — bayat "start"
-    // kimse beklemiyorken baskı başlatır, bayat "cancel" masaüstünden yeni açılan baskıyı
-    // öldürebilirdi. Telefon 90sn'de zaten "uygulanmadı" uyarısı gösteriyor.
-    const ttl = cmd.action === "start" || cmd.action === "resume" ? START_TTL_MS : COMMAND_TTL_MS;
-    if (Date.now() - new Date(cmd.createdAt).getTime() > ttl) {
-      await remotePrisma.printCommand.update({
-        where: { id: cmd.id },
-        data: { status: "error", error: "Zaman aşımı — masaüstü kapalıyken gönderildi, güvenlik için uygulanmadı", processedAt: new Date() },
-      }).catch(() => {});
-      continue;
-    }
-    try {
-      const c = configs.find((x) => x.id === cmd.printerConfigId)
-        ?? ((await prisma.printerConfig.findUnique({ where: { id: cmd.printerConfigId } })) as (Cfg & { enabled?: boolean }) | null);
-      if (!c) throw new Error("Yazıcı bulunamadı");
-      // configs yalnız etkinleri içerir; fallback'ten gelen kayıt devre dışı olabilir → uygulama.
-      if ((c as { enabled?: boolean }).enabled === false) throw new Error("Yazıcı devre dışı");
-      /**
-       * ATOMİK SAHİPLENME — iki masaüstü aynı anda açıkken çift yürütmeyi engeller.
-       *
-       * `processedCmdIds` yalnız SÜREÇ İÇİ bir işaret; Berke hem Windows hem Mac'te
-       * çalıştığında iki relay de aynı bekleyen komutu görüyor ve ikisi de yürütüyordu
-       * (durum ancak yürütmeden SONRA "done" yazılıyor). Telefondan gönderilen tek bir
-       * "baskıyı başlat" iki kez gidebilirdi.
-       *
-       * `updateMany` koşullu güncellemedir: yalnız hâlâ "pending" olan satırı "running"
-       * yapar ve KAÇ satır güncellediğini söyler. 0 dönerse komutu başka bir makine
-       * kapmıştır → bu makine dokunmaz.
-       */
-      const kapildi = await remotePrisma.printCommand.updateMany({
-        where: { id: cmd.id, status: "pending" },
-        data: { status: "running" },
-      });
-      if (kapildi.count !== 1) {
-        processedCmdIds.add(cmd.id); // başka makine aldı — bir daha bakma
-        continue;
-      }
-      processedCmdIds.add(cmd.id); // yürütmeden HEMEN önce işaretle — yazma hatasında bile tekrar yok
-      await executeCommand(c, cmd);
-      await remotePrisma.printCommand.update({ where: { id: cmd.id }, data: { status: "done", processedAt: new Date() } });
-    } catch (e) {
-      processedCmdIds.add(cmd.id);
-      await remotePrisma.printCommand.update({
-        where: { id: cmd.id },
-        data: { status: "error", error: e instanceof Error ? e.message : "hata", processedAt: new Date() },
-      }).catch(() => {});
-    }
-  }
-}
+const komutKuyrugu = processSingleton("relay_komutKuyrugu", () => new TelefonKomutKuyrugu({
+  oku: sql => remotePrisma.$queryRawUnsafe(sql),
+  yaz: (sql, ...args) => remotePrisma.$executeRawUnsafe(sql, ...args),
+}, async cmd => {
+  const nesil = gucNesli();
+  const c = await prisma.printerConfig.findUnique({ where: { id: cmd.printerConfigId } });
+  komutNesliniDogrula(nesil);
+  if (!c) throw new Error("Yazıcı bulunamadı");
+  if (!c.enabled) throw new Error("Yazıcı devre dışı");
+  return executeCommand(c, cmd);
+}));

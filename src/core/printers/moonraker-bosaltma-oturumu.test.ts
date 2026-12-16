@@ -112,6 +112,19 @@ describe("yarimBosaltmayiKapat", () => {
 });
 
 describe("Snapmaker başlatma", () => {
+  it("U1 ön kontrolü sırasında uyanırsa boşaltma veya başlatma komutu göndermez", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout"] });
+    try {
+      const kontrol = expect(moonrakerStartExisting("u1.invalid", 80, "E30.gcode", "snapmaker"))
+        .rejects.toThrow(/uyku/);
+      await vi.advanceTimersByTimeAsync(500);
+      vi.stubGlobal("__MLHUB_POWER_GEN__", 2);
+      await vi.runAllTimersAsync();
+      await kontrol;
+      expect(scriptler).toHaveLength(0);
+    } finally { vi.useRealTimers(); }
+  });
+
   it("yarım oturumu kapatıp SONRA baskıyı başlatır", async () => {
     vi.useFakeTimers({ toFake: ["setTimeout"] });
     try {

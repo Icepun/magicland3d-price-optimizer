@@ -21,6 +21,7 @@ delete process.env.TURSO_AUTH_TOKEN;
 const h = vi.hoisted(() => ({
   ortam: "prod" as "test" | "prod",
   takip: { status: "OK", data: [] } as unknown,
+  arada: null as null | (() => Promise<unknown>),
   bilgi: null as null | {
     iptal: boolean;
     acikGonderimEmirleri: string[];
@@ -37,6 +38,7 @@ vi.mock("@/services/hepsijet-client", () => ({
   HepsijetClient: class {
     async takip(barkodlar: string[]) {
       h.cagrilar.push(`takip:${barkodlar.join(",")}`);
+      await h.arada?.();
       return h.takip;
     }
   },
@@ -81,6 +83,7 @@ beforeEach(async () => {
   h.bilgi = { iptal: false, acikGonderimEmirleri: ["gid://shopify/FulfillmentOrder/10"], gonderimler: [] };
   h.cagrilar = [];
   h.gonderimGecikmesiMs = 0;
+  h.arada = null;
 });
 
 async function gonderi(ek: Partial<{ barcode: string; environment: string; status: string; shopifyFulfillmentId: string | null; kind: string }> = {}) {
@@ -119,6 +122,44 @@ const kuryeAldi = (barkod = "CPR100000000001", durum = "ACCEPTED") => ({
 const shopifyYazimlari = () => h.cagrilar.filter((c) => c.startsWith("gonderimAc") || c.startsWith("teslim:"));
 
 describe("kargo takibi → Shopify", () => {
+  it("bekleyen takip yanıtı eşzamanlı iptali geri alamaz veya Shopify'a bildirim gönderemez", async () => {
+    const { barcode } = await gonderi();
+    h.takip = kuryeAldi();
+    h.arada = () => db.cargoShipment.update({ where: { barcode }, data: { status: "iptal", cancelledAtMs: Date.now() } });
+    await takip.kargoTakibiTuru();
+    expect(shopifyYazimlari()).toEqual([]);
+    expect((await db.cargoShipment.findFirstOrThrow()).status).toBe("iptal");
+  });
+
+  it("ilk 50 barkodun sorgusu kesilince kalan grubu yine izler", async () => {
+    for (let i = 0; i < 51; i++) await gonderi({ barcode: "TEST" + i, environment: "test" });
+    h.ortam = "test";
+    h.arada = vi.fn().mockRejectedValueOnce(new Error("Kesinti")).mockResolvedValue(undefined);
+    const sonuc = await takip.kargoTakibiTuru();
+    expect(sonuc.sorgulanan).toBe(1);
+    expect(h.arada).toHaveBeenCalledTimes(2);
+    expect(shopifyYazimlari()).toEqual([]);
+  });
+
+  it("kurye kaydı doğrulanmamış barkodu çözer, iptal edilmiş Shopify siparişine bildirim gitmez", async () => {
+    await gonderi({ status: "dogrulama" });
+    await takip.kargoTakibiTuru();
+    expect((await db.cargoShipment.findFirstOrThrow()).status).toBe("dogrulama");
+    h.takip = kuryeAldi();
+    h.bilgi!.iptal = true;
+    await takip.kargoTakibiTuru();
+    expect((await db.cargoShipment.findFirstOrThrow()).status).toBe("yolda");
+    expect(shopifyYazimlari()).toEqual([]);
+  });
+
+  it("eski tarihli hareket paketi geriye götürmez", async () => {
+    const { barcode } = await gonderi({ status: "dagitimda", shopifyFulfillmentId: "atla" });
+    await db.cargoShipment.update({ where: { barcode }, data: { lastEventAtMs: Date.parse("2026-11-26T10:00:00Z") } });
+    h.takip = kuryeAldi();
+    await takip.kargoTakibiTuru();
+    expect((await db.cargoShipment.findFirstOrThrow()).status).toBe("dagitimda");
+  });
+
   it("kurye almadıysa Shopify'a hiç gidilmez", async () => {
     await gonderi();
     await takip.kargoTakibiTuru();

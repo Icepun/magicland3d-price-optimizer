@@ -9,6 +9,7 @@ import {
 import { hbArray, hbSiparisleriTopla, hbStr, hbTarihMs } from "@/core/hb-siparis";
 import { trendyolMikroIhracat, type MikroIhracat } from "@/core/mikro-ihracat";
 import { prisma, remotePrisma } from "@/lib/prisma";
+import { readOrderProducts, readOrderSettings } from "@/lib/order-queries";
 import { ensureRuntimeSchema } from "@/lib/runtime-schema";
 import {
   ayniPencereGunuMu,
@@ -19,6 +20,7 @@ import {
   getOrdersCache,
   isOrdersRefreshing,
   setOrdersRefreshing,
+  watchOrdersSource,
 } from "@/lib/orders-cache";
 import { jsonError } from "@/lib/api-error";
 import {
@@ -94,10 +96,6 @@ import {
 } from "@/lib/order-finance-snapshots";
 import { bustFinanceCachesAfterOrderSnapshots } from "@/lib/cache-busting";
 import { satiriEsle, urunIndeksiKur, type UrunIndeksi } from "@/core/order-match";
-// Eşleştirme anahtarı sadeleştirmesi TEK yerde: hızlı bildirim taraması da aynısını kullanır,
-// iki taraf ayrı kural yazarsa aynı sipariş burada eşleşip orada eşleşmez.
-import { normalizeMatchKey } from "@/lib/order-watch";
-import { swr } from "@/lib/route-cache";
 import {
   parseManualOrderBreakdown,
   parseManualOrderItems,
@@ -176,6 +174,7 @@ export interface UnifiedOrder {
   actualOrderFee?: boolean;
   actualPaymentFee?: boolean;
   actualCargo?: boolean;
+  actualReturnCargo?: number | null;
   /** Maliyeti bilinmediği için kâra girmeyen satır sayısı (0 = tam hesap). */
   unmatchedCount?: number;
   /** Komisyonu bilinmediği için kâra girmeyen satır sayısı (oran ne siparişte ne ilanda ne kuralda). */
@@ -209,6 +208,7 @@ export interface UnifiedOrder {
     penalty: number;
     /** Gidiş kargosuna uyan kural/tarife yok → kargo 0 sayıldı, zarar eksik. */
     cargoRuleMissing?: boolean;
+    returnCargoMissing?: boolean;
   } | null;
   /** Kârdan düşülen ceza (Trendyol termin gecikme + kusurlu ürün bedeli, TL). */
   penalty?: number;
@@ -661,6 +661,18 @@ function ordersFetchStageSnapshot() {
 // önbelleğe de yazılıyordu (doğru rakam için iki kez yenilemek gerekiyordu). Yayınlama kararı
 // artık tek yerde: sonuç eskimişse yayınlanmaz, hesap yeni kurallarla baştan koşar.
 export async function GET(req: NextRequest) {
+  return siparisYaniti(req, false);
+}
+
+/** Arka plandaki ısıtma aynı önbelleği ve hesaplamayı kullanır. Next'in otomatik
+ * HEAD yolunda GET önce tüm siparişleri JSON'a çeviriyordu. */
+export async function HEAD(req: NextRequest) {
+  const yanit = await siparisYaniti(req, true);
+  return new Response(null, { status: yanit.status, headers: { "Cache-Control": "no-store" } });
+}
+
+async function siparisYaniti(req: NextRequest, yalnizDurum: boolean) {
+  const liste = (govde: unknown) => yalnizDurum ? new Response(null) : NextResponse.json(govde);
   try {
     const params = new URL(req.url).searchParams;
     // Sadece "nerede kaldı" sorusu: bellekteki ilerleme durumu. Veritabanına ve pazaryerlerine
@@ -677,17 +689,22 @@ export async function GET(req: NextRequest) {
     // pencere kayar ve dünkü hesap yanlış pencereyi anlatır (bkz. ayniPencereGunuMu).
     if (!fresh && cached && ayniPencereGunuMu(cached.at)) {
       if (Date.now() - cached.at > (pasif ? ORDERS_PASIF_SOFT_MS : ORDERS_SOFT_MS)) arkadaCanliTazele();
-      return NextResponse.json(cached.body);
+      return liste(cached.body);
     }
     try {
       // "Yenile" (fresh) her zaman canlı çeker. Değilse — kâr girdisi az önce değiştiği için
       // önbellek düştüyse — birkaç dakikalık ham çekim yeniden kullanılır: yalnız kâr hesaplanır.
       const hamYasSiniriMs = fresh ? 0 : HAM_YENIDEN_KULLANIM_MS;
-      return NextResponse.json(await computeOrdersShared(() => computeOrdersBody({ hamYasSiniriMs })));
+      const body = await computeOrdersShared(() => computeOrdersBody({ hamYasSiniriMs }));
+      // Platform Bağlantıları açıkça yenilediğinde listeyi tekrar tarayıcıya taşıma.
+      if (fresh && params.get("baglanti") === "1") {
+        return NextResponse.json({ ok: true }, { headers: { "Cache-Control": "no-store" } });
+      }
+      return liste(body);
     } catch (error) {
       // Taze hesap düşerse (ör. ağ yok) dünkü pencere de olsa eldeki sonuç boş ekrandan iyidir;
       // gövde kendi `computedAt` damgasını taşıdığı için ekran ne zaman hesaplandığını yazar.
-      if (!fresh && cached) return NextResponse.json(cached.body);
+      if (!fresh && cached && cached === getOrdersCache()) return liste(cached.body);
       throw error;
     }
   } catch (error) {
@@ -698,10 +715,11 @@ export async function GET(req: NextRequest) {
 /** Bayat gövdeyi arka planda CANLI çekimle tazele (ham çekim yeniden kullanılmaz). */
 function arkadaCanliTazele(): void {
   if (isOrdersRefreshing()) return;
+  const sameSource = watchOrdersSource();
   setOrdersRefreshing(true);
   void computeOrdersShared(() => computeOrdersBody({ hamYasSiniriMs: 0 }))
     .catch(() => {})
-    .finally(() => { setOrdersRefreshing(false); });
+    .finally(() => { if (sameSource()) setOrdersRefreshing(false); });
 }
 
 async function computeOrdersBody(secenek: { hamYasSiniriMs: number }): Promise<Record<string, unknown>> {
@@ -717,6 +735,10 @@ async function computeOrdersBodyInner(
   runId: number,
   hamYasSiniriMs: number
 ): Promise<Record<string, unknown>> {
+  const sameSource = watchOrdersSource();
+  const checkSource = () => {
+    if (!sameSource()) throw new Error("Veritabanı değişti. Siparişleri yenile.");
+  };
   await ensureRuntimeSchema();
 
   // Gün başına sabitlenmiş cutoff — mobil (mobile/src/lib/api/window.ts orderWindowCutoff) ile
@@ -818,6 +840,7 @@ async function computeOrdersBodyInner(
     /** Eski ham çekimde yok (n11 öncesi) → "kurulu değil" sayılır, sonraki canlı çekim getirir. */
     n11?: PlatformStatus;
   };
+  checkSource();
   const hazirHam = hamCekimAl<HamCekimVerisi>(hamYasSiniriMs);
   if (hazirHam) {
     commitRaws(hazirHam.veri.raws);
@@ -1330,6 +1353,7 @@ async function computeOrdersBodyInner(
    })(),
   ]);
 
+  checkSource();
   // TAM bir canlı çekimi sakla (bir pazaryeri alınamadıysa saklanmaz: sonraki hesap yeniden dener).
   if (!hazirHam && [shopify, trendyol, hepsiburada, n11].every((p) => p.ok || p.notConfigured)) {
     hamCekimYaz({ raws, shopify, trendyol, hepsiburada, n11 } satisfies HamCekimVerisi);
@@ -1385,7 +1409,7 @@ async function computeOrdersBodyInner(
       (trendyolOrderNumberCounts.get(row.orderNumber) ?? 0) + 1
     );
   }
-  // Shopify global komisyon oranı resolveListingCommissionOverride içinde buradan okunur → dış kapsam.
+  // Katalog maliyeti, siparişe özel maliyet ve kâr hesabı aynı ayarları kullanır.
   let settingsMap: Record<string, string | undefined> = {};
   // Filament gram fiyatları (çoklu filamentli ürünler + siparişe özel maliyet) — dış kapsam.
   let filamentFiyatlari: Map<string, number> = new Map();
@@ -1393,7 +1417,7 @@ async function computeOrdersBodyInner(
   // ELLE ÜRÜN BAĞLARI (Siparişler → "Ürüne bağla"): kendi anahtarıyla eşleşmeyen satırın ADI → ürün.
   // Ürün yenilenince eski siparişler eski adla kalıyor; bağ onları seçilen ürüne eşler. Bağlı
   // ürünler ön süzgeçte ada/anahtara takılmayabilir → kimlikleri ayrıca çekilir.
-  const satirBaglari = await satirBaglariniOku();
+  const satirBaglari = historyRows.length ? await satirBaglariniOku() : null;
   const bagliUrunIdleri = new Set<string>();
   for (const r of historyRows) {
     for (const l of r.lines) {
@@ -1404,74 +1428,16 @@ async function computeOrdersBodyInner(
   /** Ürün kimliği → eşleştirme değeri (elle bağlı satırlar buradan bulunur). */
   const urunlerById = new Map<string, Matched>();
 
-  if (allKeys.size > 0 || shopifyNames.size > 0 || bagliUrunIdleri.size > 0) {
-    const keyList = [...allKeys];
-    const normalizedShopifyNames = new Set(
-      [...shopifyNames].map(normalizeMatchKey).filter(Boolean)
-    );
-    const wantedKeys = new Set([...allKeys].map(normalizeMatchKey).filter(Boolean));
-    // SQLite/Prisma `... IN (...)` ham büyük-küçük harf ve boşluk farklarını kaçırıyordu: ürün hiç
-    // ÇEKİLMEDİĞİ için sonradan sadeleştirmek de kurtarmıyordu. Önce küçük bir ad/anahtar dizini
-    // tarayıp eşleşen ürün kimliklerini çıkarıyoruz. Bu tarama her sipariş hesabında (arka plan
-    // tazelemeleri dahil) tekrarlanıyordu; ürün anahtarları nadir değişir → kısa ömürlü SWR +
-    // ürün PATCH'inde bust (bkz. products/[id] route).
-    const catalog = await swr("order-name-index:v2", 5 * 60_000, () =>
-      prisma.product.findMany({
-        select: {
-          id: true,
-          name: true,
-          barcode: true,
-          sku: true,
-          listings: { select: { externalId: true, externalSku: true, barcode: true } },
-        },
-      })
-    );
-    const preselectedIds = new Set<string>();
-    for (const product of catalog) {
-      const normalizedName = normalizeMatchKey(product.name);
-      if (normalizedName && normalizedShopifyNames.has(normalizedName)) {
-        preselectedIds.add(product.id);
-        continue;
-      }
-      const productKeys = [
-        product.barcode,
-        product.sku,
-        ...(product.listings ?? []).flatMap((listing) => [
-          listing.externalId,
-          listing.externalSku,
-          listing.barcode,
-        ]),
-      ];
-      if (
-        productKeys.some((key) => {
-          const normalized = normalizeMatchKey(key);
-          return normalized !== "" && wantedKeys.has(normalized);
-        })
-      ) {
-        preselectedIds.add(product.id);
-      }
-    }
-    const nameMatchedIds = [...preselectedIds];
+  // Barkodsuz ve elle maliyet girilmiş bir satırın da KDV, paketleme ve kargo
+  // ayarlarına ihtiyacı var. Anahtar yoksa yalnız ürün sorgusu atlanır.
+  if (historyRows.length > 0) {
     const trendyolRows = historyRows.filter((row) => row.platform === "trendyol");
-    const [products, cRules, kRules, eRules, settings, platformFinancials] =
-      await Promise.all([
-      prisma.product.findMany({
-        where: {
-          OR: [
-            { barcode: { in: keyList } },
-            { sku: { in: keyList } },
-            { listings: { some: { externalId: { in: keyList } } } },
-            { listings: { some: { externalSku: { in: keyList } } } },
-            { listings: { some: { barcode: { in: keyList } } } },
-            { id: { in: [...nameMatchedIds, ...bagliUrunIdleri] } },
-          ],
-        },
-        include: { cost: { include: { filamentType: { select: { costPerGram: true } } } }, listings: true },
-      }),
+    const [products, cRules, kRules, eRules, settings, platformFinancials, prices, ads] = await Promise.all([
+      readOrderProducts([...allKeys], bagliUrunIdleri, shopifyNames),
       prisma.commissionRule.findMany({ where: { isActive: true } }),
       prisma.cargoRule.findMany({ where: { isActive: true } }),
       prisma.expenseRule.findMany({ where: { isActive: true } }),
-      prisma.appSetting.findMany(),
+      readOrderSettings(),
       prisma.platformOrderFinancial.findMany({
         // TEK sorgu, iki pazaryeri: Trendyol gerçek komisyonu + Hepsiburada gerçek kesintileri.
         where: {
@@ -1504,16 +1470,17 @@ async function computeOrdersBodyInner(
           chargedDesi: true,
         },
       }),
+      filamentFiyatlariOku(),
+      // Sipariş başına tekrar sorgulama. Bütün satırlar tek reklam oranı görünümünü kullanır.
+      adRateSnapshot(),
     ]);
 
-    settingsMap = Object.fromEntries(settings.map((s) => [s.key, s.value]));
-    filamentFiyatlari = await filamentFiyatlariOku();
+    settingsMap = settings;
+    filamentFiyatlari = prices;
     commissionRules = cRules as CommissionRules;
     cargoRules = kRules as CargoRules;
     expenseRules = eRules as ExpenseRules;
-    // Reklam oranı: BİR KEZ (5dk önbellekli). Sipariş başına çağrılsaydı her sipariş için
-    // ayrı sorgu açılırdı — uzak Turso'da sorgular sıralı, 235 sipariş ~22 saniye ederdi.
-    adSnap = await adRateSnapshot();
+    adSnap = ads;
     for (const financial of platformFinancials) {
       financialByExternalId.set(financial.externalOrderId, financial);
       // Sipariş numarasıyla yedek eşleşme yalnız Trendyol içindir (paket kimliği eksik gelebiliyor).
@@ -1789,6 +1756,8 @@ async function computeOrdersBodyInner(
                 platformFinancial.paymentFeeKurus == null ? null : kurusToTl(platformFinancial.paymentFeeKurus),
               actualCargo:
                 platformFinancial.cargoKurus == null ? null : kurusToTl(platformFinancial.cargoKurus),
+              actualReturnCargo:
+                platformFinancial.returnCargoKurus == null ? null : kurusToTl(platformFinancial.returnCargoKurus),
             }
           : null,
       }
@@ -1829,6 +1798,7 @@ async function computeOrdersBodyInner(
       actualOrderFee: pr.actualOrderFee != null,
       actualPaymentFee: pr.actualPaymentFee != null,
       actualCargo: pr.actualCargo != null,
+      actualReturnCargo: pr.actualReturnCargo,
       unmatchedCount: pr.unmatchedLines,
       commissionUnknownCount: pr.commissionUnknownLines,
       missingDesiCount: pr.missingDesiLines,
@@ -1840,7 +1810,9 @@ async function computeOrdersBodyInner(
       // Kargonun hesaplandığı desi + elle mi girildi (Siparişler'deki "Desi" düzenleme alanı için).
       cargoDesi: pr.cargoDesi,
       cargoDesiManual: pr.cargoDesiManual,
-      ...(r.platform === "trendyol" || r.platform === "hepsiburada" || r.platform === "n11" ? { cargoContext: r.kargo ?? null } : {}),
+      ...(r.platform === "trendyol" || r.platform === "hepsiburada" || r.platform === "n11"
+        ? { cargoContext: pr.iadeKutusu ? { ...r.kargo, iadeKutusu: pr.iadeKutusu } : r.kargo ?? null }
+        : {}),
       returnLoss: returnLoss
         ? {
             loss: returnLoss.loss,
@@ -1853,6 +1825,7 @@ async function computeOrdersBodyInner(
             serviceFeeActual: returnLoss.serviceFeeActual,
             penalty: returnLoss.penalty,
             cargoRuleMissing: returnLoss.cargoRuleMissing,
+            returnCargoMissing: returnLoss.returnCargoMissing,
           }
         : null,
       penalty: pr.penalty,
@@ -1878,7 +1851,7 @@ async function computeOrdersBodyInner(
           }
         : {}),
       // FAZLA DESİ — pazaryeri ürünün desisinden büyük desiyle kesti ve bu fiyatı artırdı → itiraz edilebilir.
-      excessDesi: fazlaDesiBul({
+      excessDesi: pr.desiEstimated ? null : fazlaDesiBul({
         kesilenDesi: platformFinancial?.chargedDesi ?? null,
         bizimDesi: pr.cargoDetail?.desi ?? null,
         gercekKargo: pr.actualCargo,
@@ -2030,6 +2003,7 @@ async function computeOrdersBodyInner(
   //    kalıcı kayıt "satıldı"da kalır ve iade sonsuza kadar ciro sayılır (raporlar iptalleri
   //    tutarına bakmadan eler, o yüzden eksik tutar zarar vermez).
   //  • DURUMU TANINMAYAN sipariş hiç yazılmaz: satış mı iade mi bilmiyoruz.
+  checkSource();
   const persistableOrders = orders.filter(
     (order) =>
       !order.statusUnknown &&

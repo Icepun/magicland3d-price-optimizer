@@ -25,10 +25,10 @@ import { dbEpochMs, toDbDate } from "@/lib/sqlite-date";
  */
 
 const Body = z.object({
-  dailyAmount: z.coerce.number().min(0).optional(),
+  dailyAmount: z.number().finite().min(0).optional(),
   /** Yeni başlangıç anı (ISO). */
   startsAt: z.string().datetime({ offset: true }).optional(),
-});
+}).refine(data => data.dailyAmount !== undefined || data.startsAt !== undefined, "Düzenlenecek alan gerekli.");
 
 interface Donem {
   id: string;

@@ -36,6 +36,7 @@ vi.mock("@/lib/order-finance-snapshots", () => ({
 
 import {
   bustActualCommissionCaches,
+  bustProfitInputCaches,
   bustFinanceCachesAfterOrderSnapshots,
 } from "@/lib/cache-busting";
 
@@ -75,6 +76,19 @@ beforeEach(() => {
   inFlight = false;
   sonDurum = null;
   toplamlar = { orders: 0, items: 0, rounds: 0 };
+});
+
+it("yalnız eşleştirme anahtarları değiştiğinde katalog dizinini temizler", () => {
+  vi.stubEnv("MLHUB_DISABLE_BACKGROUND_TASKS", "1");
+  try {
+    bustProfitInputCaches();
+    bustProfitInputCaches({ inventoryChanged: true });
+    bustProfitInputCaches({ matchKeysChanged: true });
+    expect(bustCaches.mock.calls.map(([prefixes]) => prefixes.includes("order-name-index:")))
+      .toEqual([false, false, true]);
+  } finally {
+    vi.unstubAllEnvs();
+  }
 });
 
 describe("bustActualCommissionCaches", () => {

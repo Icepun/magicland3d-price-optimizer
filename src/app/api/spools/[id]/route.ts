@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { bustInventoryAlertCaches } from "@/lib/cache-busting";
 import { z } from "zod";
-import { prisma } from "@/lib/prisma";
+import { remotePrisma } from "@/lib/prisma";
 import { ensureRuntimeSchema } from "@/lib/runtime-schema";
 import { jsonError } from "@/lib/api-error";
 import { SEALED_TOLERANCE_GRAMS, nearestColor, slugifyTr, spoolGroupKey } from "@/core/filament-groups";
@@ -16,6 +16,8 @@ const UpdateSchema = z.object({
   brand: z.string().nullable().optional(),
   totalGrams: z.coerce.number().positive().optional(),
   remainingGrams: z.coerce.number().min(0).optional(),
+  expectedRemainingGrams: z.number().min(0).optional(),
+  expectedTotalGrams: z.number().positive().optional(),
   spoolCost: z.coerce.number().min(0).nullable().optional(),
   reorderGrams: z.coerce.number().min(0).optional(),
   vendorUrl: z.string().nullable().optional(),
@@ -28,12 +30,18 @@ export async function PATCH(req: NextRequest, { params }: { params: Promise<{ id
   try {
     await ensureRuntimeSchema();
     const { id } = await params;
-    const input = UpdateSchema.parse(await req.json());
+    const { expectedRemainingGrams, expectedTotalGrams, ...input } = UpdateSchema.parse(await req.json());
     const data: Record<string, unknown> = { ...input };
 
-    const current = await prisma.filamentSpool.findUnique({ where: { id } });
+    const current = await remotePrisma.filamentSpool.findUnique({ where: { id } });
     if (!current) return NextResponse.json({ error: "Makara bulunamadı" }, { status: 404 });
     // Kalan toplamdan büyük olamaz (yanlış girişte makara "taşan" görünüyordu).
+    const conflict = () => NextResponse.json(
+      { error: "Makaranın gramı değişti. Güncel miktarı kontrol edip düzenlemeyi yeniden aç." },
+      { status: 409 }
+    );
+    if ((expectedRemainingGrams !== undefined && expectedRemainingGrams !== current.remainingGrams) ||
+        (expectedTotalGrams !== undefined && expectedTotalGrams !== current.totalGrams)) return conflict();
     const sonToplam = input.totalGrams ?? current.totalGrams;
     const sonKalan = input.remainingGrams ?? current.remainingGrams;
     if (sonKalan > sonToplam) {
@@ -54,17 +62,20 @@ export async function PATCH(req: NextRequest, { params }: { params: Promise<{ id
     // KAPALI/AÇIK GÜVENLİK AĞI — istemci openedAt göndermese bile durum gramla tutarlı kalsın.
     // Hem masaüstündeki hem telefondaki "Dolu" butonu yalnız remainingGrams yazıyor; bu ağ olmadan
     // bir kez tüketilen makara sonsuza dek "açık" görünür ve kapalı sayısı kalıcı olarak eksik çıkar.
-    if (input.openedAt === undefined && input.remainingGrams !== undefined) {
-      const total = input.totalGrams ?? current.totalGrams;
-      data.openedAt =
-        input.remainingGrams >= total - SEALED_TOLERANCE_GRAMS
-          ? null // dolu → kapalı say
-          : current.openedAt ?? new Date(); // eksilmiş → açık (zaten açıksa tarihi koru)
+    // Yalnız ad veya fiyat düzenlenince açılmış dolu makara tekrar kapalı sayılmasın.
+    if (input.openedAt === undefined && (sonKalan !== current.remainingGrams || sonToplam !== current.totalGrams)) {
+      data.openedAt = sonKalan >= sonToplam - SEALED_TOLERANCE_GRAMS ? null : current.openedAt ?? new Date();
     }
 
-    const updated = await prisma.filamentSpool.update({ where: { id }, data });
-
-    // Grup değiştiyse yeni grubu da izlemeye al (uyarı üretimi grubu kaybetmesin).
+    // Okuma ile yazma arasında telefondan tüketim geldiyse o gramı geri yazma.
+    const updated = await remotePrisma.filamentSpool.update({
+      where: { id, remainingGrams: current.remainingGrams, totalGrams: current.totalGrams },
+      data,
+    }).catch(error => {
+      if (isMissingRow(error)) return null;
+      throw error;
+    });
+    if (!updated) return conflict();
     await watchFilamentGroup(spoolGroupKey(updated), `${updated.colorName ?? ""} ${updated.material}`.trim());
 
     // Uyarı taraması hem makarayı hem izleme kaydını okur; ikisi de yazıldıktan SONRA düşülür.
@@ -90,7 +101,7 @@ export async function DELETE(_req: NextRequest, { params }: { params: Promise<{ 
     // Grup izleme kaydına (filamentWatch:<grup>) DOKUNULMAZ: son makara silinse bile
     // "bu renk bitti" uyarısı o kayıttan üretiliyor.
     try {
-      await prisma.filamentSpool.delete({ where: { id } });
+      await remotePrisma.filamentSpool.delete({ where: { id } });
     } catch (error) {
       // Liste eski olduğu ya da iki kez tıklandığı için satır çoktan gitmiş olabilir; kullanıcı
       // açısından sonuç aynı. Yine de önbellek düşürülür ki ekran gerçekten güncellensin.
@@ -108,7 +119,7 @@ export async function DELETE(_req: NextRequest, { params }: { params: Promise<{ 
     // tazeleme onu yeniden yok ederdi — kullanıcı çelişkili bir hata görürdü. Üstelik önbellek
     // de düşürülmemiş olurdu. Artıkta kalan tüketim satırı zararsızdır; sessizce geçiyoruz.
     try {
-      await prisma.filamentUsage.deleteMany({ where: { spoolId: id } });
+      await remotePrisma.filamentUsage.deleteMany({ where: { spoolId: id } });
     } catch {
       /* makara gitti; öksüz tüketim satırı bir sonraki temizlikte düşer */
     }

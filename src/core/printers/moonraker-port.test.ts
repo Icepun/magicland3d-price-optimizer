@@ -16,7 +16,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import {
   fetchMoonrakerStatus, moonrakerFiles, resolveMoonrakerPort, clearMoonrakerPort,
-  clearMoonrakerCaps,
+  clearMoonrakerCaps, moonrakerPortu, testMoonraker,
 } from "./moonraker";
 
 const HOST = "192.168.9.9";
@@ -58,6 +58,7 @@ beforeEach(() => {
     calls.push({ port, path: u.pathname + u.search });
     // Kapalı port: bağlantı kurulamaz (gerçekte istek asılı kalıp zaman aşımına düşüyor).
     if (!openPorts.includes(port)) throw new Error("connect ECONNREFUSED");
+    if (u.pathname === "/printer/info") return jsonRes({ result: { state: "ready", hostname: "test" } });
     if (u.pathname === "/printer/objects/query") return jsonRes(statusPayload());
     if (u.pathname === "/server/files/list") return jsonRes({ result: [] });
     return jsonRes({ result: {} });
@@ -65,7 +66,91 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  vi.useRealTimers();
   vi.unstubAllGlobals();
+});
+
+describe("Electron ve Node yanıtları", () => {
+  // Electron 45 / Node 24 üzerinde Response erişimcileri özel alanlara sahip.
+  // Düz nesne kullanan testler yanlış alıcıyla yapılan okumayı yakalamaz.
+  class PrinterResponse {
+    #response: Response;
+    constructor(payload: unknown, status = 200) {
+      this.#response = new Response(JSON.stringify(payload), { status });
+    }
+    get ok() { return this.#response.ok; }
+    get status() { return this.#response.status; }
+    json() { return this.#response.json(); }
+  }
+
+  it("bağlantı denemesinde HTTP hatasını ve ardından hazır yanıtını doğru okur", async () => {
+    vi.useFakeTimers();
+    vi.stubGlobal("fetch", vi.fn()
+      .mockResolvedValueOnce(new PrinterResponse({}, 503))
+      .mockResolvedValueOnce(new PrinterResponse({ result: { hostname: "u1", state: "ready" } })));
+    expect(await testMoonraker(HOST, 8088)).toEqual({ ok: false, error: "HTTP 503" });
+    expect(await testMoonraker(HOST, 8088)).toMatchObject({ ok: true, state: "ready", port: 8088 });
+  });
+
+  it("durum gövdesini okur ve zamanlayıcıyı kapatır", async () => {
+    vi.useFakeTimers();
+    vi.stubGlobal("fetch", vi.fn(async () => new PrinterResponse(statusPayload())));
+    expect((await fetchMoonrakerStatus(HOST, 8088)).online).toBe(true);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+});
+
+describe("aynı adreste birden fazla port", () => {
+  it("40 ms'de yanıt veren kayıtlı porta 4 saniyelik alternatif eklemez", async () => {
+    vi.useFakeTimers();
+    const once = Date.now();
+    vi.stubGlobal("fetch", vi.fn((url: string) => new Promise(resolve => {
+      const port = Number(new URL(url).port || 80);
+      setTimeout(() => resolve(jsonRes(statusPayload())), port === 7125 ? 40 : 4000);
+    })));
+    const sure = fetchMoonrakerStatus(HOST, 7125).then(() => Date.now() - once);
+    await vi.advanceTimersByTimeAsync(4000);
+    expect(await sure).toBe(40);
+    expect(fetch).toHaveBeenCalledTimes(1);
+  });
+
+  it("aynı IP'deki 8088 ve 7125 önbelleklerini ayırır", async () => {
+    openPorts = [7125, 8088];
+    await fetchMoonrakerStatus(HOST, 7125);
+    expect(moonrakerPortu(HOST, 8088)).toBe(8088);
+    expect(await resolveMoonrakerPort(HOST, 8088)).toBe(8088);
+    expect(await resolveMoonrakerPort(HOST, 7125)).toBe(7125);
+  });
+
+  it("özel port kapalıysa aynı adresteki farklı yazıcıya geçmez", async () => {
+    openPorts = [7125, 80];
+    expect((await fetchMoonrakerStatus(HOST, 8088)).online).toBe(false);
+    expect(await resolveMoonrakerPort(HOST, 8088)).toBe(8088);
+    expect((await testMoonraker(HOST, 8088)).ok).toBe(false);
+    expect(calls.every(c => c.port === 8088)).toBe(true);
+  });
+
+  it("bağlantı testi etkin yazıcının öğrendiği portu değiştirmez", async () => {
+    expect(await resolveMoonrakerPort(HOST, 7125)).toBe(80);
+    openPorts = [7125];
+    expect(await testMoonraker(HOST, 7125)).toMatchObject({ ok: true, port: 7125 });
+    expect(moonrakerPortu(HOST, 7125)).toBe(80);
+  });
+
+  it("ayar silinirken biten eski keşif geri yazamaz", async () => {
+    const once = resolveMoonrakerPort(HOST, 7125);
+    clearMoonrakerPort(HOST);
+    await once;
+    expect(moonrakerPortu(HOST, 7125)).toBe(7125);
+  });
+
+  it("genel HTTP yanıtını yazıcı saymaz", async () => {
+    vi.stubGlobal("fetch", vi.fn(async (url: string) => jsonRes(
+      new URL(url).port === "7125" ? { home: true } : { result: { state: "ready", hostname: "test" } }
+    )));
+    expect(await resolveMoonrakerPort(HOST, 7125)).toBe(80);
+    expect(await testMoonraker(HOST, 7125)).toMatchObject({ ok: true, port: 80 });
+  });
 });
 
 describe("kayıtlı port yanıt vermiyorsa çalışan port bulunur", () => {

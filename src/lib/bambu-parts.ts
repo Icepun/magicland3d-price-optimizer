@@ -11,6 +11,7 @@
  */
 import fs from "node:fs";
 import { prisma } from "./prisma";
+import { bambuParcaAnahtari, bambuSecimAdi, bambuSecimiOku, bambuSeciminiYaz } from "./bambu-selection-store";
 import { getR2Config, getObjectRange } from "./r2";
 import { zipDizini, zipGirdiVerisiTam, type AralikOkuyucu } from "./slicer-preview";
 import { extractContentSignature, matchPrintedModel } from "./print-file-signature";
@@ -19,13 +20,56 @@ import { bambuNesneleriniCoz, type BambuNesneBilgisi } from "@/core/printers/bam
 import { bambuNesneGirdileri, bambuNesneGirdileriAralikli } from "@/core/printers/model-colors";
 import { processSingleton } from "@/core/printers/process-singleton";
 import { satirDiziniCikar, type SatirDizini } from "@/core/printers/bambu-atlama";
-import { bambuAtlamaDiziniGerekli, bambuAtlamaDiziniVer } from "@/core/printers/bambu";
+import {
+  bambuAtlamaDiziniGerekli, bambuAtlamaDiziniVer, bambuAtlamaGorunumu, bambuAyniBaski,
+  bambuSkipObjects, getBambuStatus,
+} from "@/core/printers/bambu";
+import type { ExcludeSonucu } from "@/core/printers/moonraker";
 
 const TTL_MS = 6 * 60 * 60_000;
 const onbellek = processSingleton("bambuParcaBilgisi", () => new Map<string, { at: number; bilgi: BambuNesneBilgisi | null }>());
 const dosyaOnbellegi = processSingleton("bambuBasilanDosya", () => new Map<string, { at: number; dosya: KutuphaneDosyasi | null }>());
 const dizinOnbellegi = processSingleton("bambuSatirDizini", () => new Map<string, { at: number; dizin: SatirDizini | null }>());
 const dizinYukleniyor = processSingleton("bambuSatirDiziniYukleniyor", () => new Set<string>());
+
+/** Masaüstü ve telefon aynı dosya, iş ve son parça kontrolünden geçer. */
+export async function bambuCanliIptal(
+  printerId: string, host: string, accessCode: string, serial: string, jobKey: string, names: string[],
+): Promise<{ name: string; durum: ExcludeSonucu }[]> {
+  const s = await getBambuStatus(host, accessCode, serial);
+  if (!jobKey || s.jobKey !== jobKey || !s.filename) throw new Error("Baskı değişti. Parça listesini yeniden aç.");
+  const bilgi = await bambuParcaBilgisi(printerId, s.filename);
+  const hedef = [...new Set(names)];
+  if (!bilgi?.etiketli || !hedef.length || hedef.some(ad => !/^[1-9]\d*$/.test(ad))) {
+    throw new Error("Bu baskının parça listesi doğrulanamadı.");
+  }
+  const tumIdler = bilgi.nesneler.filter(n => n.bbox).map(n => n.id);
+  await bambuSkipObjects(host, accessCode, serial, hedef.map(Number), { jobKey, tumIdler, hemenDon: true });
+  if (!bambuAyniBaski(host, accessCode, serial, jobKey)) throw new Error("Baskı değişti. İptal doğrulanamadı.");
+  bambuAtlamaDenetiminiHazirla(printerId, host, accessCode, serial);
+  const g = bambuAtlamaGorunumu(host, accessCode, serial);
+  return hedef.map(name => {
+    const id = Number(name);
+    return { name, durum: g.atlanan.includes(id) ? "atlandi" : g.bekleyen.includes(id) ? "sirada"
+      : g.atlanmayan.includes(id) ? "red" : "belirsiz" };
+  });
+}
+
+// Seçimli plaka kendi içerik imzasıyla gönderilir. Satırlar ve kimlikler
+// kütüphanedeki tam plakadan tekrar okunursa canlı atlama yanlış olur.
+export async function rememberBambuSelection(
+  printerId: string, filename: string, info: BambuNesneBilgisi, index: SatirDizini, md5?: string,
+): Promise<boolean> {
+  const ad = bambuSecimAdi(filename);
+  if (ad) return bambuSeciminiYaz(printerId, ad, md5 ?? "", { bilgi: info, dizin: index });
+
+  // İmzasız eski işlerin bilgisi yalnızca o oturumda kullanılabilir.
+  const key = bambuParcaAnahtari(printerId, filename);
+  const at = Date.now();
+  onbellek.set(key, { at, bilgi: info });
+  dizinOnbellegi.set(key, { at, dizin: index });
+  return false;
+}
 
 const SECIM = { id: true, originalName: true, contentMd5: true, sizeBytes: true, r2Key: true, storedPath: true } as const;
 
@@ -37,7 +81,7 @@ interface KutuphaneDosyasi {
 
 /** Basılan dosyanın kütüphanedeki kaydı (iş başına önbellekli). */
 async function basilanDosya(printerId: string, filename: string): Promise<KutuphaneDosyasi | null> {
-  const anahtar = `${printerId}|${filename}`;
+  const anahtar = bambuParcaAnahtari(printerId, filename);
   const hit = dosyaOnbellegi.get(anahtar);
   if (hit && Date.now() - hit.at < TTL_MS) return hit.dosya;
 
@@ -70,7 +114,9 @@ async function basilanDosya(printerId: string, filename: string): Promise<Kutuph
 }
 
 export async function bambuParcaBilgisi(printerId: string, filename: string): Promise<BambuNesneBilgisi | null> {
-  const anahtar = `${printerId}|${filename}`;
+  const ad = bambuSecimAdi(filename);
+  if (ad) return (await bambuSecimiOku(printerId, ad))?.bilgi ?? null;
+  const anahtar = bambuParcaAnahtari(printerId, filename);
   const hit = onbellek.get(anahtar);
   if (hit && Date.now() - hit.at < TTL_MS) return hit.bilgi;
 
@@ -118,7 +164,9 @@ async function aralikOkuyucu(dosya: KutuphaneDosyasi): Promise<{ oku: AralikOkuy
 
 /** Basılan plakanın gcode satır dizini (iş başına önbellekli). Dosya kütüphanede yoksa null. */
 export async function bambuSatirDizini(printerId: string, filename: string): Promise<SatirDizini | null> {
-  const anahtar = `${printerId}|${filename}`;
+  const ad = bambuSecimAdi(filename);
+  if (ad) return (await bambuSecimiOku(printerId, ad))?.dizin ?? null;
+  const anahtar = bambuParcaAnahtari(printerId, filename);
   const hit = dizinOnbellegi.get(anahtar);
   if (hit && Date.now() - hit.at < TTL_MS) return hit.dizin;
 
@@ -152,7 +200,7 @@ export async function bambuSatirDizini(printerId: string, filename: string): Pro
 export function bambuAtlamaDenetiminiHazirla(printerId: string, host: string, accessCode: string, serial: string): void {
   const is = bambuAtlamaDiziniGerekli(host, accessCode, serial);
   if (!is) return;
-  const anahtar = `${printerId}|${is}`;
+  const anahtar = bambuParcaAnahtari(printerId, is);
   const hit = dizinOnbellegi.get(anahtar);
   if (hit && Date.now() - hit.at < TTL_MS) {
     if (hit.dizin) bambuAtlamaDiziniVer(host, serial, is, hit.dizin);

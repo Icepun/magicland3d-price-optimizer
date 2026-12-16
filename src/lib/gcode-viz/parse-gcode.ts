@@ -218,8 +218,11 @@ export class GcodeScanner {
   private filamentColors: string[] = [];
 
   // Akış tamponu
-  private tail = new Uint8Array(0);
-  private tailAbs = 0;
+  // Bir sonraki parçayla yalnız yarım satır birleştirilir. Girdi tamponu
+  // çağıran tarafından tekrar kullanılabildiği için satırı kendi alanımızda tut.
+  private tail = new Uint8Array(256);
+  private tailLength = 0;
+  private uzunSatir = false;
   private totalBytes = 0;
   private numEnd = 0;
 
@@ -238,44 +241,54 @@ export class GcodeScanner {
     return this.totalBytes;
   }
 
-  /** Bir parça bayt ver. Satır sınırları parçalar arasında korunur. */
-  push(chunk: Uint8Array): void {
-    let buf: Uint8Array;
-    let base: number;
-    if (this.tail.length) {
-      buf = new Uint8Array(this.tail.length + chunk.length);
-      buf.set(this.tail, 0);
-      buf.set(chunk, this.tail.length);
-      base = this.tailAbs;
-    } else {
-      buf = chunk;
-      base = this.totalBytes;
+  private satirEkle(parca: Uint8Array): void {
+    const boy = this.tailLength + parca.length;
+    if (boy > 8 * 1024 * 1024) {
+      this.tailLength = 0;
+      this.uzunSatir = true; // satır sonuna kadar kalanını da yok say
+      return;
     }
-    this.totalBytes += chunk.length;
+    if (boy > this.tail.length) {
+      const yeni = new Uint8Array(Math.min(8 * 1024 * 1024, Math.max(boy, this.tail.length * 2)));
+      yeni.set(this.tail.subarray(0, this.tailLength));
+      this.tail = yeni;
+    }
+    this.tail.set(parca, this.tailLength);
+    this.tailLength = boy;
+  }
 
-    const n = buf.length;
+  /** Bir parça bayt ver. Satır sınırları ve mutlak bayt konumları korunur. */
+  push(chunk: Uint8Array): void {
+    const base = this.totalBytes;
+    this.totalBytes += chunk.length;
     let lineStart = 0;
-    for (let i = 0; i < n; i++) {
-      if (buf[i] === 10) {
-        this.handleLine(buf, lineStart, i, base + lineStart);
+    if (this.tailLength || this.uzunSatir) {
+      const end = chunk.indexOf(10);
+      if (end < 0) {
+        if (!this.uzunSatir) this.satirEkle(chunk);
+        return;
+      }
+      const abs = base - this.tailLength;
+      if (!this.uzunSatir) this.satirEkle(chunk.subarray(0, end));
+      if (!this.uzunSatir) this.handleLine(this.tail, 0, this.tailLength, abs);
+      this.tailLength = 0;
+      this.uzunSatir = false;
+      lineStart = end + 1;
+    }
+    for (let i = lineStart; i < chunk.length; i++) {
+      if (chunk[i] === 10) {
+        if (i - lineStart <= 8 * 1024 * 1024) this.handleLine(chunk, lineStart, i, base + lineStart);
         lineStart = i + 1;
       }
     }
-    // Kalan (yarım satır) sonraki parçaya taşınır. Aşırı uzun satır (bozuk dosya) → at.
-    if (n - lineStart > 8 * 1024 * 1024) {
-      this.tail = new Uint8Array(0);
-      this.tailAbs = base + n;
-    } else {
-      this.tail = buf.slice(lineStart);
-      this.tailAbs = base + lineStart;
-    }
+    if (lineStart < chunk.length) this.satirEkle(chunk.subarray(lineStart));
   }
 
   /** Taramayı bitir ve kompakt paketi üret. */
   finish(): VizPack {
-    if (this.tail.length) {
-      this.handleLine(this.tail, 0, this.tail.length, this.tailAbs);
-      this.tail = new Uint8Array(0);
+    if (this.tailLength) {
+      this.handleLine(this.tail, 0, this.tailLength, this.totalBytes - this.tailLength);
+      this.tailLength = 0;
     }
     this.closePath();
     if (this.layerMarkersSeen > 0 || this.pathCount > 0) this.pushLayer();
@@ -432,8 +445,9 @@ export class GcodeScanner {
   }
 
   private handleG(buf: Uint8Array, s: number, e: number, abs: number): void {
+    if (s + 1 >= e) return;
     const c1 = buf[s + 1];
-    const c2 = buf[s + 2];
+    const c2 = s + 2 < e ? buf[s + 2] : 0;
     // G4 bekleme (P ms / S sn) — süre tahminine eklenir.
     if (c1 === 52 && !(c2 >= 48 && c2 <= 57)) { this.handleDwell(buf, s + 2, e); return; }
     if (c1 !== 48 && c1 !== 49) return; // yalnız G0/G1
@@ -763,7 +777,8 @@ export class GcodeScanner {
  * akışını kullan — bu sarmalayıcı tüm metni bellekte tutar.
  */
 export function scanGcodeText(text: string, opts?: ScanOptions): VizPack {
-  const sc = new GcodeScanner({ ...opts, fileSize: opts?.fileSize ?? text.length });
+  // Dosya konumları UTF-8 baytlarıdır. Metindeki karakter sayısını boyut sanma.
+  const sc = new GcodeScanner(opts);
   sc.push(new TextEncoder().encode(text));
   return sc.finish();
 }

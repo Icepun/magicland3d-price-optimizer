@@ -97,7 +97,14 @@ export async function barkodlaGonderi(barkod: string): Promise<GonderiSatiri | n
 export async function takiptekiGonderiler(simdi = Date.now()): Promise<GonderiSatiri[]> {
   await ensureRuntimeSchema();
   return remotePrisma.cargoShipment.findMany({
-    where: { status: { notIn: ["iptal"] }, createdAtMs: { gt: simdi - 60 * 24 * 60 * 60_000 } },
+    where: {
+      createdAtMs: { gt: simdi - 60 * 24 * 60 * 60_000 },
+      cancelledAtMs: null,
+      OR: [
+        { status: { notIn: ["iptal", "teslim"] } },
+        { status: "teslim", platform: "shopify", environment: "prod", kind: "STD", shopifyDeliveredAtMs: null },
+      ],
+    },
     orderBy: { createdAtMs: "asc" },
   });
 }

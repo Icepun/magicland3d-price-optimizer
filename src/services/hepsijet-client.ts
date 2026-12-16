@@ -154,6 +154,11 @@ export class HepsijetClient {
     };
   }
 
+  /** Gönderi ayırmadan önce erişimi kontrol et. Önbellekteki oturumu kullanır. */
+  async oturumuHazirla(): Promise<void> {
+    await this.token();
+  }
+
   private async token(): Promise<string> {
     const kayit = tokenlar.get(this.tokenAnahtari);
     if (kayit && Date.now() - kayit.alindi < TOKEN_OMRU_MS) return kayit.token;

@@ -1,6 +1,6 @@
 "use client";
 
-import { useMemo, useState } from "react";
+import { useMemo, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
 import { formatCurrency } from "@/lib/utils";
@@ -173,6 +173,7 @@ export function SabitGiderYonetimi({
   bugun: number;
   pending: boolean;
   onEkle: (v: {
+    requestId: string;
     name: string;
     category: string | null;
     amount: number;
@@ -188,8 +189,10 @@ export function SabitGiderYonetimi({
   const [kategori, setKategori] = useState("");
   const [baslangic, setBaslangic] = useState(() => ayBasiInput(bugun));
   const [kdv, setKdv] = useState<number | null>(null);
+  const istek = useRef<string | null>(null);
   const tutarSayi = Number(tutar);
-  const gecerli = ad.trim().length > 0 && Number.isFinite(tutarSayi) && tutarSayi > 0;
+  const gecerli = ad.trim().length > 0 && Number.isFinite(tutarSayi) && tutarSayi >= 0.005
+    && Number.isInteger(Number(gun)) && Number(gun) >= 1 && Number(gun) <= 31 && !!baslangic;
 
   /**
    * ÖNİZLEME — kaydetmeden önce "hangi aylar açılacak" sorusunun cevabı.
@@ -226,7 +229,7 @@ export function SabitGiderYonetimi({
 
   return (
     <div className="space-y-4">
-      <div className="grid gap-3 sm:grid-cols-2">
+      <fieldset disabled={pending} className="grid min-w-0 gap-3 sm:grid-cols-2">
         <div className="sm:col-span-2">
           <label className="text-[11px] text-muted-foreground">Gider adı</label>
           <input
@@ -291,7 +294,7 @@ export function SabitGiderYonetimi({
             <KdvSecici value={kdv} onChange={setKdv} />
           </div>
         </div>
-      </div>
+      </fieldset>
 
       {/* Kaydetmeden önce ne olacağını göster: geçmiş bir tarih seçmek o ayların
           net kârını geriye dönük değiştirir. */}
@@ -334,8 +337,13 @@ export function SabitGiderYonetimi({
         className="w-full"
         disabled={!gecerli || pending}
         onClick={() => {
+          if (!gecerli || pending) return;
+          istek.current ??= Array.from(crypto.getRandomValues(new Uint32Array(4)), n =>
+            n.toString(16).padStart(8, "0")
+          ).join("");
           void Promise.resolve(
             onEkle({
+              requestId: istek.current,
               name: ad.trim(),
               category: kategori || null,
               amount: tutarSayi,
@@ -345,6 +353,7 @@ export function SabitGiderYonetimi({
             })
           ).then(
             () => {
+              istek.current = null;
               setAd("");
               setTutar("");
             },

@@ -12,14 +12,19 @@ import { zipSync, strToU8 } from "fflate";
 const h = vi.hoisted(() => ({
   dir: "",
   dosya: "",
-  mf: null as null | { id: string; contentMd5: string; sizeBytes: number },
+  mf: null as null | { id: string; contentMd5: string; sizeBytes: number; r2Key?: string },
+  akisiAc: vi.fn(),
   indirme: 0,
 }));
 
 vi.mock("@/lib/prisma", () => ({
-  prisma: { productModelFile: { findUnique: vi.fn(async () => h.mf) } },
+  prisma: { productModelFile: { findUnique: vi.fn(async ({ where }) => h.mf && { ...h.mf, id: where.id }) } },
 }));
 vi.mock("@/lib/storage", () => ({ getUserDataDir: () => h.dir }));
+vi.mock("@/lib/r2", () => ({
+  getR2Config: async () => ({}),
+  openObjectStream: h.akisiAc,
+}));
 vi.mock("@/lib/model-files", () => ({
   resolveModelFileLocal: vi.fn(async () => {
     h.indirme++;
@@ -59,6 +64,7 @@ beforeEach(() => {
   h.dir = fs.mkdtempSync(path.join(os.tmpdir(), "viz-test-"));
   h.dosya = path.join(h.dir, "plaka.gcode.3mf");
   h.indirme = 0;
+  h.akisiAc.mockReset();
 });
 afterEach(() => {
   fs.rmSync(h.dir, { recursive: true, force: true });
@@ -117,6 +123,75 @@ describe("paket önbelleği boyutla budanır", () => {
   it("boyut ne olursa olsun en yeni asgari sayıda paket tutulur", () => {
     const paketler = [p("a", 500, 1), p("b", 500, 2), p("c", 500, 3)];
     expect(silinecekPaketler(paketler, 100 * 1024 * 1024, 2)).toEqual(["a"]);
+  });
+});
+
+describe("bulut önizlemesi ve yarıda kesilen yazımlar", () => {
+  function bulut(veri: Buffer, boyut = veri.length) {
+    h.mf = { id: "mf1", r2Key: "models/test", contentMd5: "abcdef0123456789abcdef0123456789", sizeBytes: boyut };
+    h.akisiAc.mockImplementation(async () => ({
+      size: boyut,
+      body: (async function* () {
+        yield new Uint8Array(0);
+        yield veri.subarray(0, 1);
+        yield veri.subarray(1, 17);
+        yield veri.subarray(17);
+      })(),
+    }));
+  }
+  it("iki farklı kayıt aynı içeriği eşzamanlı isterse tek kez indirir ve tek paket yazar", async () => {
+    bulut(Buffer.from(gcode(12)));
+    const liste = await Promise.all(Array.from({ length: 20 }, (_, i) => getVizPack("mf" + (i % 2))));
+    expect(liste.every(p => p.bytes === liste[0].bytes)).toBe(true);
+    expect(decodeVizPack(liste[0].bytes.buffer).layerZ).toHaveLength(12);
+    expect(h.akisiAc).toHaveBeenCalledOnce();
+    expect(h.indirme).toBe(0);
+    expect(fs.readdirSync(path.join(h.dir, "viz-packs"))).toEqual([liste[0].cacheKey + ".mlvz"]);
+  });
+
+  it.each([0, 6] as const)("ZIP imzası iki parçaya bölünse de plaka doğru seçilir (seviye %i)", async seviye => {
+    uc3mfYaz(seviye);
+    bulut(fs.readFileSync(h.dosya));
+    const paket = await getVizPack("mf1");
+    expect(decodeVizPack(paket.bytes.buffer).layerZ).toHaveLength(30);
+    expect(h.akisiAc).toHaveBeenCalledOnce();
+    expect(h.indirme).toBe(0);
+  });
+
+  it("eksik indirme önbelleğe girmez ve yeniden denenebilir", async () => {
+    const tam = Buffer.from(gcode(12));
+    bulut(tam.subarray(0, tam.length - 20), tam.length);
+    await expect(getVizPack("mf1")).rejects.toThrow(/tamamlanamadı/);
+    expect(fs.readdirSync(path.join(h.dir, "viz-packs"))).toEqual([]);
+    bulut(tam);
+    const paket = await getVizPack("mf1");
+    expect(paket.fromCache).toBe(false);
+    expect(h.akisiAc).toHaveBeenCalledTimes(2);
+  });
+
+  it("yarım paket yeniden üretilir, sonraki açılışta geçerli kopya kullanılır", async () => {
+    bulut(Buffer.from(gcode(12)));
+    const ilk = await getVizPack("mf1");
+    const dosya = path.join(h.dir, "viz-packs", ilk.cacheKey + ".mlvz");
+    fs.truncateSync(dosya, ilk.bytes.length - 1);
+    const yeni = await getVizPack("mf1");
+    expect(yeni.fromCache).toBe(false);
+    expect(yeni.bytes).toEqual(ilk.bytes);
+    const tekrar = await getVizPack("mf1");
+    expect(tekrar.fromCache).toBe(true);
+    expect(tekrar.bytes).toEqual(ilk.bytes);
+    expect(h.akisiAc).toHaveBeenCalledTimes(2);
+  });
+
+  it("ilk baskıda büyük dosya işareti de yeni anahtara taşınır", async () => {
+    uc3mfYaz(6);
+    const dizin = path.join(h.dir, "viz-packs");
+    fs.mkdirSync(dizin);
+    const eski = packCacheKey({ ...h.mf!, contentMd5: null });
+    fs.writeFileSync(path.join(dizin, eski + ".buyuk"), "1000001 yol");
+    await expect(getVizPack("mf1")).rejects.toBeInstanceOf(ModelCokBuyukHatasi);
+    expect(vizPaketiCokBuyuk(h.mf!)).toBe(true);
+    expect(h.indirme).toBe(0);
   });
 });
 

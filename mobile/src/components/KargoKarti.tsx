@@ -64,6 +64,7 @@ export function KargoKarti({ order, basildiAt }: { order: UnifiedOrder; basildiA
 }
 
 const DURUM_RENGI: Record<KargoDurumu, string> = {
+  dogrulama: color.warn,
   olusturuldu: "#7DD3FC",
   yolda: "#A5B4FC",
   dagitimda: "#C4B5FD",
@@ -77,8 +78,9 @@ const DURUM_RENGI: Record<KargoDurumu, string> = {
 function HepsijetDurumu({ g }: { g: KargoGonderiOzeti }) {
   const [acik, setAcik] = useState(false);
   const renk = DURUM_RENGI[g.durum];
-  const shopify =
-    g.ortam === "test"
+  const shopify = g.durum === "dogrulama"
+    ? `${g.barkod} barkodunu masaüstünde doğrula.`
+    : g.ortam === "test"
       ? "Test gönderisi · Shopify'a yazılmaz"
       : g.shopifyTeslim
         ? `Shopify'da teslim edildi · ${formatDateTime(g.shopifyTeslim)}`

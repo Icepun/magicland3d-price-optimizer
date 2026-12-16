@@ -1,9 +1,9 @@
+import { GIDER_KDV_ORANLARI } from "@/core/gider-kdv";
 import { randomUUID } from "node:crypto";
-import { prisma } from "@/lib/prisma";
-import { batchWrite } from "@/lib/libsql-batch";
-import { parseDbDate, toDbDate } from "@/lib/sqlite-date";
+import { remotePrisma } from "@/lib/prisma";
+import { dbEpochMs, parseDbDate, toDbDate } from "@/lib/sqlite-date";
 import { uretilecekler, type TekrarKurali, type UretilecekGider } from "@/lib/recurring-expense";
-import { gecerliGiderKdvOrani } from "@/core/gider-kdv";
+import { bustFinanceCaches } from "@/lib/cache-busting";
 
 /**
  * Vakti gelen tekrarlayan giderleri gerçek gider kaydına dönüştürür.
@@ -26,11 +26,11 @@ import { gecerliGiderKdvOrani } from "@/core/gider-kdv";
  *
  * PERFORMANS: uzak veritabanında her sorgu sıraya giriyor. Hiç kural yoksa TEK sorguda
  * çıkılır; yazılacak bir şey yoksa iki sorguda (var olan + atlanan dönemler tek sorguda). Yazma
- * tek batch'te gider.
+ * en fazla 100 dönemlik gruplar halinde yapılır.
  */
 export async function ensureRecurringExpenses(nowMs = Date.now()): Promise<number> {
-  const kuralSatirlari = await prisma.$queryRawUnsafe<Array<Record<string, unknown>>>(
-    `SELECT "id","name","category","amountKurus","dayOfMonth","startsAt","endsAt","note","vatRate"
+  const kuralSatirlari = await remotePrisma.$queryRawUnsafe<Array<Record<string, unknown>>>(
+    `SELECT "id","name","category","amountKurus","dayOfMonth","startsAt","endsAt","note",${dbEpochMs("updatedAt")} AS "surum"
        FROM "RecurringExpense" WHERE "isActive" = 1`
   );
   if (kuralSatirlari.length === 0) return 0;
@@ -38,7 +38,7 @@ export async function ensureRecurringExpenses(nowMs = Date.now()): Promise<numbe
   // Açılmış VE kullanıcının sildiği dönemler aynı küme: ikisi de "bu dönemi açma" demek.
   // Atla tablosu okunamazsa üretim DURUR (hata yukarı çıkar) — silinen giderleri geri getirmektense
   // bu turu atlamak doğru; çağıranlar hatayı günlüğe yazıp devam ediyor.
-  const varOlanlar = await prisma.$queryRawUnsafe<Array<Record<string, unknown>>>(
+  const varOlanlar = await remotePrisma.$queryRawUnsafe<Array<Record<string, unknown>>>(
     `SELECT "recurringId","periodKey" FROM "ActualExpense"
       WHERE "recurringId" IS NOT NULL AND "periodKey" IS NOT NULL
      UNION ALL
@@ -58,11 +58,12 @@ export async function ensureRecurringExpenses(nowMs = Date.now()): Promise<numbe
   }
 
   const acilacak: UretilecekGider[] = [];
-  const kdvById = new Map<string, number | null>();
+  const surumler = new Map<string, number>();
   for (const row of kuralSatirlari) {
     const id = String(row.id ?? "");
     if (!id) continue;
-    kdvById.set(id, gecerliGiderKdvOrani(row.vatRate));
+    if (row.surum == null) continue;
+    surumler.set(id, Number(row.surum));
     const kural: TekrarKurali = {
       id,
       name: String(row.name ?? ""),
@@ -79,38 +80,29 @@ export async function ensureRecurringExpenses(nowMs = Date.now()): Promise<numbe
   if (acilacak.length === 0) return 0;
 
   const simdi = toDbDate(new Date(nowMs));
-  const satirlar = acilacak.map((g) => ({
-    sql:
+  // Kural okuma ile yazma arasında değişmiş, kapatılmış veya silinmiş olabilir.
+  // Kayıt anındaki sürümü doğrula. Eski adayları atla, sonraki tur yeni bilgileri okur.
+  let eklenen = 0;
+  for (let i = 0; i < acilacak.length; i += 100) {
+    const grup = acilacak.slice(i, i + 100);
+    const args = grup.flatMap(g => [
+      randomUUID(), g.recurringId, g.periodKey, toDbDate(new Date(g.paidAtMs)), surumler.get(g.recurringId)!,
+    ]);
+    const sayi = await remotePrisma.$executeRawUnsafe(
       `INSERT OR IGNORE INTO "ActualExpense"
          ("id","name","category","amountKurus","paidAt","note","recurringId","periodKey","vatRate","createdAt","updatedAt")
-       SELECT ?,?,?,?,?,?,?,?,?,?,?
-        WHERE NOT EXISTS (
-          SELECT 1 FROM "RecurringExpenseSkip" WHERE "recurringId" = ? AND "periodKey" = ?
-        )`,
-    args: [
-      randomUUID(),
-      g.name,
-      g.category,
-      g.amountKurus,
-      toDbDate(new Date(g.paidAtMs)),
-      g.note,
-      g.recurringId,
-      g.periodKey,
-      kdvById.get(g.recurringId) ?? null,
-      simdi,
-      simdi,
-      g.recurringId,
-      g.periodKey,
-    ] as Array<string | number | null>,
-  }));
-
-  const ok = await batchWrite(satirlar);
-  // Uzak-HTTP dışı kurulumlarda batch yolu yok; tek tek yazılır (satır sayısı ayda birkaç).
-  // `INSERT OR IGNORE` sayesinde ikinci yazma sessizce elenir.
-  if (!ok) {
-    for (const satir of satirlar) {
-      await prisma.$executeRawUnsafe(satir.sql, ...satir.args);
-    }
+       WITH aday(kimlik,kural,donem,tarih,surum) AS (VALUES ${grup.map(() => "(?,?,?,?,?)").join(",")})
+       SELECT a.kimlik,r.name,r.category,r.amountKurus,a.tarih,r.note,r.id,a.donem,
+              CASE WHEN r.vatRate IN (${GIDER_KDV_ORANLARI.join(",")}) THEN r.vatRate END,?,?
+         FROM aday a JOIN "RecurringExpense" r ON r.id = a.kural
+        WHERE r.isActive = 1 AND ${dbEpochMs("updatedAt")} = a.surum
+          AND NOT EXISTS (
+            SELECT 1 FROM "RecurringExpenseSkip" s WHERE s.recurringId = r.id AND s.periodKey = a.donem
+          )`,
+      ...args, simdi, simdi
+    );
+    eklenen += sayi;
+    if (sayi > 0) bustFinanceCaches();
   }
-  return acilacak.length;
+  return eklenen;
 }

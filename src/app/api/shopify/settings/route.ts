@@ -5,6 +5,7 @@ import {
   getPublicShopifySettings,
   saveShopifySettings,
 } from "@/services/shopify-settings";
+import { baglantiKaydet } from "@/lib/ortak-kimlik-deposu";
 import { jsonError } from "@/lib/api-error";
 
 export async function GET() {
@@ -26,7 +27,7 @@ const SaveSchema = z.object({
 export async function POST(req: NextRequest) {
   try {
     const body = SaveSchema.parse(await req.json());
-    await saveShopifySettings(body);
+    await baglantiKaydet("shopify", () => saveShopifySettings(body));
     return NextResponse.json(await getPublicShopifySettings());
   } catch (error) {
     return jsonError(error);
@@ -35,7 +36,7 @@ export async function POST(req: NextRequest) {
 
 export async function DELETE() {
   try {
-    await clearShopifyAccessToken();
+    await baglantiKaydet("shopify", clearShopifyAccessToken);
     return NextResponse.json(await getPublicShopifySettings());
   } catch (error) {
     return jsonError(error);

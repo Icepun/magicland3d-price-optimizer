@@ -8,7 +8,8 @@
 
 import { satisHiziSatirlari } from "@/lib/satis-hizi-veri";
 import { familyMemberIds } from "@/core/printers/printer-family";
-import { prisma } from "@/lib/prisma";
+import { prisma, remotePrisma } from "@/lib/prisma";
+import { YAZICI_BAYAT_MS, yaziciDurumuGuncel } from "@/lib/panel-bugun";
 import { ensureRuntimeSchema } from "@/lib/runtime-schema";
 import { toplamFilamentGrami } from "@/core/filament-karisimi";
 import {
@@ -45,7 +46,7 @@ import {
 const CUSTOM_PRODUCT_ID = "__custom__";
 
 /** Yazıcı durumu bu kadar eskiyse "bilinmiyor" sayılır — eski kalan süreyle bitiş saati uydurmayalım. */
-export const SNAPSHOT_STALE_MS = 15 * 60_000;
+export const SNAPSHOT_STALE_MS = YAZICI_BAYAT_MS;
 
 /** Hedef stok ayarı okunamazsa kullanılan değer (Üretim Planı ekranıyla aynı). */
 export const DEFAULT_TARGET_STOCK = 5;
@@ -120,6 +121,7 @@ export interface QueuePrinter {
   /** printing | paused | idle | finished | error | offline | unknown */
   status: string;
   online: boolean;
+  snapshotAtMs: number | null;
   /** Şu an baskı yapıyor ya da duraklatılmış. */
   busy: boolean;
   /** Süren baskının kalan saniyesi (durum eskiyse/duraklatılmışsa null). */
@@ -234,20 +236,20 @@ export function buildPrintQueue(input: QueueInput): QueuePayload {
   >();
   for (const printer of input.printers) {
     const snap = snapshotById.get(printer.id);
-    const stale = snap == null || nowMs - snap.updatedAtMs > SNAPSHOT_STALE_MS;
+    const stale = snap == null || !yaziciDurumuGuncel(snap.updatedAtMs, nowMs);
     const status = stale ? "unknown" : snap.status;
-    const online = !stale && snap.online;
+    const online = !stale && snap.online && status !== "offline";
     // Duraklatılmış baskının kalan süresi işlemiyor → o rakamla bitiş saati hesaplanamaz.
     const etaSec =
-      !stale && online && snap.status === "printing" && snap.etaSec != null && snap.etaSec > 0
-        ? Math.max(0, Math.round(snap.etaSec - (nowMs - snap.updatedAtMs) / 1000))
+      !stale && online && snap.status === "printing" && snap.etaSec != null && Number.isFinite(snap.etaSec)
+        ? positive(Math.round(snap.etaSec - Math.max(0, nowMs - snap.updatedAtMs) / 1000))
         : null;
     liveById.set(printer.id, {
       status,
       online,
       busy: online && (snap?.status === "printing" || snap?.status === "paused"),
       etaSec,
-      productName: stale ? null : (snap?.productName ?? null),
+      productName: online ? (snap?.productName ?? null) : null,
     });
   }
 
@@ -262,9 +264,15 @@ export function buildPrintQueue(input: QueueInput): QueuePayload {
     return a.productId.localeCompare(b.productId);
   });
 
+  // Boş ve bitiş süresi bilinen yazıcıları kendi aralarında yükle dengele.
+  // Belirsiz bir bekleme süresini sıfır kabul edip işi duran makineye yönlendirme.
   const load = new Map<string, number>();
+  const oncelik = new Map<string, number>();
   for (const printer of input.printers) {
-    load.set(printer.id, (liveById.get(printer.id)?.etaSec ?? 0) / 3600);
+    const live = liveById.get(printer.id);
+    const planlanabilir = live?.online && (live.status === "idle" || live.etaSec != null);
+    oncelik.set(printer.id, planlanabilir ? 0 : live?.online && live.status === "finished" ? 1 : 2);
+    load.set(printer.id, (live?.etaSec ?? 0) / 3600);
   }
   const assigned = new Map<string, QueueJob[]>();
   const unassigned: QueueJob[] = [];
@@ -275,7 +283,8 @@ export function buildPrintQueue(input: QueueInput): QueuePayload {
     }
     let best = job.printerIds[0];
     for (const id of job.printerIds) {
-      if ((load.get(id) ?? 0) < (load.get(best) ?? 0)) best = id;
+      const fark = oncelik.get(id)! - oncelik.get(best)!;
+      if (fark < 0 || (fark === 0 && load.get(id)! < load.get(best)!)) best = id;
     }
     const list = assigned.get(best);
     if (list) list.push(job);
@@ -303,6 +312,7 @@ export function buildPrintQueue(input: QueueInput): QueuePayload {
       accent: printer.accent,
       status: live?.status ?? "unknown",
       online: live?.online ?? false,
+      snapshotAtMs: snapshotById.get(printer.id)?.updatedAtMs ?? null,
       busy: live?.busy ?? false,
       currentEtaSec: live?.etaSec ?? null,
       currentProductName: live?.productName ?? null,
@@ -313,7 +323,7 @@ export function buildPrintQueue(input: QueueInput): QueuePayload {
       finishAt: finishable
         ? new Date(nowMs + (live?.etaSec ?? 0) * 1000 + queueHours * HOUR_MS).toISOString()
         : null,
-      finishIsPartial: finishable && unknownTimeJobs > 0,
+      finishIsPartial: finishable && (unknownTimeJobs > 0 || oncelik.get(printer.id) !== 0),
     };
   });
 
@@ -367,9 +377,9 @@ async function readTargetSetting(): Promise<number> {
  * `deriveSalesInsights`): manuel siparişler dahil, iptal hariç, pay ile payda aynı dönem.
  * Eskiden burada ayrı bir SQL vardı ve manuel satışları görmüyordu (denetim, 23 Kas 2026).
  */
-async function readGunlukSatis(): Promise<{ gunluk: Map<string, number>; hazir: boolean }> {
+async function readGunlukSatis(taze: boolean): Promise<{ gunluk: Map<string, number>; hazir: boolean }> {
   const now = Date.now();
-  const { satirlar, kapsamBaslangicMs } = await satisHiziSatirlari(now);
+  const { satirlar, kapsamBaslangicMs } = await satisHiziSatirlari(now, taze);
   const ozet = deriveSalesInsights(satirlar, kapsamBaslangicMs, now);
   const gunluk = new Map<string, number>();
   for (const item of ozet.items) gunluk.set(item.productId, gunlukSatis(item.soldInWindow, ozet.measuredDays));
@@ -378,7 +388,8 @@ async function readGunlukSatis(): Promise<{ gunluk: Map<string, number>; hazir: 
 
 export async function computeQueue(
   target: number | null,
-  hedefAyari?: { mod: HedefModu; kapsamGun: number }
+  hedefAyari?: { mod: HedefModu; kapsamGun: number },
+  taze = false
 ): Promise<QueuePayload> {
   await ensureRuntimeSchema();
   const targetStock = target ?? (await readTargetSetting());
@@ -391,15 +402,7 @@ export async function computeQueue(
   // Talep modunda ürün başına hedef satış hızından çıkar → hız verisi gerekli.
   // Sabit modda okumaya GEREK YOK: uzak veritabanında her sorgu sıraya girdiği için
   // gereksiz bir tur, sayfanın açılışına doğrudan gecikme olarak yansırdı.
-  let gunlukSatisById = new Map<string, number>();
-  if (ayar.mod === "talep") {
-    const hiz = await readGunlukSatis();
-    // Satış geçmişi henüz yetersizse talep hedefi uydurulmaz → sabit hedef (ekran da öyle söylüyor).
-    if (hiz.hazir) gunlukSatisById = hiz.gunluk;
-    else ayar.mod = "sabit";
-  }
-
-  const [products, modelFiles, printers, snapshots, spools] = await Promise.all([
+  const [products, modelFiles, printers, snapshots, spools, hiz] = await Promise.all([
     prisma.product.findMany({
       // "Sipariş üzerine üretilir" ürünler stok tutmaz → plana girmez (Üretim Planı ile aynı kural).
       // Süzgeç TAVANA göre: talep modunda ürün başına hedef daha düşük olabilir, fazlası
@@ -421,7 +424,8 @@ export async function computeQueue(
       orderBy: [{ sortOrder: "asc" }, { createdAt: "asc" }],
       select: { id: true, name: true, brand: true, accent: true, type: true, model: true, enabled: true },
     }),
-    prisma.printerSnapshot.findMany({
+    // Relay güncel durumu doğrudan Turso'ya yazar. Replica açılıştan beri eski kalabilir.
+    remotePrisma.printerSnapshot.findMany({
       select: {
         printerConfigId: true,
         status: true,
@@ -431,19 +435,21 @@ export async function computeQueue(
         updatedAt: true,
       },
     }),
-    prisma.filamentSpool.findMany({
+    remotePrisma.filamentSpool.aggregate({
       where: { isActive: true },
-      select: { remainingGrams: true },
+      _sum: { remainingGrams: true },
+      _count: true,
     }),
+    ayar.mod === "talep" ? readGunlukSatis(taze) : null,
   ]);
+  if (hiz && !hiz.hazir) ayar.mod = "sabit";
 
-  // YAZICI AİLESİ: aynı model yazıcılar dosyayı paylaşır (2× U1). Dosya bir üyeye bağlıysa ailenin
-  // açık her üyesi o ürünü basabilir — yoksa ikinci yazıcı "kuyruğu boş" kalıyor, kapalı üyeye
-  // bağlı dosya da "dosya yok" sayılıyordu (denetim, 23 Kas 2026).
-  const aile = printers.map((p) => ({ id: p.id, type: p.type ?? null, brand: p.brand ?? null, model: p.model ?? null }));
-  const aileDosyalari = modelFiles.flatMap((f) =>
-    familyMemberIds(aile, f.printerConfigId).map((printerConfigId) => ({ productId: f.productId, printerConfigId }))
-  );
+  // Aynı yazıcıdaki her dosya için marka ve modeli yeniden karşılaştırma.
+  const uyumlu = new Map(printers.map(p => [p.id, familyMemberIds(printers, p.id)]));
+  const gerekli = new Set(products.map(p => p.id));
+  const aileDosyalari = modelFiles.flatMap(f => gerekli.has(f.productId)
+    ? (uyumlu.get(f.printerConfigId) ?? []).map(printerConfigId => ({ productId: f.productId, printerConfigId }))
+    : []);
   const acikYazicilar = printers
     .filter((p) => p.enabled)
     .map((p) => ({ id: p.id, name: p.name, brand: p.brand, accent: p.accent }));
@@ -457,7 +463,7 @@ export async function computeQueue(
       printTimeHours: p.cost?.printTimeHours ?? null,
       // Çoklu filamentli üründe ana + ek filamentlerin toplamı.
       filamentWeight: p.cost ? toplamFilamentGrami(p.cost) || p.cost.filamentWeight : null,
-      target: hedefStok(ayar, gunlukSatisById.get(p.id) ?? 0),
+      target: hedefStok(ayar, hiz?.gunluk.get(p.id) ?? 0),
     })),
     modelFiles: aileDosyalari,
     printers: acikYazicilar,
@@ -469,8 +475,8 @@ export async function computeQueue(
       productName: s.productName,
       updatedAtMs: s.updatedAt.getTime(),
     })),
-    spoolRemainingGrams: spools.reduce((sum, s) => sum + (s.remainingGrams || 0), 0),
-    spoolCount: spools.length,
+    spoolRemainingGrams: spools._sum.remainingGrams ?? 0,
+    spoolCount: spools._count,
     targetStock,
     nowMs: Date.now(),
   });

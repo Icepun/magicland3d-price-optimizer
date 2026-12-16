@@ -1,3 +1,5 @@
+import { gucNesli, turGuncel } from "./guc-durumu";
+import { AKTIF_KOMUT, SURESI_DOLAN_KOMUT } from "./command-queue";
 import { remotePrisma } from "@/lib/prisma";
 import { processSingleton } from "./process-singleton";
 
@@ -15,13 +17,14 @@ import { processSingleton } from "./process-singleton";
  * kendi (ayrıntı) sorgusu tetiklenir. Kamera aynı hızda fark edilir (≤3 sn); etiket ve komut
  * DAHA HIZLI (5 ve 10 sn yerine ≤3 sn).
  *
- * Sayım okunamazsa (ağ, tablo henüz yok) dinleyicilere `null` gider ve her biri eskisi gibi
- * kendi sorgusunu atar — nabız bozulursa hiçbir iş sessizce durmaz.
+ * Sayım desteklenmiyorsa dinleyiciler kendi sorgularına döner. Bağlantı hatasında
+ * aynı sunucuya üç ayrı sorgu daha çıkmaz. Sonraki 3 saniyelik yoklama korunur.
  */
 export interface TelefonNabzi {
   kamera: number;
   etiket: number;
   komut: number;
+  komutTemizle: boolean;
 }
 
 export const NABIZ_MS = 3_000;
@@ -30,14 +33,16 @@ export function nabizSql(): string {
   return `SELECT
     (SELECT COUNT(*) FROM "PrinterCamera" WHERE "wantedUntilMs" > ?1) AS "kamera",
     (SELECT COUNT(*) FROM "LabelPrintRequest" WHERE "status" = 'pending') AS "etiket",
-    (SELECT COUNT(*) FROM "PrintCommand" WHERE "status" = 'pending') AS "komut"`;
+    COUNT(CASE WHEN status = 'pending' THEN 1 END) AS "komut",
+    COALESCE(MAX(${SURESI_DOLAN_KOMUT}), 0) AS "komutTemizle"
+    FROM "PrintCommand" WHERE ${AKTIF_KOMUT}`;
 }
 
 type Dinleyici = (nabiz: TelefonNabzi | null) => void | Promise<void>;
 
 const durum = processSingleton("telefon_nabzi", () => ({
   basladi: false,
-  turda: false,
+  turda: null as number | null,
   /** Son TAMAMLANAN tur (başarılı ya da değil) — relay "nabız yaşıyor mu" diye bakar. */
   sonAt: 0,
   dinleyiciler: new Map<string, Dinleyici>(),
@@ -53,18 +58,31 @@ export function nabizSonAt(): number {
   return durum.sonAt;
 }
 
-function dbDuraklatildi(): boolean {
-  return (globalThis as { __MLHUB_DB_PAUSED__?: boolean }).__MLHUB_DB_PAUSED__ === true;
+// Prisma, libSQL ve fetch hatayı farklı katmanlara koyabilir. Tanımadığımız
+// bir hata (özellikle eksik tablo/kolon) bağımsız sorguları engellemesin.
+function baglantiKesildi(hata: unknown): boolean {
+  for (let i = 0; i < 5 && hata && typeof hata === "object"; i++) {
+    const e = hata as { code?: unknown; name?: unknown; message?: unknown; cause?: unknown; meta?: { message?: unknown } };
+    if (e.name === "AbortError" || e.name === "TimeoutError") return true;
+    const bilgi = [e.code, e.message, e.meta?.message].filter(v => typeof v === "string").join(" ");
+    if (/\b(?:ENOTFOUND|ECONNRESET|ECONNREFUSED|EHOSTUNREACH|ENETUNREACH|ETIMEDOUT|EAI_AGAIN|UND_ERR_CONNECT_TIMEOUT|P1001|P1002|P1017|fetch failed)\b/i.test(bilgi)) return true;
+    hata = e.cause;
+  }
+  return false;
 }
 
-export async function telefonNabziOku(simdi: number): Promise<TelefonNabzi | null> {
+/** null: her işi ayrı kontrol et. undefined: sunucuya erişilemedi, bir sonraki turu bekle. */
+export async function telefonNabziOku(simdi: number): Promise<TelefonNabzi | null | undefined> {
   try {
     const satirlar = await remotePrisma.$queryRawUnsafe<Record<string, unknown>[]>(nabizSql(), simdi);
     const s = satirlar[0];
     if (!s) return null;
-    return { kamera: Number(s.kamera ?? 0), etiket: Number(s.etiket ?? 0), komut: Number(s.komut ?? 0) };
-  } catch {
-    return null;
+    return {
+      kamera: Number(s.kamera ?? 0), etiket: Number(s.etiket ?? 0),
+      komut: Number(s.komut ?? 0), komutTemizle: Number(s.komutTemizle ?? 0) === 1,
+    };
+  } catch (hata) {
+    return baglantiKesildi(hata) ? undefined : null;
   }
 }
 
@@ -73,10 +91,12 @@ export async function telefonNabziOku(simdi: number): Promise<TelefonNabzi | nul
  *  dinleyicinin kendi "önceki bitmeden başlama" koruması var. */
 export async function nabizTuru(): Promise<void> {
   // Uyku/askı korumasındayken veritabanına dokunma (relay ile aynı kural).
-  if (dbDuraklatildi() || durum.turda) return;
-  durum.turda = true;
+  const nesil = gucNesli();
+  if (!turGuncel(nesil) || durum.turda === nesil) return;
+  durum.turda = nesil;
   try {
     const nabiz = await telefonNabziOku(Date.now());
+    if (nabiz === undefined || !turGuncel(nesil)) return;
     for (const dinleyici of durum.dinleyiciler.values()) {
       try {
         void Promise.resolve(dinleyici(nabiz)).catch(() => {
@@ -87,8 +107,8 @@ export async function nabizTuru(): Promise<void> {
       }
     }
   } finally {
-    durum.sonAt = Date.now();
-    durum.turda = false;
+    if (turGuncel(nesil)) durum.sonAt = Date.now();
+    if (durum.turda === nesil) durum.turda = null;
   }
 }
 
@@ -108,5 +128,5 @@ export function startTelefonNabzi(): void {
 export function nabizSifirla(): void {
   durum.dinleyiciler.clear();
   durum.sonAt = 0;
-  durum.turda = false;
+  durum.turda = null;
 }

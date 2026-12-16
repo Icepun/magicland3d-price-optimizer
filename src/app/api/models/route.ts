@@ -1,4 +1,4 @@
-import { NextResponse } from "next/server";
+import { catalogResponse } from "@/lib/catalog-response";
 import { prisma } from "@/lib/prisma";
 import { ensureRuntimeSchema } from "@/lib/runtime-schema";
 import { swr } from "@/lib/route-cache";
@@ -77,14 +77,14 @@ interface LibStorage {
  * yok". Ölçüldü (13 Eki 2026): 481 görünür ürünün 328'inin hiç dosyası yoktu ve hiçbiri
  * listede görünmüyordu.
  */
-export async function GET() {
+export async function GET(req: Request) {
   // Sürüm, yanıt biçimi her değiştiğinde artar — diskteki eski gövde okunmasın.
   // v2: dosyasız ürünler + varyant grubu · v3: parça renkleri.
   // v4: kullanılmayan alanlar (kopyalar / en büyükler / yazıcı kırılımı) çıktı, kapalı yazıcı adları geldi.
   // bayatSiniriMs: diskteki ESKİ gövde (başka cihazda yapılan değişiklikten önceki) en çok 10 dk
   // anında verilir; daha eskiyse taze hesap beklenir (denetim, 23 Kas 2026).
   const data = await swr("models:v5", 2 * 60_000, computeModels, { bayatSiniriMs: 10 * 60_000 });
-  return NextResponse.json(data);
+  return catalogResponse(req, data);
 }
 
 async function computeModels() {

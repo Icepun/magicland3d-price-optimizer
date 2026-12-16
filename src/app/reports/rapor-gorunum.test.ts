@@ -3,6 +3,8 @@ import {
   ayAdi,
   ayOzeti,
   aylikTrend,
+  degisimYuzdesi,
+  ozetTrendi,
   giderSatirlari,
   platformSatirlari,
   secilebilirAylar,
@@ -135,6 +137,31 @@ describe("Raporlar görünüm mantığı", () => {
       [{ name: "Vergi", color: "var(--chart-3)" }, { name: "Abonelik", color: "var(--chart-5)" }]
     );
     expect(g.map((x) => x.renk)).toEqual(["#9B5CFF", "#C9D2F2"]);
+  });
+
+  it("özet grafiği seçilen ayda biter ve en fazla sekiz ay gösterir", () => {
+    const trend = aylikTrend(Array.from({ length: 12 }, (_, i) =>
+      ay(`2026-${String(i + 1).padStart(2, "0")}`, { orderCount: 1 })
+    ), simdi, TZ);
+    const ekim = ozetTrendi(trend, "2026-10");
+    expect(ekim).toHaveLength(8);
+    expect(ekim[0].anahtar).toBe("2026-03");
+    expect(ekim.at(-1)?.anahtar).toBe("2026-10");
+    expect(ozetTrendi(trend, "2026-01")).toEqual([trend[0]]);
+    expect(ozetTrendi(trend, "2025-01")).toEqual([]);
+  });
+
+  it("küçük değişimleri sıfırdan ayırır", () => {
+    expect(degisimYuzdesi(0)).toBe("%0");
+    expect(degisimYuzdesi(-0.0002)).toBe("<%0,1");
+    expect(degisimYuzdesi(-0.003)).toBe("%0,3");
+    expect(degisimYuzdesi(0.10)).toBe("%10");
+  });
+
+  it("süren ayı İstanbul gününe göre işaretler", () => {
+    const t = aylikTrend(aylar, Date.parse("2026-10-31T21:00:00Z"), TZ);
+    expect(t.filter(p => p.suruyor).map(p => p.anahtar)).toEqual(["2026-11"]);
+    expect(aylikTrend(aylar, NaN, TZ).some(p => p.suruyor)).toBe(false);
   });
 
   it("trend: süren ay işaretli, kısaltılmış ay adıyla", () => {

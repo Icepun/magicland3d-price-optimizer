@@ -279,7 +279,7 @@ export interface TroubleItem {
 export function troubleList(printers: PanelPrinter[] | undefined, limit = 3): TroubleItem[] {
   const out: TroubleItem[] = [];
   for (const p of printers ?? []) {
-    if (p.type === "sim") continue;
+    if (p.type === "sim" || p.connection === "pending") continue;
     if (p.connection === "unsupported") {
       out.push({ id: p.id, name: p.name, severe: false, text: "desteklenmiyor" });
       continue;

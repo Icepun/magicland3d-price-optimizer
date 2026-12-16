@@ -1,7 +1,7 @@
 "use client";
 
 /**
- * Hazırlık listesinin MASAÜSTÜNE ÖZGÜ kısmı (tarayıcı deposu).
+ * Hazırlık listesinin masaüstü API istemcisi.
  *
  * Gruplama mantığı ORTAK ÇEKİRDEĞE taşındı (`src/core/prep-list.ts`) çünkü telefon da aynı
  * listeyi üretiyor; iki kopya olsaydı adetler cihazlar arasında sessizce ayrışırdı.
@@ -48,12 +48,12 @@ export async function loadPrepDone(): Promise<string[] | null> {
  * tutmadıysa çağıran işareti geri alır. Eskiden yanıta bakılmıyordu: kayıt düşse de kutu dolu
  * kalıyor, telefonda işaretsiz görünüyordu.
  */
-export async function savePrepDone(key: string, done: boolean): Promise<boolean> {
+export async function savePrepDone(keys: string[], done: boolean): Promise<boolean> {
   try {
     const res = await fetch("/api/prep-done", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ key, done }),
+      body: JSON.stringify({ keys, done }),
     });
     return res.ok;
   } catch {
@@ -61,9 +61,14 @@ export async function savePrepDone(key: string, done: boolean): Promise<boolean>
   }
 }
 
-export async function clearPrepDone(): Promise<boolean> {
+export async function clearPrepDone(keys: string[]): Promise<boolean> {
+  if (!keys.length) return true;
   try {
-    const res = await fetch("/api/prep-done", { method: "DELETE" });
+    const res = await fetch("/api/prep-done", {
+      method: "DELETE",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ keys }),
+    });
     return res.ok;
   } catch {
     return false;
