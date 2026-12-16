@@ -1,0 +1,72 @@
+name: Mobile production update
+
+on:
+  workflow_dispatch:
+    inputs:
+      commit:
+        description: Verified main commit (full SHA)
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mobile-production-update
+  cancel-in-progress: false
+
+jobs:
+  update:
+    if: github.ref == 'refs/heads/main' && github.sha == inputs.commit
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    defaults:
+      run:
+        working-directory: mobile
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: mobile/package-lock.json
+      - run: npm ci
+      - run: npm run check-core
+      - run: npm run lint
+      - run: npx tsc --noEmit
+      - name: Test iOS, Android and web bundles
+        run: npx expo export --platform all --output-dir "$RUNNER_TEMP/bundle-check" --clear
+      - uses: expo/expo-github-action@v8
+        with:
+          eas-version: 28.3.1
+          token: ${{ secrets.EXPO_TOKEN }}
+      - name: Match the installed production iOS runtime
+        run: |
+          set -euo pipefail
+          eas build:list --platform ios --status finished --distribution store --channel production --limit 1 --json --non-interactive > "$RUNNER_TEMP/build.json"
+          eas fingerprint:generate --platform ios --environment production --json --non-interactive > "$RUNNER_TEMP/fingerprint.json"
+          node <<'NODE'
+          const dir = process.env.RUNNER_TEMP;
+          const [build] = require(dir + '/build.json');
+          const {hash} = require(dir + '/fingerprint.json');
+          console.log('iOS build', build?.appBuildVersion, 'runtime', build?.runtimeVersion, 'local', hash);
+          if (!hash || build?.runtimeVersion !== hash) throw Error('TestFlight runtime mismatch');
+          NODE
+      - name: Publish production update
+        run: |
+          set -euo pipefail
+          version=$(node -p "require('../package.json').version")
+          eas update --channel production --environment production --platform all --message "Magicland 3D Hub $version" --non-interactive --json > "$RUNNER_TEMP/published.json"
+          node <<'NODE'
+          const dir = process.env.RUNNER_TEMP;
+          const items = require(dir + '/published.json');
+          const updates = Array.isArray(items) ? items : [items];
+          for (const u of updates) console.log('Published', u.platform, 'runtime', u.runtimeVersion, 'group', u.group, 'ID', u.id);
+          const ios = updates.find(u => u.platform === 'ios');
+          const android = updates.find(u => u.platform === 'android');
+          if (!ios?.id || !android?.id || !ios.group || ios.group !== android.group ||
+              ios.runtimeVersion !== require(dir + '/fingerprint.json').hash || !android.runtimeVersion)
+            throw Error('Verify published updates before retrying');
+          NODE
