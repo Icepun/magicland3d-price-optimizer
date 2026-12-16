@@ -85,6 +85,8 @@ export const BACKUP_TABLES = {
   OrderLineLink: "orderLineLinks",
   OrderCargoDesi: "orderCargoDesis",
   CargoShipment: "cargoShipments",
+  HazirlikListesi: "hazirlikListeleri",
+  HazirlikKalemi: "hazirlikKalemleri",
 } as const satisfies Partial<Record<Prisma.ModelName, string>>;
 
 export type BackupModel = keyof typeof BACKUP_TABLES;
@@ -341,6 +343,8 @@ async function collectBackupPayload<T>(options: BuildBackupOptions, history: () 
     orderLineLinks,
     orderCargoDesis,
     cargoShipments,
+    hazirlikListeleri,
+    hazirlikKalemleri,
   ] = await Promise.all([
     q(() => prisma.variantGroup.findMany()),
     q(() => prisma.product.findMany()),
@@ -385,6 +389,9 @@ async function collectBackupPayload<T>(options: BuildBackupOptions, history: () 
     q(() => prisma.orderCargoDesi.findMany()),
     // Uygulamadan açılan kargo gönderileri — yedeğe girmezse geri yüklemede sipariş ↔ barkod bağı kaybolur.
     q(() => prisma.cargoShipment.findMany()),
+    // Özel hazırlık (fuar/stant) listeleri — uzak istemciyle yazılıyor, oradan okunur.
+    q(() => remotePrisma.hazirlikListesi.findMany()),
+    q(() => remotePrisma.hazirlikKalemi.findMany()),
   ]);
 
   const excludedSettingKeys = rawAppSettings
@@ -458,6 +465,8 @@ async function collectBackupPayload<T>(options: BuildBackupOptions, history: () 
     orderLineLinks,
     orderCargoDesis,
     cargoShipments,
+    hazirlikListeleri,
+    hazirlikKalemleri,
   };
 }
 
