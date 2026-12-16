@@ -52,8 +52,10 @@ jobs:
           const dir = process.env.RUNNER_TEMP;
           const [build] = require(dir + '/build.json');
           const {runtimeVersion} = require(dir + '/runtime.json');
-          console.log('iOS build', build?.appBuildVersion, 'runtime', build?.runtimeVersion, 'local', runtimeVersion);
-          if (!runtimeVersion || build?.runtimeVersion !== runtimeVersion) throw Error('TestFlight runtime mismatch');
+          const installed = build?.runtime?.version;
+          console.log('iOS build', build?.appBuildVersion, 'runtime', installed, 'local', runtimeVersion);
+          if (!installed || !runtimeVersion) throw Error('Missing iOS runtime');
+          if (installed !== runtimeVersion) throw Error('TestFlight runtime mismatch');
           NODE
       - name: Publish production update
         run: |
