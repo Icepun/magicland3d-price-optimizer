@@ -11,6 +11,7 @@ import {
   useSyncExternalStore,
 } from "react";
 import { createPortal } from "react-dom";
+import { MANUAL_STATUS_KINDS } from "@/core/order-status-kind";
 import { useKaliciSecim } from "@/lib/kalici-secim";
 import { gunAnahtari, gunlereBol } from "./gun-basliklari";
 import { gunOzetleri, type DayBucket } from "./gun-ozetleri";
@@ -353,18 +354,6 @@ const STATUS_STYLE: Record<OrderStatusKind, { label: string; cls: string; dot: s
   cancelled: { label: "İptal/İade", cls: "bg-rose-500/15 text-rose-300 border-rose-400/30", dot: "bg-rose-400" },
   other: { label: "Diğer", cls: "bg-muted text-muted-foreground border-border", dot: "bg-muted-foreground" },
 };
-/**
- * Manuel siparişin durum adı ve kovası. Sunucudaki liste (api/orders/route.ts MANUAL_STATUS)
- * ile AYNI olmak zorunda: yeni eklenen sipariş listeye önce buradan yazılıyor, yenileyince
- * sunucudan geliyor — iki ad tutmazsa aynı sipariş yenilemeden önce ve sonra farklı görünür.
- */
-const MANUAL_STATUS: Record<string, { kind: OrderStatusKind; label: string }> = {
-  pending: { kind: "pending", label: "Bekleyen" },
-  processing: { kind: "processing", label: "Hazırlanıyor" },
-  shipped: { kind: "shipped", label: "Gönderildi" },
-  delivered: { kind: "delivered", label: "Teslim Edildi" },
-  cancelled: { kind: "cancelled", label: "İptal" },
-};
 /** Yenileme sırasında beklenen kaynaklar — sunucunun bildirdiği sırayla gösterilir. */
 const SOURCE_LABEL: Record<string, string> = {
   shopify: "Shopify",
@@ -462,7 +451,7 @@ function addBucket(base: SummaryBucket | undefined, delta: SummaryBucket): Summa
 
 /** Kaydedilen manuel sipariş → listedeki satır. Alanlar sunucununkiyle birebir eşlenir. */
 function manualOrderRow(saved: ManualOrderSaveResult): UnifiedOrder {
-  const status = MANUAL_STATUS[saved.statusKind] ?? {
+  const status = MANUAL_STATUS_KINDS[saved.statusKind] ?? {
     kind: "other" as OrderStatusKind,
     label: "Diğer",
   };

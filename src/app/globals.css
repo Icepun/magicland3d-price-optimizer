@@ -186,6 +186,17 @@
   * {
     @apply border-border outline-ring/50;
   }
+  /* Electron'da saydam select zemini açılan sistem menüsüne taşınmaz.
+     Seçeneklerin metin ve zemin renklerini birlikte belirle. */
+  select option,
+  select optgroup {
+    background-color: var(--popover);
+    color: var(--popover-foreground);
+  }
+  select option:disabled,
+  select optgroup:disabled {
+    color: var(--muted-foreground);
+  }
   /* Gövdede hafif radial ambient ışık */
   body {
     @apply bg-background text-foreground;

@@ -8,6 +8,50 @@ import { ChevronDownIcon, CheckIcon, ChevronUpIcon } from "lucide-react"
 
 const Select = SelectPrimitive.Root
 
+/** Kapalı alanda ve menüde aynı etiketi göster. Kayıttaki kimliği kullanıcıya gösterme. */
+function LabeledSelect<T extends string>({
+  label, options, value, onChange, className, disabled, fallback = "Seç",
+}: {
+  label: string
+  options: readonly { value: T; label: string }[]
+  value: T
+  onChange: (next: T) => void
+  className?: string
+  disabled?: boolean
+  fallback?: string
+}) {
+  const selected = options.find(item => item.value === value)
+  return (
+    <Select<T>
+      items={options}
+      value={selected?.value ?? null}
+      disabled={disabled}
+      onValueChange={next => { if (next !== null) onChange(next) }}
+    >
+      <SelectTrigger aria-label={label} className={cn("min-w-0", className)}>
+        <SelectValue className="min-w-0">
+          <span className="truncate">{selected?.label ?? fallback}</span>
+        </SelectValue>
+      </SelectTrigger>
+      <SelectContent
+        alignItemWithTrigger={false}
+        align="start"
+        className="max-h-[min(19rem,var(--available-height))] w-max max-w-[min(28rem,var(--available-width))] min-w-[max(9rem,var(--anchor-width))]"
+      >
+        {options.map(item => (
+          <SelectItem
+            key={item.value}
+            value={item.value}
+            className="min-h-8 data-highlighted:bg-accent data-selected:bg-primary/20 [&>span:first-child]:min-w-0"
+          >
+            <span className="whitespace-normal wrap-anywhere">{item.label}</span>
+          </SelectItem>
+        ))}
+      </SelectContent>
+    </Select>
+  )
+}
+
 function SelectGroup({ className, ...props }: SelectPrimitive.Group.Props) {
   return (
     <SelectPrimitive.Group
@@ -188,6 +232,7 @@ function SelectScrollDownButton({
 }
 
 export {
+  LabeledSelect,
   Select,
   SelectContent,
   SelectGroup,

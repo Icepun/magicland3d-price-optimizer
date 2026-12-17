@@ -25,6 +25,7 @@ import {
   type ManualOrderSelectedExpense,
   type ManualOrderStatusKind,
 } from "@/core/manual-order";
+import { MANUAL_STATUS_KINDS } from "@/core/order-status-kind";
 import { computeFullProductCost } from "@/core/cost-calculator";
 import { baremDesisi, filterRulesByPlatform, findCargoRule } from "@/core/cargo-calculator";
 import { resolveVatableCost } from "@/core/pricing-engine";
@@ -45,16 +46,14 @@ import {
 } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
-import {
-  Select,
-  SelectContent,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
-} from "@/components/ui/select";
+import { LabeledSelect } from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
 
 type ManualOrderMode = "catalog" | "freeform";
+
+const statusOptions = (Object.keys(MANUAL_STATUS_KINDS) as ManualOrderStatusKind[]).map(value => ({
+  value, label: MANUAL_STATUS_KINDS[value].label,
+}));
 
 interface ManualProductOption {
   id: string;
@@ -1547,32 +1546,14 @@ export function ManualOrderDialog({
                         />
                       </Field>
                       <Field label="Durum">
-                        <Select
+                        <LabeledSelect
+                          label="Durum"
+                          options={statusOptions}
                           value={form.statusKind}
-                          onValueChange={(value) =>
-                            updateForm(
-                              "statusKind",
-                              value as ManualOrderStatusKind
-                            )
-                          }
-                        >
-                          <SelectTrigger className="h-9 w-full">
-                            <SelectValue />
-                          </SelectTrigger>
-                          {/* Adlar sipariş listesindekiyle AYNI (api/orders/route.ts
-                              MANUAL_STATUS): burada seçilen ad listede de aynen görünür. */}
-                          <SelectContent>
-                            <SelectItem value="pending">Bekleyen</SelectItem>
-                            <SelectItem value="processing">
-                              Hazırlanıyor
-                            </SelectItem>
-                            <SelectItem value="shipped">Gönderildi</SelectItem>
-                            <SelectItem value="delivered">
-                              Teslim Edildi
-                            </SelectItem>
-                            <SelectItem value="cancelled">İptal</SelectItem>
-                          </SelectContent>
-                        </Select>
+                          onChange={value => updateForm("statusKind", value)}
+                          className="h-9 w-full"
+                          fallback="Diğer"
+                        />
                       </Field>
                       <div className="sm:col-span-2">
                         <Field
@@ -2502,27 +2483,20 @@ function FreeformItemCard({
         <div className="mt-2 space-y-2">
           <div className="grid gap-2 sm:grid-cols-[minmax(0,1.3fr)_repeat(3,minmax(0,1fr))]">
             <Field label="Filament türü">
-              <Select
+              <LabeledSelect
+                label="Filament türü"
+                className="h-9 w-full"
+                options={[
+                  { value: "none", label: "Filament yok" },
+                  ...filamentTypes.map(f => ({
+                    value: f.id, label: f.name + " · " + formatCurrency(f.costPerGram) + "/g",
+                  })),
+                ]}
                 value={line.filamentTypeId || "none"}
-                onValueChange={(value) =>
-                  onChange({
-                    filamentTypeId: !value || value === "none" ? "" : value,
-                  })
-                }
+                onChange={value => onChange({ filamentTypeId: value === "none" ? "" : value })}
+                fallback={optionsLoading ? "Yükleniyor…" : "Filament bulunamadı"}
                 disabled={optionsLoading || filamentTypes.length === 0}
-              >
-                <SelectTrigger className="h-9 w-full">
-                  <SelectValue placeholder="Seç" />
-                </SelectTrigger>
-                <SelectContent>
-                  <SelectItem value="none">Filament yok</SelectItem>
-                  {filamentTypes.map((filament) => (
-                    <SelectItem key={filament.id} value={filament.id}>
-                      {filament.name} · {formatCurrency(filament.costPerGram)}/g
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
+              />
             </Field>
             <Field label="Gramaj (g)" htmlFor={`free-gram-${line.key}`}>
               <Input

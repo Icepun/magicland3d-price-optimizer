@@ -10,6 +10,7 @@ import {
 } from "@/core/hazirlik-plan";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
+import { LabeledSelect } from "@/components/ui/select";
 import { fetchJson } from "@/lib/fetch-json";
 import { useKaliciSecim } from "@/lib/kalici-secim";
 import { cn } from "@/lib/utils";
@@ -19,7 +20,10 @@ const siralar = Object.keys(hazirlikSiralar) as HazirlikSira[];
 const filtreler = Object.keys(hazirlikFiltreler) as HazirlikFiltre[];
 const makineler = Array.from({ length: 32 }, (_, i) => String(i + 1));
 const saatler = makineler.slice(0, 24);
-const secim = "h-8 rounded-lg border border-white/10 bg-white/[0.03] px-2 text-xs tabular-nums outline-offset-2";
+const makineSecenekleri = makineler.map(value => ({ value, label: value + " yazıcı" }));
+const saatSecenekleri = saatler.map(value => ({ value, label: value + " sa/gün" }));
+const siraSecenekleri = siralar.map(value => ({ value, label: hazirlikSiralar[value] }));
+const secim = "h-8 border-white/10 bg-white/[0.03] px-2 text-xs tabular-nums text-foreground";
 type Satir = ReturnType<typeof hazirlikPlani<HazirlikKalemiYaniti>>["satirlar"][number];
 type Props = {
   listeId: string;
@@ -107,13 +111,9 @@ export function HazirlikPlan({ listeId, kalemler, ekleniyor, onUrunEkle, onCusto
           </div>
         </div>
         <div className="flex items-center gap-1.5 text-xs text-muted-foreground" title="Her adedi ilk boşalan yazıcı alır. Yazıcıların eşdeğer ve başlangıçta boş olduğu varsayılır. Gün sayısı günlük ortalama kapasiteye göredir.">
-          <select aria-label="Yazıcı sayısı" value={yazici} onChange={e => yaziciSec(e.target.value)} className={cn(secim, "text-foreground")}>
-            {makineler.map(n => <option key={n} value={n}>{n} yazıcı</option>)}
-          </select>
+          <LabeledSelect label="Yazıcı sayısı" value={yazici} options={makineSecenekleri} onChange={yaziciSec} className={secim} />
           ×
-          <select aria-label="Yazıcı başına günlük saat" value={gunluk} onChange={e => gunlukSec(e.target.value)} className={cn(secim, "text-foreground")}>
-            {saatler.map(n => <option key={n} value={n}>{n} sa/gün</option>)}
-          </select>
+          <LabeledSelect label="Yazıcı başına günlük saat" value={gunluk} options={saatSecenekleri} onChange={gunlukSec} className={secim} />
         </div>
         <div className="ml-auto flex flex-wrap gap-2">
           <Button size="sm" variant="outline" disabled={ekleniyor} onClick={() => { temizle(); onCustomEkle(); }}>
@@ -136,12 +136,10 @@ export function HazirlikPlan({ listeId, kalemler, ekleniyor, onUrunEkle, onCusto
               filtre === f ? "bg-indigo-400/15 text-indigo-200 ring-1 ring-indigo-400/30" : "text-muted-foreground hover:bg-white/5 hover:text-foreground")}>
             {hazirlikFiltreler[f]} <span className={cn("tabular-nums", f === "suresiz" ? "text-amber-300" : f === "hazir" ? "text-emerald-400" : "opacity-75")}>{plan.sayilar[f]}</span>
           </button>)}
-        <label className="ml-auto flex items-center gap-2">
+        <div className="ml-auto flex items-center gap-2">
           <ListOrdered className="size-4 text-muted-foreground" />
-          <select className={secim} aria-label="Üretim sırası" value={sira} onChange={e => sirala(e.target.value as HazirlikSira)}>
-            {siralar.map(k => <option key={k} value={k}>{hazirlikSiralar[k]}</option>)}
-          </select>
-        </label>
+          <LabeledSelect label="Üretim sırası" value={sira} options={siraSecenekleri} onChange={sirala} className={secim} />
+        </div>
       </div>
       <div className="flex flex-wrap items-center justify-between gap-2 px-4 pb-2 text-[11px] text-muted-foreground">
         <span>{sira === "oneri" ? ONERI_ACIKLAMA : sira === "elle" ? "Tutamacı sürükle veya ok tuşlarını kullan. Tamamlananlar en alta gider." : "Sürüklemek için “Kendi sıram” seçeneğine dön."}</span>
