@@ -3,6 +3,8 @@ import { prisma, remotePrisma } from "@/lib/prisma";
 import { filamentFiyatlariOku } from "@/lib/filament-fiyatlari";
 import { resolveProductCost } from "@/core/product-cost";
 import { vatRateOf } from "@/core/vat";
+import { toplamFilamentGrami } from "@/core/filament-karisimi";
+import { hazirlikSiraYaz } from "@/core/hazirlik-plan";
 import {
   VARSAYILAN_HAZIRLIK_PAKETLEME,
   VARSAYILAN_POS_ORANI,
@@ -65,6 +67,7 @@ export const KalemEkleSchema = z.union([
 
 export const KalemGuncelleSchema = z
   .object({
+    beklenen: z.object({ gerekenAdet: adet, hazirAdet: adet }),
     ad: z.string().trim().max(200),
     imageUrl: fotograf,
     filamentTypeId: z.string().min(1).nullable(),
@@ -77,6 +80,20 @@ export const KalemGuncelleSchema = z
     hazirAdet: adet,
   })
   .partial();
+
+const siraIds = z.array(z.string().min(1).max(200)).min(1).max(10000);
+export const SiraSchema = z.object({ eski: siraIds, yeni: siraIds }).strict();
+
+export async function siraGuncelle(listeId: string, { eski, yeni }: z.infer<typeof SiraSchema>) {
+  let yaz;
+  try {
+    yaz = hazirlikSiraYaz(listeId, eski, yeni);
+  } catch {
+    throw new HazirlikHatasi("Sıralama geçersiz.");
+  }
+  const n = await remotePrisma.$executeRawUnsafe(yaz.sql, ...yaz.args);
+  if (n !== eski.length) throw new HazirlikHatasi("Liste değişti. Güncel sırayı kontrol edip yeniden dene.", 409);
+}
 
 // ── Yanıt biçimi ─────────────────────────────────────────────────────────────
 
@@ -151,7 +168,7 @@ export async function listeDetayi(id: string): Promise<HazirlikDetayi> {
   if (!liste) throw new HazirlikHatasi("Hazırlık listesi bulunamadı.", 404);
   const kalemler = await remotePrisma.hazirlikKalemi.findMany({
     where: { listeId: id },
-    orderBy: [{ sira: "asc" }, { createdAt: "asc" }],
+    orderBy: [{ sira: "asc" }, { createdAt: "asc" }, { id: "asc" }],
   });
 
   const urunIdleri = [...new Set(kalemler.map((k) => k.productId).filter((v): v is string => !!v))];
@@ -195,7 +212,7 @@ export async function listeDetayi(id: string): Promise<HazirlikDetayi> {
         filamentWeight: null,
         printTimeHours: null,
         wasteRate: null,
-        gram: urun?.cost?.filamentWeight ?? null,
+        gram: toplamFilamentGrami(urun?.cost) || null,
         saat: urun?.cost?.printTimeHours ?? null,
         // Ürünün kendi paketlemesi (kutu/poşet dahil) ALINMAZ — stant paketlemesi listeden gelir.
         uretimMaliyeti: cozulen?.productionCost ?? 0,
@@ -328,7 +345,11 @@ export async function kalemGuncelle(id: string, girdi: z.infer<typeof KalemGunce
   if (kalem.productId && yalnizCustom.some((alan) => girdi[alan] !== undefined)) {
     throw new HazirlikHatasi("Sistemdeki ürünün bu alanı Ürünler sayfasından düzenlenir.");
   }
-  await remotePrisma.hazirlikKalemi.update({ where: { id }, data: { ...girdi, updatedAt: new Date() } });
+  const { beklenen, ...data } = girdi;
+  const { count } = await remotePrisma.hazirlikKalemi.updateMany({
+    where: { id, ...beklenen }, data: { ...data, updatedAt: new Date() },
+  });
+  if (!count) throw new HazirlikHatasi("Adetler başka bir cihazda değişti. Güncel listeyi kontrol et.", 409);
 }
 
 export async function kalemSil(id: string) {

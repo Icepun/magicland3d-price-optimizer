@@ -18,12 +18,15 @@ import {
   AlertTriangle,
   Banknote,
   Boxes,
+  Check,
+  ChevronDown,
   CreditCard,
   ImagePlus,
   Package,
   Pencil,
   Plus,
   Printer,
+  RefreshCw,
   Search,
   Store,
   Trash2,
@@ -35,6 +38,8 @@ import { thumbUrl } from "@/lib/image";
 import { urunListesiGetir } from "@/lib/products-cache";
 import { cn } from "@/lib/utils";
 import { parsePackagingSettings } from "@/core/packaging";
+import { baskiSuresi, hazirlikPlani } from "@/core/hazirlik-plan";
+import { HazirlikPlan } from "./HazirlikPlan";
 import {
   hazirlikKarHesapla,
   hazirlikOzeti,
@@ -75,6 +80,19 @@ function sayiOku(metin: string): number | null {
 
 const etkinFiyat = (k: HazirlikKalemiYaniti) => k.satisFiyati ?? k.urunFiyati ?? 0;
 
+type KalemIslemi = {
+  id: string;
+  alanlar: Partial<HazirlikKalemiYaniti>;
+  beklenen?: Pick<HazirlikKalemiYaniti, "gerekenAdet" | "hazirAdet">;
+};
+
+const kalemiKaydet = ({ id, alanlar, beklenen }: KalemIslemi) =>
+  fetchJson(`/api/planner/hazirlik/kalem/${id}`, {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ ...alanlar, beklenen }),
+  });
+
 // ── Satır içi sayı alanı: yazarken yerel, odaktan çıkınca kaydeder ───────────
 
 function SayiAlani({
@@ -92,12 +110,17 @@ function SayiAlani({
   className?: string;
   title?: string;
 }) {
-  const [metin, setMetin] = useState<string | null>(null);
-  const goster = metin ?? (deger == null ? "" : String(deger).replace(".", ","));
+  const [taslak, setTaslak] = useState<{ metin: string; onceki: number | null } | null>(null);
+  const goster = taslak?.metin ?? (deger == null ? "" : String(deger).replace(".", ","));
   const bitir = () => {
-    if (metin == null) return;
+    if (!taslak) return;
+    const { metin, onceki } = taslak;
+    setTaslak(null);
+    if (onceki !== deger) {
+      toast.error("Bu değer sen yazarken değişti. Güncel değeri kontrol edip yeniden dene.");
+      return;
+    }
     const n = sayiOku(metin);
-    setMetin(null);
     if (metin.trim() !== "" && n == null) {
       toast.error("Geçerli bir sayı gir.");
       return;
@@ -111,11 +134,12 @@ function SayiAlani({
       value={goster}
       placeholder={yerTutucu}
       title={title}
-      onChange={(e) => setMetin(e.target.value)}
+      aria-label={title}
+      onChange={(e) => setTaslak({ metin: e.target.value, onceki: taslak ? taslak.onceki : deger })}
       onBlur={bitir}
       onKeyDown={(e) => {
         if (e.key === "Enter") (e.target as HTMLInputElement).blur();
-        if (e.key === "Escape") setMetin(null);
+        if (e.key === "Escape") setTaslak(null);
       }}
       className={cn(GIRDI, "text-right", className)}
     />
@@ -170,6 +194,8 @@ export function OzelHazirlik() {
   const listelerSorgusu = useQuery({
     queryKey: ["hazirlik-listeleri"],
     queryFn: () => fetchJson<{ listeler: HazirlikListeOzeti[] }>("/api/planner/hazirlik"),
+    refetchOnWindowFocus: "always",
+    refetchOnMount: "always",
   });
   const listeler = useMemo(() => listelerSorgusu.data?.listeler ?? [], [listelerSorgusu.data]);
   const aktifId = listeler.some((l) => l.id === seciliId) ? seciliId : listeler[0]?.id ?? null;
@@ -177,8 +203,10 @@ export function OzelHazirlik() {
   const detayAnahtari = ["hazirlik", aktifId] as const;
   const detaySorgusu = useQuery({
     queryKey: detayAnahtari,
-    queryFn: () => fetchJson<HazirlikDetayi>(`/api/planner/hazirlik/${aktifId}`),
+    queryFn: ({ signal }) => fetchJson<HazirlikDetayi>(`/api/planner/hazirlik/${aktifId}`, { signal }),
     enabled: !!aktifId,
+    refetchOnWindowFocus: "always",
+    refetchOnMount: "always",
   });
   const detay = detaySorgusu.data;
 
@@ -250,20 +278,49 @@ export function OzelHazirlik() {
   });
 
   const kalemGuncelle = useMutation({
-    mutationFn: ({ id, alanlar }: { id: string; alanlar: Partial<HazirlikKalemiYaniti> }) =>
-      fetchJson(`/api/planner/hazirlik/kalem/${id}`, {
-        method: "PATCH",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(alanlar),
-      }),
-    onMutate: ({ id, alanlar }) => {
+    scope: { id: "hazirlik-kalem-" + aktifId },
+    mutationKey: ["hazirlik-kalem", aktifId],
+    mutationFn: kalemiKaydet,
+    onMutate: async ({ id, alanlar }) => {
+      await qc.cancelQueries({ queryKey: detayAnahtari });
+      const onceki = qc.getQueryData<HazirlikDetayi>(detayAnahtari)?.kalemler.find(k => k.id === id);
       qc.setQueryData<HazirlikDetayi>(detayAnahtari, (eski) =>
         eski ? { ...eski, kalemler: eski.kalemler.map((k) => (k.id === id ? { ...k, ...alanlar } : k)) } : eski
       );
+      return { onceki, anahtar: detayAnahtari };
     },
-    onError: (e: Error) => toast.error(e.message),
-    // Custom satırda gram/süre/filament değişince üretim maliyeti sunucuda yeniden çözülür.
-    onSettled: () => void qc.invalidateQueries({ queryKey: ["hazirlik", aktifId] }),
+    onSuccess: (_r, { id, alanlar, beklenen }, ctx) => {
+      if (!ctx || !beklenen || beklenen.hazirAdet >= beklenen.gerekenAdet ||
+          alanlar.hazirAdet == null || alanlar.hazirAdet < beklenen.gerekenAdet) return;
+      const sonrasi = { gerekenAdet: beklenen.gerekenAdet, hazirAdet: alanlar.hazirAdet };
+      toast.success("Ürün tamamlandı", {
+        description: ctx.onceki?.ad,
+        duration: 6500,
+        action: {
+          label: "Geri al",
+          onClick: async () => {
+            try {
+              await kalemiKaydet({ id, alanlar: { hazirAdet: beklenen.hazirAdet }, beklenen: sonrasi });
+            } catch (e) {
+              toast.error(e instanceof Error ? e.message : "Geri alınamadı.");
+            } finally {
+              void qc.invalidateQueries({ queryKey: ctx.anahtar });
+            }
+          },
+        },
+      });
+    },
+    onError: (e: Error, { id }, ctx) => {
+      const onceki = ctx?.onceki;
+      if (onceki) qc.setQueryData<HazirlikDetayi>(ctx.anahtar, eski =>
+        eski && { ...eski, kalemler: eski.kalemler.map(k => k.id === id ? onceki : k) });
+      toast.error(e.message);
+    },
+    onSettled: (_d, _e, _v, ctx) => {
+      if (ctx && qc.isMutating({ mutationKey: ["hazirlik-kalem", ctx.anahtar[1]] }) === 1) {
+        void qc.invalidateQueries({ queryKey: ctx.anahtar });
+      }
+    },
   });
 
   const kalemSil = useMutation({
@@ -298,6 +355,8 @@ export function OzelHazirlik() {
     }));
   }, [detay, paketleme]);
 
+  const karlar = useMemo(() => new Map(satirlar.map(s => [s.kalem.id, s.kar])), [satirlar]);
+  const stok = useMemo(() => hazirlikPlani(detay?.kalemler ?? [], "elle"), [detay?.kalemler]);
   const ozet = useMemo(
     () =>
       hazirlikOzeti(
@@ -319,7 +378,8 @@ export function OzelHazirlik() {
   if (listelerSorgusu.isError) {
     return (
       <div className={cn(KART, "p-6 text-sm text-red-300")}>
-        Hazırlık listeleri okunamadı: {(listelerSorgusu.error as Error).message}
+        Hazırlık listeleri okunamadı. {(listelerSorgusu.error as Error).message}
+        <Button size="sm" variant="outline" className="ml-3" onClick={tazele}>Tekrar dene</Button>
       </div>
     );
   }
@@ -385,6 +445,10 @@ export function OzelHazirlik() {
         >
           <Plus className="mr-1.5 h-4 w-4" /> Yeni liste
         </Button>
+        <Button variant="ghost" size="sm" onClick={tazele} disabled={detaySorgusu.isFetching || kalemGuncelle.isPending}
+          title="Diğer cihazlardaki değişiklikleri getir" aria-label="Listeyi yenile">
+          <RefreshCw className={cn("size-4", detaySorgusu.isFetching && "animate-spin")} />
+        </Button>
         {detay && (
           <Button
             variant="ghost"
@@ -410,7 +474,15 @@ export function OzelHazirlik() {
       ) : (
         <>
           {/* Varsayımlar */}
-          <div className={cn(KART, "flex flex-wrap items-end gap-x-6 gap-y-3 p-4")}>
+          <details className={KART}>
+            <summary className="flex cursor-pointer flex-wrap items-center gap-x-4 gap-y-1 px-4 py-3 text-xs text-muted-foreground marker:hidden">
+              <span className="font-semibold text-foreground">Satış ve paketleme</span>
+              <span>POS %{formatNumber(detay.liste.posOrani, 2)}</span>
+              <span>KDV %{formatNumber(detay.kdvOrani)}</span>
+              <span>{paketleme ? formatCurrency(paketleme.toplam) : "—"} / adet</span>
+              <ChevronDown className="ml-auto size-4" />
+            </summary>
+          <div className="flex flex-wrap items-end gap-x-6 gap-y-3 border-t border-white/[0.06] p-4">
             <div>
               <Label className="text-[11px] text-muted-foreground">POS komisyonu %</Label>
               <SayiAlani
@@ -475,25 +547,29 @@ export function OzelHazirlik() {
             </div>
           </div>
 
+          </details>
           {/* Özet */}
           <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
-            <OzetKutu ikon={<Boxes className="size-4" />} baslik="Stok">
+            <OzetKutu ikon={<Boxes className="size-4" />} baslik="Stant için hazır">
               <div className="text-xl font-semibold tabular-nums">
-                {formatNumber(ozet.hazirAdet)} <span className="text-sm font-normal text-muted-foreground">/ {formatNumber(ozet.gerekenAdet)} hazır</span>
+                {formatNumber(stok.hazir)} <span className="text-sm font-normal text-muted-foreground">/ {formatNumber(stok.hedef)} adet</span>
               </div>
-              <div className={cn("text-xs", ozet.eksikAdet ? "text-amber-400" : "text-emerald-400")}>
-                {ozet.eksikAdet ? `${formatNumber(ozet.eksikAdet)} adet eksik` : "Hepsi hazır"} · {ozet.urunSayisi} ürün
-              </div>
-            </OzetKutu>
-            <OzetKutu ikon={<Printer className="size-4" />} baslik="Basılacak">
-              <div className="text-xl font-semibold tabular-nums">
-                {formatNumber(ozet.basilacakSaat, 1)} <span className="text-sm font-normal text-muted-foreground">saat</span>
+              <div className="my-1.5 h-1.5 overflow-hidden rounded-full bg-white/[0.07]">
+                <div className="h-full rounded-full bg-gradient-to-r from-indigo-400 to-emerald-400" style={{ width: stok.oran * 100 + "%" }} />
               </div>
               <div className="text-xs text-muted-foreground">
-                {formatNumber(ozet.basilacakGram / 1000, 2)} kg filament
-                {ozet.suresiBilinmeyen > 0 && (
-                  <span className="text-amber-400"> · {ozet.suresiBilinmeyen} ürünün gram/süresi yok</span>
-                )}
+                {!stok.hedef ? "Hedef girilmedi" : stok.eksik ? `${formatNumber(stok.eksik)} adet eksik` : "Hedefler tamam"} · {stok.sayilar.hazir} ürün hazır
+              </div>
+            </OzetKutu>
+            <OzetKutu ikon={<Printer className="size-4" />} baslik="Kalan baskı süresi">
+              <div className="text-xl font-semibold tabular-nums">
+                {!stok.hedef ? "—" : stok.sayilar.suresiz && !stok.saat ? "Süre yok" :
+                  (stok.sayilar.suresiz ? "≥ " : "") + baskiSuresi(stok.saat)}
+              </div>
+              <div className="text-xs text-muted-foreground">
+                {formatNumber(stok.gram / 1000, 2)} kg filament
+                {stok.gramsiz > 0 && <span className="text-amber-400"> · {stok.gramsiz} üründe gram eksik</span>}
+                {stok.sayilar.suresiz > 0 && <span className="text-amber-400"> · {stok.sayilar.suresiz} üründe süre eksik</span>}
               </div>
             </OzetKutu>
             <OzetKutu ikon={<Banknote className="size-4" />} baslik="Hepsi nakit satılırsa">
@@ -509,64 +585,23 @@ export function OzelHazirlik() {
             </OzetKutu>
           </div>
 
-          {/* Tablo */}
-          <div className={cn(KART, "overflow-x-auto")}>
-            <table className="w-full min-w-[1100px] text-sm">
-              <thead>
-                <tr className="border-b border-white/[0.06] text-left text-[11px] font-medium text-muted-foreground">
-                  <th className="px-3 py-2.5">Foto</th>
-                  <th className="px-3 py-2.5">Ürün</th>
-                  <th className="px-3 py-2.5 text-right">Üretim<span className="block font-normal opacity-70">₺ / adet</span></th>
-                  <th className="px-3 py-2.5 text-right">Paketleme<span className="block font-normal opacity-70">otomatik</span></th>
-                  <th className="px-3 py-2.5 text-right">Satış fiyatı<span className="block font-normal opacity-70">KDV dahil</span></th>
-                  <th className="px-3 py-2.5 text-right">Nakit kâr<span className="block font-normal opacity-70">faturasız</span></th>
-                  <th className="px-3 py-2.5 text-right">Kart kâr<span className="block font-normal opacity-70">KDV + POS</span></th>
-                  <th className="px-3 py-2.5 text-right">Gereken</th>
-                  <th className="px-3 py-2.5 text-right">Hazır<span className="block font-normal opacity-70">stant için</span></th>
-                  <th className="px-3 py-2.5" />
-                </tr>
-              </thead>
-              <tbody>
-                {satirlar.length === 0 && (
-                  <tr>
-                    <td colSpan={10} className="px-3 py-10 text-center text-muted-foreground">
-                      Listede ürün yok — aşağıdan sistemdeki ürünleri ya da custom ürün ekle.
-                    </td>
-                  </tr>
-                )}
-                {satirlar.map(({ kalem, kar }) => (
-                  <Satir
-                    key={kalem.id}
-                    kalem={kalem}
-                    kar={kar}
-                    paketlemeTutari={paketleme?.toplam ?? 0}
-                    onGuncelle={(alanlar) => kalemGuncelle.mutate({ id: kalem.id, alanlar })}
-                    onDuzenle={() => setDuzenlenen(kalem.id)}
-                    onSil={() => {
-                      if (window.confirm(`"${kalem.ad || "Adsız ürün"}" listeden çıkarılsın mı?`)) kalemSil.mutate(kalem.id);
-                    }}
-                  />
-                ))}
-              </tbody>
-            </table>
-            <div className="flex flex-wrap items-center gap-2 border-t border-white/[0.06] p-3">
-              <Button size="sm" className="rounded-xl" onClick={() => setUrunSeciciAcik(true)}>
-                <Package className="mr-1.5 h-4 w-4" /> Sistemden ürün ekle
-              </Button>
-              <Button
-                size="sm"
-                variant="outline"
-                className="rounded-xl border-white/[0.1] bg-white/[0.03]"
-                onClick={() => kalemEkle.mutate({ custom: { ad: "" } })}
-                disabled={kalemEkle.isPending}
-              >
-                <Plus className="mr-1.5 h-4 w-4" /> Custom ürün ekle
-              </Button>
-              <span className="ml-auto text-[11px] text-muted-foreground">
-                <span className="text-amber-400">*</span> üretim maliyeti eksik · fiyat boşsa ürünün güncel fiyatı kullanılır
-              </span>
-            </div>
-          </div>
+          <HazirlikPlan key={detay.liste.id} listeId={detay.liste.id} kalemler={detay.kalemler}
+            onUrunEkle={() => setUrunSeciciAcik(true)} onCustomEkle={() => kalemEkle.mutate({ custom: { ad: "" } })}
+            ekleniyor={kalemEkle.isPending}>
+            {({ kalem, kalanSaat, oran }) => (
+              <Satir kalem={kalem} kalanSaat={kalanSaat} oran={oran} kar={karlar.get(kalem.id)!}
+                paketlemeTutari={paketleme?.toplam ?? 0}
+                onGuncelle={(alanlar) => kalemGuncelle.mutate({
+                  id: kalem.id, alanlar,
+                  beklenen: alanlar.gerekenAdet != null || alanlar.hazirAdet != null
+                    ? { gerekenAdet: kalem.gerekenAdet, hazirAdet: kalem.hazirAdet } : undefined,
+                })}
+                onDuzenle={() => setDuzenlenen(kalem.id)}
+                onSil={() => {
+                  if (window.confirm(`"${kalem.ad || "Adsız ürün"}" listeden çıkarılsın mı?`)) kalemSil.mutate(kalem.id);
+                }} />
+            )}
+          </HazirlikPlan>
         </>
       )}
 
@@ -600,6 +635,8 @@ export function OzelHazirlik() {
 
 function Satir({
   kalem,
+  kalanSaat,
+  oran,
   kar,
   paketlemeTutari,
   onGuncelle,
@@ -607,6 +644,8 @@ function Satir({
   onSil,
 }: {
   kalem: HazirlikKalemiYaniti;
+  kalanSaat: number | null;
+  oran: number;
   kar: HazirlikKarSonucu;
   paketlemeTutari: number;
   onGuncelle: (alanlar: Partial<HazirlikKalemiYaniti>) => void;
@@ -626,8 +665,8 @@ function Satir({
     .join("\n");
 
   return (
-    <tr className="border-b border-white/[0.04] last:border-0 hover:bg-white/[0.015]">
-      <td className="px-3 py-2">
+    <>
+      <td className="py-2 pl-1 pr-2">
         <button
           type="button"
           onClick={custom ? onDuzenle : undefined}
@@ -639,17 +678,17 @@ function Satir({
           tabIndex={custom ? 0 : -1}
         >
           {foto ? (
-            <img src={foto} alt="" className="size-full object-cover" />
+            <img src={foto} alt="" draggable={false} loading="lazy" className="size-full object-cover" />
           ) : (
             <ImagePlus className="size-5 text-muted-foreground" />
           )}
         </button>
       </td>
       <td className="px-3 py-2">
-        <div className="flex min-w-[200px] items-center gap-2">
+        <div className="flex min-w-[170px] items-center gap-2">
           {custom ? (
             <button type="button" onClick={onDuzenle} className="text-left font-medium hover:underline">
-              {kalem.ad || <span className="text-muted-foreground">Adsız custom ürün</span>}
+              {kalem.ad || <span className="text-muted-foreground">Adsız özel ürün</span>}
             </button>
           ) : (
             <Link href={`/products/${kalem.productId}`} className="font-medium hover:underline line-clamp-2">
@@ -658,13 +697,25 @@ function Satir({
           )}
         </div>
         <div className="mt-0.5 flex flex-wrap gap-x-2 text-[11px] text-muted-foreground">
-          {custom ? <span className="text-[#AEB4FF]">Custom</span> : <span>Online stok: {kalem.urunStok ?? "—"}</span>}
+          {custom ? <span className="text-[#AEB4FF]">Özel ürün</span> : <span>Online stok: {kalem.urunStok ?? "—"}</span>}
           {kalem.urunBulunamadi && (
             <span className="flex items-center gap-1 text-red-400">
               <AlertTriangle className="size-3" /> Ürün sistemde bulunamadı
             </span>
           )}
         </div>
+        {kalem.gerekenAdet > 0 && (
+          <div className="mt-1.5 h-1 w-full max-w-44 overflow-hidden rounded-full bg-white/[0.07]">
+            <div className={cn("h-full rounded-full", eksik ? "bg-indigo-400" : "bg-emerald-400")} style={{width: oran * 100 + "%"}} />
+          </div>
+        )}
+      </td>
+      <td className="whitespace-nowrap px-2 py-2 text-right tabular-nums">
+        <div className={cn("font-medium", !kalem.gerekenAdet ? "text-muted-foreground" :
+          !eksik ? "text-emerald-400" : kalanSaat == null ? "text-amber-400" : "text-[#BBC3FF]")}>
+          {!kalem.gerekenAdet ? "Hedef yok" : !eksik ? "Tamam" : baskiSuresi(kalanSaat)}
+        </div>
+        {!!kalem.saat && <span className="text-[11px] text-muted-foreground">{baskiSuresi(kalem.saat)} / adet</span>}
       </td>
       <td className="px-3 py-2 text-right tabular-nums" title={uretimDokumu}>
         <span className={cn(!kalem.maliyetBiliniyor && "text-amber-400")}>{formatCurrency(kalem.uretimMaliyeti)}</span>
@@ -673,15 +724,15 @@ function Satir({
             <Pencil className="inline size-3.5" />
           </button>
         )}
+        <div className="text-[11px] text-muted-foreground" title="Paketleme / adet">+ {formatCurrency(paketlemeTutari)}</div>
       </td>
-      <td className="px-3 py-2 text-right tabular-nums text-muted-foreground">{formatCurrency(paketlemeTutari)}</td>
       <td className="px-3 py-2">
         <div className="flex justify-end">
           <SayiAlani
             deger={kalem.satisFiyati}
             yerTutucu={kalem.urunFiyati != null ? String(kalem.urunFiyati).replace(".", ",") : "0"}
             onKaydet={(v) => onGuncelle({ satisFiyati: v })}
-            className="w-24"
+            className="w-20"
             title={kalem.urunFiyati != null ? `Boş bırakırsan ürünün fiyatı: ${formatCurrency(kalem.urunFiyati)}` : undefined}
           />
         </div>
@@ -697,15 +748,19 @@ function Satir({
       </td>
       <td className="px-3 py-2">
         <div className="flex justify-end">
-          <SayiAlani deger={kalem.gerekenAdet} tamSayi onKaydet={(v) => onGuncelle({ gerekenAdet: v ?? 0 })} className="w-16" />
+          <SayiAlani deger={kalem.gerekenAdet} tamSayi title={kalem.ad + " gereken adet"} onKaydet={(v) => onGuncelle({ gerekenAdet: v ?? 0 })} className="w-16" />
         </div>
       </td>
       <td className="px-3 py-2">
         <div className="flex flex-col items-end gap-1">
-          <SayiAlani deger={kalem.hazirAdet} tamSayi onKaydet={(v) => onGuncelle({ hazirAdet: v ?? 0 })} className="w-16" />
+          <SayiAlani deger={kalem.hazirAdet} tamSayi title={kalem.ad + " hazır adet"} onKaydet={(v) => onGuncelle({ hazirAdet: v ?? 0 })} className="w-16" />
           {kalem.gerekenAdet > 0 &&
             (eksik > 0 ? (
-              <span className="rounded-full bg-red-500/15 px-1.5 text-[10px] text-red-300">{eksik} eksik</span>
+              <button type="button" title="Kalanların hepsini hazır işaretle" aria-label={kalem.ad + " için kalan " + eksik + " adedi tamamla"} onClick={() => onGuncelle({ hazirAdet: kalem.gerekenAdet })}
+                className="group/bitir inline-flex min-w-16 items-center justify-center gap-0.5 rounded-full bg-amber-500/10 px-1.5 py-0.5 text-[10px] text-amber-300 hover:bg-emerald-500/20 hover:text-emerald-300">
+                <Check className="size-3" /> <span className="group-hover/bitir:hidden">{eksik} eksik</span>
+                <span className="hidden group-hover/bitir:inline">Tamamla</span>
+              </button>
             ) : (
               <span className="rounded-full bg-emerald-500/15 px-1.5 text-[10px] text-emerald-300">tamam</span>
             ))}
@@ -716,7 +771,7 @@ function Satir({
           <Trash2 className="size-4" />
         </button>
       </td>
-    </tr>
+    </>
   );
 }
 

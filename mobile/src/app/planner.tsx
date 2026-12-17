@@ -9,7 +9,7 @@ import { Alert, StyleSheet, View } from "react-native";
 import { basilacakAdet, hedefStok, parseHedefModu, parseKapsamGun, parseTavan, type HedefAyari } from "@/core/planner-target";
 import { toplamFilamentGrami } from "@/core/filament-karisimi";
 import { Pill } from "@/components/kit/Chip";
-import { Count, EmptyState, ErrorState, FadeInView, Glass, IconButton, Screen, ShimmerList, SubHeader, Tint, Txt } from "@/components/kit";
+import { Button, Count, EmptyState, ErrorState, FadeInView, Glass, IconButton, Screen, ShimmerList, SubHeader, Tint, Txt } from "@/components/kit";
 import { getDashboardData } from "@/lib/db/dashboard";
 import { updateSetting } from "@/lib/db/rule-crud";
 import { getSettingsMap } from "@/lib/db/rules";
@@ -112,6 +112,7 @@ export default function PlannerScreen() {
       header={
         <SubHeader
           title="Üretim planı"
+          right={<Button size="sm" variant="secondary" label="Özel hazırlık" icon="storefront" onPress={() => router.push("/ozel-hazirlik")} />}
           subtitle={
             etkinMod === "talep"
               ? `satışa göre · ${kapsamGun} gün kapsam`
