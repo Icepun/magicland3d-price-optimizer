@@ -107,6 +107,103 @@ type Block = {
   id: string; layer: number; z: number; gap: string; body: string; tool: number;
   change: string; extra: number; keepChange: boolean; skip: boolean; cost: number;
 };
+const missingLayer = "Seçili parçaların katman yükseklikleri doğrulanamadı. Normal parça atlamayı kullan.";
+
+// Boş kalan seviyenin yalnızca nesnelere bağlı kamera turunu at. A1'in üçüncü
+// katman nozul kontrolü aynı M624 zarfında olabilir. Onu ve dönüş Z'sini
+// yerinde bırak, boş bir nesne maskesiyle yazıcıya yollama.
+function emptyLevelGap(gap: string, layer: number, z: number, ids: string[], objects: Set<string>) {
+  const camera = /^; object ids of layer (\d+) start: ([\d,]+)\nM624 ([\w+/]+=*)\n([\s\S]*?)^; object ids of this layer(\d+) end: ([\d,]+)\n((?:M106 .*?\n)*)M625\n/gm;
+  const shared = (s: string) => s.split("\n").map(cmd).every(c => !c || /^M106 (?:P\d+ )?S[\d.]+$/.test(c));
+  verify(shared(gap.replace(camera, "")), missingLayer);
+  const result = gap.replace(camera, (_, start, names, bits, body: string, endLayer, endNames, fans) => {
+    const members = names.split(",") as string[];
+    verify(+start === layer && +endLayer === layer && names === endNames &&
+      members.length === objects.size && new Set(members).size === objects.size && members.every(id => objects.has(id)) &&
+      bits === mask(ids, [...objects]), missingLayer);
+    const startCamera = body.indexOf("; SKIPTYPE: timelapse\n");
+    const startGuard = body.indexOf("; SKIPTYPE: head_wrap_detect\n");
+    verify(startCamera >= 0 && startGuard > startCamera && body.includes("; SKIPPABLE_END\n"), missingLayer);
+    const cameraCommands = body.slice(startCamera, startGuard).split("\n").map(cmd).filter(Boolean);
+    verify(cameraCommands[0] === "M622.1 S1" && cameraCommands[1] === "M1002 judge_flag timelapse_record_flag" &&
+      cameraCommands[2] === "M622 J1" && cameraCommands.at(-1) === "M623" &&
+      cameraCommands.slice(3, -1).every(c => /^(?:G92 E0|G1 Z[\d.]+|G1 X-?[\d.]+(?: Y[\d.]+)? F\d+|M400(?: P\d+)?|M1004 S5 P1|M971 S11 C11 O0)$/.test(c)), missingLayer);
+    const before = body.slice(0, startCamera);
+    const guard = body.slice(startGuard);
+    verify(shared(before) && shared(fans) && before.includes("; SKIPPABLE_START\n"), missingLayer);
+    const commands = guard.split("\n").map(cmd).filter(Boolean);
+    const detect = ["M622.1 S1", "M1002 judge_flag g39_3rd_layer_detect_flag", "M622 J1"];
+    const end = ["M622.1 S1", "M1002 judge_flag g39_detection_flag", "M622 J1", "M623", "M623"];
+    // Bazı seviyelerde iki koşulun da gövdesi boştur.
+    if (commands.join("\n") === [...detect, ...end].join("\n")) return before.replace("; SKIPPABLE_START\n", "") + fans;
+    const back = commands.pop() ?? "";
+    const check = ["M400", "G90", "M83", "M204 S5000", "G0 Z2 F4000", "G0 X261 Y250 F20000", "M400 P200", "G39 S1", "G0 Z2 F4000"];
+    verify(layer === 3 && /^G1 Z[\d.]+$/.test(back) && Math.abs(Number(back.slice(4)) - z - 0.4) < 0.002 &&
+      commands.join("\n") === [...detect, ...check, ...end].join("\n"), missingLayer);
+    return before + guard + fans;
+  });
+  verify(!/^(?:M624|M625|; object ids of |; SKIPTYPE: timelapse)/m.test(result), missingLayer);
+  return result;
+}
+
+// Bambu Studio farklı adımlarla dilimlenmiş nesnelerin Z seviyelerini birleştirir.
+// Sadece kalan HER nesne ilk katmandan kendi sonuna kadar aynı kesintisiz
+// adımı izliyorsa ara seviyeleri birleştir. Gerçek boşluklar ve AMS reddedilir.
+function compactLayers(blocks: Block[], last: Block, ids: string[], heights: string[], field: (name: string) => string) {
+  const initial = Number(field("initial_layer_print_height")), pitch = Number(field("layer_height"));
+  const min = Number(field("min_layer_height")), max = Number(field("max_layer_height"));
+  verify(min > 0 && min <= pitch && pitch <= max && Number.isFinite(max) && initial > 0 && initial <= max, missingLayer);
+  const levels = new Map<number, Block[]>();
+  const previous = new Map<string, number>();
+  for (const b of blocks) {
+    if (b.layer > last.layer) break;
+    if (!levels.has(b.layer)) levels.set(b.layer, []);
+    levels.get(b.layer)!.push(b);
+  }
+  let target = 1, prevZ = 0;
+  let pending: Block | undefined;
+  const total = blocks.at(-1)!.layer;
+  const counters = (n: number) => "; layer num/total_layer_count: " + n + "/" + total +
+    "\n; update layer progress\nM73 L" + n + "\nM991 S0 P" + (n - 1) + " ;notify layer change\n";
+  for (const [source, group] of levels) {
+    const first = group[0];
+    const active = group.filter(b => !b.skip);
+    verify(first.z > prevZ, missingLayer);
+    prevZ = first.z;
+    if (source > 1) {
+      const prefix = layerMark.exec(first.gap);
+      verify(prefix?.index === 0 && first.gap.startsWith(counters(source), prefix[0].length), missingLayer);
+      first.gap = first.gap.slice(prefix[0].length + counters(source).length);
+      // Bildirim, boş seviyeden korunan nozul denetiminin önünde kalmalı.
+      pending ??= first;
+    }
+    if (!active.length) {
+      verify(source > 1, missingLayer);
+      const objects = new Set(group.map(b => b.id));
+      for (const b of group) b.gap = emptyLevelGap(b.gap, source, b.z, ids, objects);
+    } else {
+      verify(Math.abs(first.z - (initial + (target - 1) * pitch)) < 0.002, missingLayer);
+      for (const b of active) {
+        const prior = previous.get(b.id) ?? 0;
+        verify(prior === target - 1 || prior === target, missingLayer);
+        previous.set(b.id, target);
+      }
+      if (pending) {
+        pending.gap = "; CHANGE_LAYER\n; Z_HEIGHT: " + first.z + "\n; LAYER_HEIGHT: " + pitch + "\n" +
+          counters(target) + pending.gap;
+        pending = undefined;
+      }
+    }
+    for (const b of group) {
+      b.layer = target;
+      b.gap = b.gap.replace(/^(; object ids of (?:this layer|layer ))\d+/gm, (_, prefix) => prefix + target);
+    }
+    if (active.length) target++;
+  }
+  for (const [id, final] of previous) {
+    verify(Math.abs(Number(heights[ids.indexOf(id)]) - (initial + (final - 1) * pitch)) < 0.002, missingLayer);
+  }
+}
 const distinct = (array: number[]) => [...new Set(array)].sort((a, b) => a - b);
 const time = (s: number) => Math.floor(s / 60) + "m " + s % 60 + "s";
 function duration(s: string) {
@@ -241,7 +338,14 @@ export async function selectBambuGcode(
   let prev = initial, pending = -1;
   const selected = blocks.filter((b) => !b.skip);
   const last = selected.at(-1);
-  verify(last && new Set(selected.map((b) => b.layer)).size === last.layer, "Seçim arada boş bir katman bırakıyor.");
+  verify(last);
+  const originalLastLayer = last.layer;
+  const heights = /^; object max height: (.+)$/m.exec(header)?.[1].split(",") ?? [];
+  verify(heights.length === ids.length);
+  if (new Set(selected.map((b) => b.layer)).size !== last.layer) {
+    verify(changes === 0 && model === "A1", missingLayer);
+    compactLayers(blocks, last, ids, heights, field);
+  }
   const lastIndex = blocks.lastIndexOf(last);
   for (const [i, b] of blocks.entries()) {
     if (b.change && blocks[i - 1]?.tool === prev) pending = i;
@@ -342,8 +446,7 @@ export async function selectBambuGcode(
   const scale = (modelSec - oldCost) / oldMotion;
   const estimatedSec = Math.ceil(setup + fixed + newMotion * scale);
   for (const chunk of chunks) chunk.seconds = chunk.seconds * scale + chunk.fixed;
-  const heights = /^; object max height: (.+)$/m.exec(header)?.[1].split(",") ?? [];
-  verify(heights.length === ids.length && Number.isFinite(estimatedSec));
+  verify(Number.isFinite(estimatedSec));
   header = remap(clean(header), ids, kept)
     .replace(times[0], "; model printing time: " + time(estimatedSec - setup) + "; total estimated time: " + time(estimatedSec))
     .replace(/^; total layer number: .*$/m, "; total layer number: " + last.layer)
@@ -355,7 +458,7 @@ export async function selectBambuGcode(
   const end = last === blocks.at(-1) ? "" : "M1003 S0\nG1 Z" + (last.z + 0.4).toFixed(3) + " F600\n";
   verify(last.z + 0.4 <= limit);
   // Kısaltılan plakanın son kamera bloğu eski, artık boş olan katmana bağlıdır.
-  const finish = last.layer < layer ? tail.replace(/^; object ids of layer [\s\S]*?^; object ids of this layer.*\nM625\n/m, "") : tail;
+  const finish = originalLastLayer < layer ? tail.replace(/^; object ids of layer [\s\S]*?^; object ids of this layer.*\nM625\n/m, "") : tail;
   const result = (header + progress(chunks, estimatedSec, setup) + end + remap(finish, ids, kept))
     .replace(/^(; layer num\/total_layer_count: \d+\/)\d+$/gm, (_, prefix) => prefix + last.layer);
   return { result, before, after, sequence: afterSequence, layerTools, removed, filamentCount,
