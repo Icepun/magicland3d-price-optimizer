@@ -117,7 +117,55 @@ function fixture(e30 = false) {
   ].join("\n"));
 }
 
+// 2.3.6'da boş kuleye son gidiş, parça END satırının dışında kalabiliyor.
+function legacyU1() {
+  return fixture().toString().replace("Orca 2.4.1", "Orca 2.3.6 on 2026-10-03")
+    .replace("\nM106 S0\nPRINT_END", [
+      "", "G1 X112.1 Y74.4 Z1 F30000", "G1 X45.048 Y210.686 Z1 F30000", "G1 Z.6 F30000",
+      "G1 E1.5 F1800", ";HEIGHT:0.2", ";TYPE:Prime tower", ";WIDTH:0.5", ";--------------------",
+      "; CP TOOLCHANGE START", "M220 B", "M220 S100", "; CP TOOLCHANGE UNLOAD", ";WIDTH:1",
+      "G1  X44.548 Y210.086  ", "SET_PRESSURE_ADVANCE ADVANCE=0.0200", ";WIDTH:0.5",
+      "G1  Y209.336  F2400", "G4 S0", "M220 R", "G1 F30000", "G4 S0", "G92 E0",
+      "; CP TOOLCHANGE END", ";------------------", "", "G1 E-1.5 F1800",
+      "M106 S0", "M106 P2 S0", ";TYPE:Custom", "", "PRINT_END",
+    ].join("\n"));
+}
+
 describe("U1 kayıtlı G-code", () => {
+  it("2.3.6 sonundaki boş kule yolunu atar ve fan, basınç, bitiş ile kalan katmanları korur", async () => {
+    const original = legacyU1().replaceAll("\n", "\r\n");
+    const source = Buffer.from(original);
+    const { bytes, after } = await optimizeU1Gcode(source, [first]);
+    expect(after).toEqual({ layers: 2, tools: [0], changes: 0, blocks: 2 });
+    const output = bytes.toString();
+    expect(output).not.toMatch(/X112\.1|Y210\.686|Y209\.336|Z\.6 |M220 |Prime tower|CP TOOLCHANGE/);
+    expect(output).toContain("EXCLUDE_OBJECT_END NAME=" + second +
+      "\nSET_PRESSURE_ADVANCE ADVANCE=0.0200\nM106 S0\nM106 P2 S0\n;TYPE:Custom\n\nPRINT_END\nTIMELAPSE_STOP\nM73 P100 R0");
+    expect(source.toString()).toBe(original);
+  });
+
+  it("2.3.6 seçiminde gerekli iki renk ve gerçek kule değişimleri kalır", async () => {
+    const { bytes, after } = await optimizeU1Gcode(Buffer.from(legacyU1()), [second]);
+    expect(after.tools).toEqual([0, 1]);
+    expect(after.changes).toBe(2);
+    expect(bytes.toString().match(/^M220 R$/gm)).toHaveLength(2);
+    expect(bytes.toString()).not.toContain("X45.048");
+  });
+
+  it("2.3.6 kapanışında ek hareket, ekstrüzyon, bozuk geri çekme ve bilinmeyen sürümü reddeder", async () => {
+    for (const [from, to] of [
+      ["Orca 2.3.6", "Orca 2.3.60"], ["Orca 2.3.6", "Orca 2.3.5"], ["M83", "M82"],
+      ["by layer", "by object"], ["G1 Z.6 F30000", "G1 Z1 F30000"],
+      ["X44.548 Y210.086", "X44.548 Y210.086 E.15"], ["G1  Y209.336", "T1\nG1  Y209.336"],
+      ["G1 E-1.5 F1800\nM106", "G1 E-1 F1800\nM106"], ["M106 P2 S0", "M106 P2 S0\nG91"],
+      ["G1 F30000\nG4 S0", "G1 X2 F30000\nG4 S0"], ["M106 P2 S0", "M106 P2 S0\n G1 X8"],
+    ]) {
+      const bad = legacyU1().replace(from, to);
+      expect(bad).not.toBe(legacyU1());
+      await expect(optimizeU1Gcode(Buffer.from(bad), [first])).rejects.toThrow();
+    }
+  });
+
   it("süreyi ve M73 ilerlemesini seçime göre yeniden hesaplar, soğutmayı da sayar", async () => {
     const source = fixture(true).toString()
       .replace("\nPRINT_START", "\nM73 P0 R35\nPRINT_START")
@@ -223,6 +271,20 @@ describe("önizleme ve baskı akışı (yazıcısız)", () => {
     mock.upload.mockResolvedValue({ yaziciBoyutu: 123 });
   });
   afterEach(() => { vi.restoreAllMocks(); });
+
+  it("2.3.6 için hazırlanan G-code'u ancak onayla ve seçilen kafayla iletir", async () => {
+    const bytes = Buffer.from(legacyU1());
+    mock.source.mockResolvedValue({ ...file, contentMd5: createHash("md5").update(bytes).digest("hex"), sizeBytes: bytes.length });
+    mock.range.mockResolvedValue(bytes);
+    const response = await preview();
+    expect(response.status).toBe(200);
+    expect(mock.upload).not.toHaveBeenCalled();
+    const { token } = await response.json();
+    expect(await (await send(token)).text()).toContain('"stage":"done"');
+    expect(mock.upload).toHaveBeenCalledTimes(1);
+    expect(mock.upload.mock.calls[0][2].toString()).not.toContain("Y210.686");
+    expect(mock.upload.mock.calls[0][4].headMapping).toEqual([2]);
+  });
 
   it("tek bir kayıtlı G-code okur, sadece onaylanan kopyayı bir kez gönderir", async () => {
     const response = await preview();

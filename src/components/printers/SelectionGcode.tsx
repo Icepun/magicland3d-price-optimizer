@@ -45,10 +45,10 @@ function coolingDuration(ms: number) {
 }
 
 export function SelectionGcode({
-  fileId, printerId, skip, preview, printing, onPreview, bambu,
+  fileId, printerId, skip, preview, printing, onPreview, onUseNormal, bambu,
 }: {
   fileId: string; printerId: string; skip: string[]; preview: GcodePreview | null;
-  printing: boolean; onPreview: (preview: GcodePreview | null) => void; bambu: boolean;
+  printing: boolean; onPreview: (preview: GcodePreview | null) => void; onUseNormal: () => void; bambu: boolean;
 }) {
   const [attempt, setAttempt] = useState(0);
   const [error, setError] = useState("");
@@ -89,9 +89,13 @@ export function SelectionGcode({
     <div className="space-y-1 rounded-lg border bg-muted/20 p-2.5 text-[11px]" aria-live="polite">
       {error ? <>
         <p className="text-destructive" role="alert">{error} Baskı başlatılmadı.</p>
-        <Button type="button" size="sm" variant="outline" className="h-7 text-xs"
-          onClick={() => { setError(""); setAttempt((n) => n + 1); }}>Tekrar hazırla</Button>
-        <p>Normal parça atlamayı kullanmak için optimizasyonu kapatabilirsin. Bu durumda boş hareketler sürebilir.</p>
+        <p>Normal atlamada seçimin korunur. Boş hareketler ve renk değişimleri sürebilir.</p>
+        <div className="flex flex-wrap gap-1.5">
+          <Button type="button" size="sm" variant="outline" className="h-7 text-xs"
+            disabled={printing} onClick={onUseNormal}>Normal parça atlamaya geç</Button>
+          <Button type="button" size="sm" variant="ghost" className="h-7 text-xs"
+            disabled={printing} onClick={() => { setError(""); setAttempt((n) => n + 1); }}>Tekrar hazırla</Button>
+        </div>
       </> : preview ? <>
         <p>Seçilen parçalar için G-code hazır. Kütüphanedeki dosya korundu.</p>
         {preview.before.changes > preview.after.changes && (

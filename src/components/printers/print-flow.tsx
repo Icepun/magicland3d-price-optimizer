@@ -322,6 +322,10 @@ function SlotForm({
   const [atlanacakParcalar, setAtlanacakParcalar] = useState<string[]>([]);
   const [optimize, setOptimize] = useState(false);
   const [prepared, setPrepared] = useState<{ key: string; preview: GcodePreview } | null>(null);
+  const changeOptimization = (enabled: boolean) => {
+    setPrepared(null);
+    setOptimize(enabled);
+  };
   const selectionKey = JSON.stringify([model.fileId, printerId, atlanacakParcalar]);
   const acceptPreview = useCallback((p: GcodePreview | null) => {
     setPrepared(p ? { key: selectionKey, preview: p } : null);
@@ -612,14 +616,14 @@ function SlotForm({
                 {canOptimize && atlanacakParcalar.length > 0 && (
                   <label className="flex items-center gap-2 py-1 text-xs font-medium cursor-pointer">
                     <input type="checkbox" checked={optimize} disabled={printing}
-                      onChange={(e) => { setPrepared(null); setOptimize(e.target.checked); }} />
+                      onChange={(e) => changeOptimization(e.target.checked)} />
                     Kayıtlı G-code’da gereksiz hareketleri azalt{isBambu && " (deneysel)"}
                   </label>
                 )}
                 {optimize && canOptimize && (
                   <SelectionGcode key={selectionKey} fileId={model.fileId} printerId={printerId} bambu={isBambu}
                     skip={atlanacakParcalar} printing={printing}
-                    preview={preview} onPreview={acceptPreview} />
+                    preview={preview} onPreview={acceptPreview} onUseNormal={() => changeOptimization(false)} />
                 )}
                 {atlanacakParcalar.length > 0 && !optimize && (
                   <p className="text-[11px] text-muted-foreground">
@@ -718,7 +722,8 @@ function SlotForm({
             secilenler={atlanacakParcalar}
             toolColors={fileColors.map((c) => c.hex)}
             onKaydet={(liste) => {
-              setOptimize(canOptimize && liste.length > 0 && (!isBambu || optimize));
+              // Normal atlamaya geçen kullanıcı seçimi düzenlediğinde aynı hataya geri dönmesin.
+              setOptimize(canOptimize && liste.length > 0 && (atlanacakParcalar.length ? optimize : !isBambu));
               if (JSON.stringify(liste) !== JSON.stringify(atlanacakParcalar)) {
                 setPrepared(null);
                 setAtlanacakParcalar(liste);
@@ -733,7 +738,7 @@ function SlotForm({
           <Button variant="ghost" onClick={onBack} disabled={printing}>Geri</Button>
           <Button disabled={blocked} onClick={start}>
             {printing ? <><Loader2 className="h-4 w-4 mr-1.5 animate-spin" />Gönderiliyor…</> :
-              <><Play className="h-4 w-4 mr-1.5" />{optimize ? "Seçilenleri bas" : `Bas (${printColors.length} renk)`}</>}
+              <><Play className="h-4 w-4 mr-1.5" />{atlanacakParcalar.length ? "Seçilenleri bas" : `Bas (${printColors.length} renk)`}</>}
           </Button>
         </DialogFooter>
       </DialogContent>
