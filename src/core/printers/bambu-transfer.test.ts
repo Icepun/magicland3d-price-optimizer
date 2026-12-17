@@ -240,3 +240,43 @@ it("aktarım sırasında başka baskı başlarsa ikinci komut çıkmaz", async (
   await expect(send()).rejects.toThrow(/boşta/);
   expect(starts).toHaveLength(0);
 });
+
+it("SIZE sırasında MQTT koparsa yeni durum raporunu bekler, tekrar yüklemeden bir kez başlatır", async () => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+  onSize = () => mqtt.emit("close");
+  const bekle = vi.fn();
+  const is = bambuUploadAndPrint(host, code, serial, file, "Delorean.3mf", { onReconnect: bekle });
+  await vi.advanceTimersByTimeAsync(5500);
+  expect(bekle).toHaveBeenCalledOnce();
+  mqtt.emit("connect");
+  mqtt.emit("message", "report", Buffer.from('{"print":{"nozzle_temper":24}}'));
+  await vi.advanceTimersByTimeAsync(1200);
+  expect(starts).toEqual([]);
+  report("IDLE");
+  await vi.advanceTimersByTimeAsync(200);
+  await is;
+  expect(commands.filter(c => c === "STOR")).toHaveLength(1);
+  expect(starts).toEqual(["project_file"]);
+});
+
+it.each(["sessiz", "meşgul", "uyku", "ayar değişti", "iptal"])(
+  "kopuş sonrası %s ise gecikmeli baskı başlatmaz", async neden => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+    const controller = new AbortController();
+    onSize = () => mqtt.emit("offline");
+    const sonuc = bambuUploadAndPrint(host, code, serial, file, "Delorean.3mf", { signal: controller.signal });
+    const hata = expect(sonuc).rejects.toThrow(/komut gönderilmedi|baskı komutu gönderilmedi/i);
+    await vi.advanceTimersByTimeAsync(5100);
+    if (neden === "uyku") vi.stubGlobal("__MLHUB_POWER_GEN__", 2);
+    if (neden === "ayar değişti") dropBambuConns(host, serial);
+    if (neden === "iptal") controller.abort();
+    mqtt.emit("connect");
+    if (neden !== "sessiz") report(neden === "meşgul" ? "RUNNING" : "IDLE");
+    await vi.advanceTimersByTimeAsync(16000);
+    await hata;
+    report("IDLE");
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(starts).toEqual([]);
+    expect(commands.filter(c => c === "STOR")).toHaveLength(1);
+  },
+);

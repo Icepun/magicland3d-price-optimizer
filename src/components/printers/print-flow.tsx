@@ -72,7 +72,7 @@ export function parcaBilgisi(m: PrintableModel): ParcaBilgisi {
 }
 export type { PrinterSlot } from "@/core/printers/slot-assignment";
 export type PrintProg = {
-  stage: "download" | "status" | "settle" | "pack" | "upload" | "start" | "confirm" | "parts" | "done";
+  stage: "download" | "status" | "settle" | "pack" | "upload" | "reconnect" | "start" | "confirm" | "parts" | "done";
   pct: number | null;
   /** Bu aşamanın tahmini kalan süresi (sn). Hesaplanamıyorsa null — o zaman hiç gösterilmez. */
   kalanSn?: number | null;
@@ -200,7 +200,7 @@ export async function runPrintStream(
           const kalan = typeof ev.kalanSn === "number" ? Math.max(0, ev.kalanSn) : null;
           onProgress({ stage: "settle", pct: kalan != null ? Math.round(((60 - Math.min(60, kalan)) / 60) * 100) : null, kalanSn: kalan, yeniden: null });
         }
-        else if (ev.stage === "status" || ev.stage === "start" || ev.stage === "confirm" || ev.stage === "parts") ilerle(ev.stage, null);
+        else if (ev.stage === "status" || ev.stage === "reconnect" || ev.stage === "start" || ev.stage === "confirm" || ev.stage === "parts") ilerle(ev.stage, null);
         else if (ev.stage === "download") ilerle("download", ev.pct ?? null); // R2 → sunucu (gerçek %)
         else if (ev.stage === "pack") ilerle("pack", ev.pct ?? null); // U1: gönderim öncesi sıkıştırma
         else ilerle("upload", ev.pct ?? null);
@@ -230,6 +230,7 @@ export function PrintProgress({ p }: { p: PrintProg }) {
   const label =
     p.stage === "download" ? "Buluttan indiriliyor…"
       : p.stage === "status" ? "Yazıcı kontrol ediliyor…"
+      : p.stage === "reconnect" ? "Dosya hazır. Yazıcıdan güncel durum bekleniyor…"
       : p.stage === "settle" ? "Yazıcı önceki baskıyı bitiriyor…"
         : p.stage === "pack" ? "Dosya sıkıştırılıyor…"
           : p.stage === "start" ? "Baskı komutu gönderiliyor…"

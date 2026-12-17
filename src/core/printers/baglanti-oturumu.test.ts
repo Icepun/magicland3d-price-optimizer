@@ -12,7 +12,7 @@ import {
 const h = vi.hoisted(() => ({
   liste: vi.fn(), tek: vi.fn(), kaydet: vi.fn(), port: 7125, durum: vi.fn(),
   ws: [] as Array<EventEmitter & { close: ReturnType<typeof vi.fn> }>,
-  mqtt: [] as Array<EventEmitter & { end: ReturnType<typeof vi.fn> }>,
+  mqtt: [] as Array<EventEmitter & { end: ReturnType<typeof vi.fn>; publish: ReturnType<typeof vi.fn> }>,
 }));
 vi.mock("@/lib/prisma", () => {
   const db = { printerConfig: { findMany: h.liste, findUnique: h.tek, update: h.kaydet } };
@@ -69,6 +69,34 @@ afterEach(() => {
   wsHepsiniKapat();
   dropBambuConns(a1.host, a1.serial);
   vi.useRealTimers();
+});
+
+it("Bambu tekrar durum bildirdiğinde çevrimdışı önbelleğinin süresini beklemez", async () => {
+  await baglan();
+  const okuA1 = () => getBambuStatusCached(a1.host, a1.accessCode, a1.serial);
+  const c = h.mqtt[0];
+  c.emit("close");
+  await vi.advanceTimersByTimeAsync(30_000);
+  expect((await okuA1()).online).toBe(false);
+  c.emit("connect");
+  c.emit("message", "t", Buffer.from('{"print":{"gcode_state":"RUNNING"}}'));
+  expect(await okuA1()).toMatchObject({ online: true, gcodeState: "RUNNING" });
+  expect(h.mqtt).toHaveLength(1);
+});
+
+it("Bambu yalnız sıcaklık bildirirse tam durum ister ve geldiği anda kartı yeniler", async () => {
+  await baglan();
+  const c = h.mqtt[0];
+  c.emit("close");
+  c.emit("connect");
+  c.emit("message", "t", Buffer.from('{"print":{"nozzle_temper":25}}'));
+  await vi.advanceTimersByTimeAsync(6100);
+  const okuA1 = () => getBambuStatusCached(a1.host, a1.accessCode, a1.serial);
+  expect((await okuA1()).gcodeState).toBeNull();
+  expect(c.publish).toHaveBeenCalledTimes(3);
+  c.emit("message", "t", Buffer.from('{"print":{"gcode_state":"IDLE"}}'));
+  expect((await okuA1()).gcodeState).toBe("IDLE");
+  expect(h.mqtt).toHaveLength(1);
 });
 
 it("U1 çalışan porta geçince eski portun yeniden bağlanma denemeleri durur", async () => {

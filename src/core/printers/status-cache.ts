@@ -28,7 +28,7 @@ import { wsBaslat, wsDurumAl, wsSonDurumMs, wsKapat } from "./moonraker-ws";
 import { mergeMoonrakerExtras } from "./extras-merge";
 import { fileMatchKey, deepFileMatchKey } from "./file-match";
 import { familyMemberIds } from "./printer-family";
-import { getBambuStatus, getBambuAmsSlots, dropBambuConns, kullanilmayanBambulariKapat, type BambuStatus, type BambuSlot } from "./bambu";
+import { bambuDurumGeldi, getBambuStatus, getBambuAmsSlots, dropBambuConns, kullanilmayanBambulariKapat, type BambuStatus, type BambuSlot } from "./bambu";
 /**
   * ⚠️ ARKA PLAN ŞERİDİ — bilerek `remotePrisma`.
   *
@@ -308,7 +308,13 @@ export function panelDurumuGuncel(c: PanelCihaz, value: unknown): boolean {
 
 export function getBambuStatusCached(host: string, accessCode: string, serial: string): Promise<BambuStatus> {
   oturumuKontrolEt();
-  return withCache(bambuKey(host, serial), () => getBambuStatus(host, accessCode, serial), (v) => !v.online);
+  const key = bambuKey(host, serial);
+  const e = statusCache.get(key) as Entry<BambuStatus> | undefined;
+  // MQTT geri geldiğinde çevrimdışı yoklamanın 20 saniyelik süresini bekleme.
+  if (e && (e.offline || e.suspect || !e.value.gcodeState) && bambuDurumGeldi(host, accessCode, serial)) {
+    e.zorla = true;
+  }
+  return withCache(key, () => getBambuStatus(host, accessCode, serial), (v) => !v.online);
 }
 
 /**

@@ -143,6 +143,8 @@ interface Conn {
   yenidenBaglanti?: { jobKey: string; takip: AtlamaDurumu; katman: number };
   print: Record<string, any>;
   connected: boolean;
+  retired?: boolean;
+  stateAt?: number; // Sıcaklık farkı, tek başına yeni bir boşta raporu sayılmaz.
   lastError: string | null;
   hasData: boolean; // ilk "report" geldi mi (Object.keys taraması yerine ucuz bayrak)
   lastMessageAt: number; // son report zamanı — veri-bayatlığı bekçisi (çok-istemci açlığı) için
@@ -168,6 +170,7 @@ const connKey = (host: string, serial: string, accessCode: string) => `${host}|$
 function baglantiyiKapat(k: string, c: Conn): void {
   if (conns.get(k) !== c) return;
   conns.delete(k);
+  c.retired = true;
   c.connected = false;
   try { c.client.end(true); } catch { /* zaten kapalı */ }
 }
@@ -222,7 +225,9 @@ function ensureConn(host: string, accessCode: string, serial: string): Conn {
     password: accessCode,
     rejectUnauthorized: false,
     reconnectPeriod: 5000,
-    connectTimeout: 8000,
+    // Bu süre TCP, TLS ve MQTT onayının tamamını kapsar. Kayıplı ağda
+    // TCP'nin ancak 7. saniyede kurulabildiği bağlantıyı hemen kesme.
+    connectTimeout: 15_000,
     keepalive: 30,
     clientId: `mg3d_${Math.random().toString(16).slice(2, 10)}`,
     // Bağlantı yokken publish KUYRUĞA ALINMAZ (hayalet-komut koruması): varsayılan true,
@@ -294,6 +299,7 @@ function ensureConn(host: string, accessCode: string, serial: string): Conn {
         }
         const eski = conn.jobKey;
         baskiRaporuBirlestir(conn, msg.print, serial);
+        if (typeof msg.print.gcode_state === "string") conn.stateAt = Date.now();
         if (eski !== conn.jobKey) {
           const k = atlamaAnahtari(host, serial);
           atlamaDurumlari.delete(k);
@@ -331,6 +337,13 @@ function ensureConn(host: string, accessCode: string, serial: string): Conn {
   return conn;
 }
 
+/** Açık oturumu gözlemler. Bağlantı açmaz, yazıcıya istek göndermez. */
+export function bambuDurumGeldi(host: string, accessCode: string, serial: string): boolean {
+  const c = conns.get(connKey(host, serial, accessCode));
+  return !!c && c.nesil === gucNesli() && c.connected && c.client.connected !== false &&
+    !!c.print.gcode_state && Date.now() - c.lastMessageAt <= BAMBU_FRESH_MS;
+}
+
 export async function getBambuStatus(host: string, accessCode: string, serial: string): Promise<BambuStatus> {
   const conn = ensureConn(host, accessCode, serial);
   const key = connKey(host, serial, accessCode);
@@ -342,7 +355,9 @@ export async function getBambuStatus(host: string, accessCode: string, serial: s
   // İlk bağlantıda ilk "report" gelene kadar kısa bekle (en fazla ~2.2sn).
   // Bağlantı hatası (yanlış kod / kapalı yazıcı) gelirse beklemeyi ERKEN kes —
   // çevrimdışı yazıcı her sorguda 2.2sn yakmasın.
-  if (!conn.hasData) {
+  // Yeniden bağlanınca ilk veri yalnızca sıcaklık olabilir. Durum gelene
+  // kadar tam rapor istemeyi sürdür, aksi halde kart "Bekleniyor"da kalır.
+  if (!conn.hasData || !conn.print.gcode_state) {
     // ⚠️ KURTARMA (kök neden düzeltmesi): pushall QoS 0 ile "ateşle-unut" gönderiliyor ve
     // ESKİDEN yalnız bağlantı anında BİR KEZ atılıyordu. O tek paket kaybolursa (kablosuz,
     // yazıcı meşgul, firmware'in "son istemci kazanır" davranışı) yazıcı kendiliğinden rapor
@@ -352,21 +367,12 @@ export async function getBambuStatus(host: string, accessCode: string, serial: s
     // ("bazen düzeliyor bazen düzelmiyor" şikâyetinin birebir sebebi).
     // Çözüm: bağlıyken ve hâlâ veri yokken pushall'ı TEKRARLA (≥4sn arayla — A1 sık pushall
     // sevmez; panel 5sn'de bir yokladığı için pratikte her yoklamada bir deneme olur).
-    if (conn.connected && Date.now() - conn.lastPushallAt > 4_000) {
-      conn.lastPushallAt = Date.now();
-      try {
-        conn.client.publish(
-          `device/${serial}/request`,
-          JSON.stringify({ pushing: { sequence_id: "0", command: "pushall", version: 1, push_target: 1 } }),
-          { qos: 0 } // QoS 0 KALSIN: QoS 1'in yeniden teslimi v0.19.96'daki hayalet-baskıya yol açmıştı
-        );
-      } catch { /* yayın başarısızsa sonraki yoklama tekrar dener */ }
-    }
+    if (conn.connected && Date.now() - conn.lastPushallAt > 4_000) publishPushall(conn, serial);
     // İKİNCİ PERDE: bağlıyız, defalarca pushall istedik ama 45sn'dir HİÇ rapor yok → büyük
     // olasılıkla Bambu Studio/Handy bağlandı ve firmware "son istemci kazanır" ile bizi susturdu
     // (BambuStudio#2404). Çare, hasData=true dalında zaten kullanılan yöntem: bağlantıyı düşür,
     // sonraki sorgu taze kurar → YENİDEN son istemci biz oluruz ve veri geri gelir.
-    if (conn.connected && conn.connectedAt > 0 && Date.now() - conn.connectedAt > 45_000) {
+    if (conn.connected && !conn.hasData && conn.connectedAt > 0 && Date.now() - conn.connectedAt > 45_000) {
       return sessizBaglantiyiKapat();
     }
     const deadline = Date.now() + 2200;
@@ -701,6 +707,7 @@ function raporuYenile(conn: Conn, host: string, serial: string) {
   conn.print = {};
   conn.hasData = false;
   conn.lastMessageAt = 0;
+  conn.stateAt = undefined;
 }
 
 /** MQTT yalnız değişen alanları gönderir. İlk kez gelen başlangıç zamanı işi
@@ -1933,6 +1940,7 @@ export async function bambuUploadAndPrint(
   fileBuf: Buffer,
   originalName: string,
   opts: {
+    signal?: AbortSignal; onReconnect?: () => void;
     trace?: PrintTrace; amsMapping?: number[]; useAms?: boolean; plateParam?: string;
     /** Sunucuda aynı tampon için hesaplandıysa tekrar bütün dosyayı tarama. */
     md5?: string;
@@ -1990,8 +1998,8 @@ export async function bambuUploadAndPrint(
     komutNesliniDogrula(nesil);
   }
   const conn = ensureConn(host, accessCode, serial);
-  const payload = buildBambuStartPayload(remoteName, stem, isGcode, fileMd5, opts, amsYuvalariCoz(conn.print));
-  const onceki = await publishBambuStart(conn, serial, payload, opts.trace);
+  const onceki = await publishBambuStart(conn, serial, () =>
+    buildBambuStartPayload(remoteName, stem, isGcode, fileMd5, opts, amsYuvalariCoz(conn.print)), opts);
 
   return { matchName: stem, onceki };
 }
@@ -2037,21 +2045,38 @@ export function buildBambuStartPayload(
  *  seviyesinde YENİDEN İLETİM YOK; teslim doğrulaması print route'un durum-izleme döngüsünde.
  *  FTP upload dakikalar sürebildiği için yayınlamadan önce bağlantı + meşguliyet YENİDEN kontrol edilir.
  *  Döner: komuttan HEMEN önceki durum — doğrulama bayat FAILED'ı red sanmasın (bkz. bambu-baslatma.ts). */
-async function publishBambuStart(conn: Conn, serial: string, payload: Record<string, unknown>, trace?: PrintTrace): Promise<BaslatmaOncesi> {
-  trace?.enter("baslatma");
-  const bagli = () => conn.nesil === gucNesli() && conn.connected && conn.client.connected !== false;
-  const taze = () => conn.hasData && !!conn.print.gcode_state && Date.now() - conn.lastMessageAt <= BAMBU_FRESH_MS;
-  if (bagli() && !taze()) {
-    publishPushall(conn, serial);
-    const son = Date.now() + 3000;
-    while (bagli() && !taze() && Date.now() < son) await new Promise(r => setTimeout(r, 100));
-  }
-  if (!bagli() || !taze()) {
-    throw new Error("Yazıcının güncel durumu alınamadı. Baskı komutu gönderilmedi.");
+async function publishBambuStart(
+  conn: Conn, serial: string, makePayload: () => Record<string, unknown>,
+  opts: { trace?: PrintTrace; signal?: AbortSignal; onReconnect?: () => void },
+): Promise<BaslatmaOncesi> {
+  opts.trace?.enter("baslatma");
+  // FTPS açıkken MQTT kopabilir. Sadece mevcut istemcinin toparlanmasını bekle.
+  // Bu döngüde dosya veya baskı komutu gönderilmez. MQTT kuyruğuna iş eklenmez.
+  const baslangic = Date.now();
+  // Bağlı ama eski bir rapor için önceki 3 sn sınırı geçerli. Yalnız
+  // bağlantı veya ilk durum eksikse yeniden bağlanma süresini tanı.
+  let son = baslangic + 3000;
+  let bekliyor = false;
+  for (;;) {
+    komutNesliniDogrula(conn.nesil);
+    if (opts.signal?.aborted) throw new Error("İstek kapatıldı. Baskı komutu gönderilmedi.");
+    const now = Date.now();
+    if (conn.retired || now >= son) {
+      throw new Error("Yazıcının güncel durumu alınamadı. Baskı komutu gönderilmedi.");
+    }
+    const bagli = conn.connected && conn.client.connected !== false;
+    if (!bagli || !conn.print.gcode_state) son = baslangic + 15_000;
+    if (bagli && conn.hasData && conn.print.gcode_state && now - conn.lastMessageAt <= BAMBU_FRESH_MS &&
+        (!bekliyor || (conn.stateAt ?? 0) >= baslangic)) break;
+    if (!bekliyor) opts.onReconnect?.();
+    bekliyor = true;
+    if (bagli && now - conn.lastPushallAt >= 4_000) publishPushall(conn, serial);
+    await new Promise(r => setTimeout(r, 100));
   }
   if (!["IDLE", "FINISH", "FAILED"].includes(String(conn.print.gcode_state).toUpperCase())) {
     throw new Error("Yazıcının boşta olduğu doğrulanamadı. Baskı komutu gönderilmedi.");
   }
+  const payload = makePayload();
   const onceki: BaslatmaOncesi = {
     gcodeState: typeof conn.print.gcode_state === "string" ? conn.print.gcode_state : null,
     printError: typeof conn.print.print_error === "number" ? conn.print.print_error : null,
@@ -2084,7 +2109,7 @@ export async function bambuStartExisting(
   accessCode: string,
   serial: string,
   uploadName: string,
-  opts: { trace?: PrintTrace; md5: string; amsMapping?: number[]; useAms?: boolean; plateParam?: string; prefs?: { timelapse?: boolean; bedLeveling?: boolean; flowCali?: boolean } }
+  opts: { trace?: PrintTrace; signal?: AbortSignal; onReconnect?: () => void; md5: string; amsMapping?: number[]; useAms?: boolean; plateParam?: string; prefs?: { timelapse?: boolean; bedLeveling?: boolean; flowCali?: boolean } }
 ): Promise<{ matchName: string; onceki: BaslatmaOncesi }> {
   const pre = await getBambuStatus(host, accessCode, serial);
   if (!pre.online) throw new Error("Yazıcıya bağlanılamadı (MQTT). IP ve access code'u kontrol edin.");
@@ -2095,8 +2120,8 @@ export async function bambuStartExisting(
   const isGcode = /\.(gcode|gco|g)$/i.test(uploadName) && !/\.3mf$/i.test(uploadName);
   const { remote, stem } = safeRemoteName(uploadName);
   const conn = ensureConn(host, accessCode, serial);
-  const payload = buildBambuStartPayload(remote, stem, isGcode, opts.md5, opts, amsYuvalariCoz(conn.print));
-  const onceki = await publishBambuStart(conn, serial, payload, opts.trace);
+  const onceki = await publishBambuStart(conn, serial, () =>
+    buildBambuStartPayload(remote, stem, isGcode, opts.md5, opts, amsYuvalariCoz(conn.print)), opts);
   return { matchName: stem, onceki };
 }
 

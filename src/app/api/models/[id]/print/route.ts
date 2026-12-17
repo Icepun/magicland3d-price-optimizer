@@ -182,6 +182,7 @@ export async function POST(req: NextRequest, { params }: { params: Promise<{ id:
           let moonrakerFilename: string | undefined;
           // Bambu: baskı komutundan hemen önceki durum (durdurulmuş baskının bayat FAILED'ı red sayılmasın).
           let bambuOnceki: BaslatmaOncesi = { gcodeState: null, printError: null };
+          const bambuBaglantisi = { signal: req.signal, onReconnect: () => send({ stage: "reconnect" }) };
           send({ stage: "status" });
 
           // AMS TAKILI MI? Takılı değilken `use_ams: true` giden baskı hiç başlamıyordu (A2L,
@@ -233,6 +234,7 @@ export async function POST(req: NextRequest, { params }: { params: Promise<{ id:
                   trace.enter("baslatma");
                   send({ stage: "upload", pct: 100, cached: true });
                   const r = await bambuStartExisting(printer.host, printer.accessCode!, printer.serial!, upName, {
+                    ...bambuBaglantisi,
                     md5: mf.contentMd5, amsMapping: mapping, useAms: karar.useAms, plateParam: plate.plateParam ?? undefined, prefs, trace,
                   });
                   matchFilename = r.matchName;
@@ -282,6 +284,7 @@ export async function POST(req: NextRequest, { params }: { params: Promise<{ id:
             const name = buildSignedUploadName(matchFilename.replace(/\.gcode$/i, "") + "-secim.3mf", prepared.md5);
             send({ stage: "upload", pct: 0 });
             const upload = await bambuUploadAndPrint(printer.host, printer.accessCode!, printer.serial!, prepared.bytes, name, {
+              ...bambuBaglantisi,
               useAms: karar.useAms, amsMapping: mapping, plateParam: plate.plateParam, prefs, trace,
               md5, onRetry: bambuTekrar,
               beforeStart: async stem => {
@@ -419,6 +422,7 @@ export async function POST(req: NextRequest, { params }: { params: Promise<{ id:
                 send({ stage: "upload", pct: 0 });
               }
               const r = await bambuUploadAndPrint(printer.host, printer.accessCode!, printer.serial!, gidecek, upName, {
+                ...bambuBaglantisi,
                 amsMapping: bambuMapping, useAms: useAmsEtkin, plateParam: plate.plateParam ?? undefined, prefs, trace,
                 // Atlanan parçalar dosyayı değiştirmişse gönderilecek baytlar ayrıca doğrulanır.
                 md5: gidecek === buf ? fileMd5 : undefined, onRetry: bambuTekrar,
