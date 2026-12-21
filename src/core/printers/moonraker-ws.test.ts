@@ -24,11 +24,13 @@ vi.mock("ws", () => ({
   },
 }));
 
-afterEach(() => {
+afterEach(async () => {
   vi.unstubAllGlobals();
   wsHepsiniKapat();
-  soketler.length = 0;
   vi.useRealTimers();
+  // Süren `import("ws")` bitmeden sonraki test başlarsa Vitest ona sahte yerine gerçek sınıfı verir.
+  await vi.dynamicImportSettled();
+  soketler.length = 0;
 });
 
 describe("abonelik kapsamı", () => {
