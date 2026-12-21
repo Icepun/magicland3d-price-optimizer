@@ -17,6 +17,11 @@ name: Mobile TestFlight
 # hakkı harcar. Atlanan haftalık kontrol ~1 dakika; derleme yoksa hiçbir şey yapmaz.
 on:
   workflow_dispatch:
+    inputs:
+      sadece_kontrol:
+        description: Yalnız derlemenin yaşına bak, derleme ALMA (haftalık kontrolü denemek için)
+        type: boolean
+        default: false
   schedule:
     - cron: "0 6 * * 1" # her pazartesi 06:00 UTC (09:00 TR)
 
@@ -28,10 +33,10 @@ permissions:
   contents: read
 
 jobs:
-  # Yalnız zamanlanmış çalışmada: son başarılı mağaza derlemesi 60 günden eski mi?
+  # Zamanlanmış çalışmada (ya da elle "sadece_kontrol" ile): son mağaza derlemesi 60 günden eski mi?
   freshness:
     name: Check TestFlight build age
-    if: github.event_name == 'schedule'
+    if: github.event_name == 'schedule' || inputs.sadece_kontrol
     runs-on: ubuntu-latest
     timeout-minutes: 10
     outputs:
@@ -43,11 +48,23 @@ jobs:
       - name: Check out repository
         uses: actions/checkout@v5
 
+      - name: Set up Node.js
+        uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: mobile/package-lock.json
+
       - name: Set up Expo and EAS
         uses: expo/expo-github-action@v8
         with:
           eas-version: latest
           token: ${{ secrets.EXPO_TOKEN }}
+
+      # ŞART: eas app.json'ı okurken eklentileri (expo-router) node_modules'tan çözer. Bu adım yokken
+      # kontrol kurulduğundan beri her hafta düştü (7, 15, 21 Ara 2026) ve yenileme hiç çalışmadı.
+      - name: Install dependencies
+        run: npm ci
 
       - name: Measure latest build age
         id: age
@@ -66,9 +83,11 @@ jobs:
   build-and-submit:
     name: Build iOS and submit to TestFlight
     needs: [freshness]
-    # Elle her zaman; zamanlanmışta yalnız derleme eskiyse. (Elle çalışmada freshness atlanır →
-    # `!cancelled()` olmadan bu iş de atlanırdı.)
-    if: ${{ !cancelled() && (github.event_name == 'workflow_dispatch' || needs.freshness.outputs.needed == 'true') }}
+    # Elle her zaman ("sadece_kontrol" hariç); zamanlanmışta yalnız derleme eskiyse. (Elle çalışmada
+    # freshness atlanır → `!cancelled()` olmadan bu iş de atlanırdı.)
+    if: >-
+      ${{ !cancelled() && !inputs.sadece_kontrol &&
+      (github.event_name == 'workflow_dispatch' || needs.freshness.outputs.needed == 'true') }}
     runs-on: ubuntu-latest
     # Derleme artık BEKLENİYOR (--no-wait kaldırıldı): iOS derlemesi kuyrukla birlikte
     # 20 dakikayı rahat aşar, bu yüzden süre yükseltildi.
