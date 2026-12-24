@@ -991,3 +991,30 @@ model HazirlikKalemi {
 
   @@index([listeId])
 }
+
+/**
+ * Stantta yapılan bir satış (v73, "satış modu"). Fiyat ve maliyet SATIŞ ANINDAKİ değerdir; ürün
+ * sonradan değişse de kâr kaymaz. Kalan stok saklanmaz: `HazirlikKalemi.hazirAdet` − satılan.
+ * Kimliği cihaz verir (internet kopunca tekrar gönderilen satış iki kez yazılmasın). Kurallar:
+ * `src/core/stant-satis.ts`.
+ */
+model StantSatis {
+  id                String  @id
+  listeId           String
+  kalemId           String
+  ad                String  @default("")
+  adet              Int     @default(1)
+  birimFiyat        Float
+  /** "nakit" | "kart" */
+  odeme             String  @default("nakit")
+  satisAniMs        Float
+  uretimMaliyeti    Float   @default(0)
+  filamentMaliyeti  Float   @default(0)
+  paketlemeMaliyeti Float   @default(0)
+  maliyetBiliniyor  Boolean @default(false)
+  kdvOrani          Float   @default(20)
+  posOrani          Float   @default(0)
+
+  @@index([listeId, satisAniMs])
+  @@index([kalemId])
+}

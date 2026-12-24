@@ -196,6 +196,8 @@ function ozel(model: string, tur: number): Row {
       return { printerConfigId: YAZICI, filename: "model.gcode", productId: URUN };
     case "ProductModelFile":
       return { productId: URUN, printerConfigId: YAZICI };
+    case "StantSatis":
+      return ilk ? { odeme: "kart" } : { odeme: "nakit" };
     case "ManualOrder":
       return { orderNumber: "M-YEDEK-1", ...(ilk ? manuelSiparis() : {}) };
     default:

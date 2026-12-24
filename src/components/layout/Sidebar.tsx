@@ -52,6 +52,9 @@ export function Sidebar() {
   const isClient = useIsClient();
   const macKisayolu = isClient && /mac/i.test(navigator.userAgent);
 
+  // Stant ekranı tam sayfa: telefonda ve tablette kartlara yer kalsın.
+  if (pathname === "/stant") return null;
+
   return (
     <aside
       className="flex h-screen w-60 flex-col bg-sidebar shrink-0 relative"

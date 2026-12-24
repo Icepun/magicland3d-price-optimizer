@@ -271,6 +271,12 @@
 }
 
 /* Baskı bitince konfeti */
+/* Stant: son satış çubuğunun kalan süresi. */
+@keyframes stant-geri-sayim {
+  from { transform: scaleX(1); }
+  to { transform: scaleX(0); }
+}
+
 @keyframes confetti-fall {
   0%   { transform: translateY(-8px) rotate(0deg);   opacity: 1; }
   100% { transform: translateY(150px) rotate(420deg); opacity: 0; }

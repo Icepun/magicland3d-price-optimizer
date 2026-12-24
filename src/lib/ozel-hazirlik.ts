@@ -1,7 +1,9 @@
 import { z } from "zod";
+import type { HazirlikKalemi } from "@/generated/prisma/client";
 import { prisma, remotePrisma } from "@/lib/prisma";
 import { filamentFiyatlariOku } from "@/lib/filament-fiyatlari";
 import { resolveProductCost } from "@/core/product-cost";
+import { parsePackagingSettings } from "@/core/packaging";
 import { vatRateOf } from "@/core/vat";
 import { toplamFilamentGrami } from "@/core/filament-karisimi";
 import { hazirlikSiraYaz } from "@/core/hazirlik-plan";
@@ -9,6 +11,7 @@ import {
   VARSAYILAN_HAZIRLIK_PAKETLEME,
   VARSAYILAN_POS_ORANI,
   customUretimMaliyeti,
+  hazirlikPaketlemeMaliyeti,
   hazirlikPaketlemeOku,
   type HazirlikPaketleme,
 } from "@/core/ozel-hazirlik";
@@ -140,6 +143,8 @@ export interface HazirlikDetayi {
     posOrani: number;
     paketleme: HazirlikPaketleme;
   };
+  /** Seçili paketlemenin adet başı tutarı. */
+  paketlemeTutari: number;
   kalemler: HazirlikKalemiYaniti[];
   kdvOrani: number;
   filamentTurleri: { id: string; name: string; costPerGram: number }[];
@@ -170,7 +175,27 @@ export async function listeDetayi(id: string): Promise<HazirlikDetayi> {
     where: { listeId: id },
     orderBy: [{ sira: "asc" }, { createdAt: "asc" }, { id: "asc" }],
   });
+  const { yanit, ayarlar, filamentTurleri } = await kalemleriCoz(kalemler);
+  const paketleme = hazirlikPaketlemeOku(liste.paketlemeJson);
 
+  return {
+    liste: {
+      id: liste.id,
+      ad: liste.ad,
+      posOrani: liste.posOrani,
+      paketleme,
+    },
+    paketlemeTutari: hazirlikPaketlemeMaliyeti(paketleme, parsePackagingSettings(ayarlar)).toplam,
+    kalemler: yanit,
+    kdvOrani: vatRateOf(ayarlar),
+    filamentTurleri: filamentTurleri
+      .filter((t) => t.isActive || kalemler.some((k) => k.filamentTypeId === t.id))
+      .map(({ id, name, costPerGram }) => ({ id, name, costPerGram })),
+  };
+}
+
+/** Satırların adını, fotoğrafını ve üretim maliyetini çöz (stant satışı da tek satırla bunu kullanır). */
+export async function kalemleriCoz(kalemler: readonly HazirlikKalemi[]) {
   const urunIdleri = [...new Set(kalemler.map((k) => k.productId).filter((v): v is string => !!v))];
   const urunler = urunIdleri.length
     ? await prisma.product.findMany({
@@ -253,19 +278,7 @@ export async function listeDetayi(id: string): Promise<HazirlikDetayi> {
     };
   });
 
-  return {
-    liste: {
-      id: liste.id,
-      ad: liste.ad,
-      posOrani: liste.posOrani,
-      paketleme: hazirlikPaketlemeOku(liste.paketlemeJson),
-    },
-    kalemler: yanit,
-    kdvOrani: vatRateOf(ayarlar),
-    filamentTurleri: filamentTurleri
-      .filter((t) => t.isActive || kalemler.some((k) => k.filamentTypeId === t.id))
-      .map(({ id, name, costPerGram }) => ({ id, name, costPerGram })),
-  };
+  return { yanit, ayarlar, filamentTurleri };
 }
 
 // ── Yazma ────────────────────────────────────────────────────────────────────
@@ -295,6 +308,7 @@ export async function listeGuncelle(id: string, girdi: z.infer<typeof ListeGunce
 }
 
 export async function listeSil(id: string) {
+  await remotePrisma.stantSatis.deleteMany({ where: { listeId: id } });
   await remotePrisma.hazirlikKalemi.deleteMany({ where: { listeId: id } });
   await remotePrisma.hazirlikListesi.deleteMany({ where: { id } });
 }

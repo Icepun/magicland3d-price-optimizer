@@ -87,6 +87,7 @@ export const BACKUP_TABLES = {
   CargoShipment: "cargoShipments",
   HazirlikListesi: "hazirlikListeleri",
   HazirlikKalemi: "hazirlikKalemleri",
+  StantSatis: "stantSatislari",
 } as const satisfies Partial<Record<Prisma.ModelName, string>>;
 
 export type BackupModel = keyof typeof BACKUP_TABLES;
@@ -345,6 +346,7 @@ async function collectBackupPayload<T>(options: BuildBackupOptions, history: () 
     cargoShipments,
     hazirlikListeleri,
     hazirlikKalemleri,
+    stantSatislari,
   ] = await Promise.all([
     q(() => prisma.variantGroup.findMany()),
     q(() => prisma.product.findMany()),
@@ -392,6 +394,7 @@ async function collectBackupPayload<T>(options: BuildBackupOptions, history: () 
     // Özel hazırlık (fuar/stant) listeleri — uzak istemciyle yazılıyor, oradan okunur.
     q(() => remotePrisma.hazirlikListesi.findMany()),
     q(() => remotePrisma.hazirlikKalemi.findMany()),
+    q(() => remotePrisma.stantSatis.findMany()),
   ]);
 
   const excludedSettingKeys = rawAppSettings
@@ -467,6 +470,7 @@ async function collectBackupPayload<T>(options: BuildBackupOptions, history: () 
     cargoShipments,
     hazirlikListeleri,
     hazirlikKalemleri,
+    stantSatislari,
   };
 }
 

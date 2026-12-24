@@ -449,13 +449,20 @@ export function OzelHazirlik() {
           title="Diğer cihazlardaki değişiklikleri getir" aria-label="Listeyi yenile">
           <RefreshCw className={cn("size-4", detaySorgusu.isFetching && "animate-spin")} />
         </Button>
+        <Link
+          href="/stant"
+          onClick={() => aktifId && setSeciliId(aktifId)}
+          className="order-last ml-auto inline-flex h-10 items-center gap-2 rounded-xl bg-gradient-to-r from-[#9B5CFF] to-[#4F8CFF] px-4 text-sm font-semibold text-white shadow-lg shadow-[#7A7EFF]/20 transition hover:brightness-110 active:scale-95"
+        >
+          <Store className="size-4" /> Satış modu
+        </Link>
         {detay && (
           <Button
             variant="ghost"
             size="sm"
             className="h-9 rounded-xl text-muted-foreground hover:text-red-400"
             onClick={() => {
-              if (window.confirm(`"${detay.liste.ad}" listesi ve içindeki ${detay.kalemler.length} satır silinsin mi?`)) {
+              if (window.confirm(`"${detay.liste.ad}" listesi ve içindeki ${detay.kalemler.length} satır, varsa stant satışlarıyla birlikte silinsin mi?`)) {
                 listeSil.mutate(detay.liste.id);
               }
             }}

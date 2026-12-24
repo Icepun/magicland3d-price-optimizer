@@ -371,6 +371,24 @@ const HazirlikKalemiSchema = table({
   updatedAt: optionalDate,
 });
 
+/** Stant satışı — eski yedeklerde YOK (opsiyonel). */
+const StantSatisSchema = table({
+  id,
+  listeId: id,
+  kalemId: id,
+  ad: z.string().optional(),
+  adet: sqliteInt.optional(),
+  birimFiyat: finite,
+  odeme: z.enum(["nakit", "kart"]).optional(),
+  satisAniMs: finite,
+  uretimMaliyeti: finite.optional(),
+  filamentMaliyeti: finite.optional(),
+  paketlemeMaliyeti: finite.optional(),
+  maliyetBiliniyor: z.boolean().optional(),
+  kdvOrani: finite.optional(),
+  posOrani: finite.optional(),
+});
+
 /** Uygulamadan açılan kargo gönderisi — eski yedeklerde YOK (opsiyonel). */
 const CargoShipmentSchema = table({
   id,
@@ -573,6 +591,7 @@ const ImportSchema = z.object({
   cargoShipments: z.array(CargoShipmentSchema).optional().default([]),
   hazirlikListeleri: z.array(HazirlikListesiSchema).optional().default([]),
   hazirlikKalemleri: z.array(HazirlikKalemiSchema).optional().default([]),
+  stantSatislari: z.array(StantSatisSchema).optional().default([]),
   platformOrderFinancials: z.array(PlatformOrderFinancialSchema).optional().default([]),
   manualOrders: z.array(ManualOrderSchema).optional().default([]),
   // ESKİ YEDEKLER İÇİN TOLERANS: maliyet şablonu özelliği kaldırıldı (arayüzü hiç yoktu).
@@ -729,6 +748,7 @@ interface ImportStats {
   cargoShipments: number;
   hazirlikListeleri: number;
   hazirlikKalemleri: number;
+  stantSatislari: number;
   platformOrderFinancials: number;
   manualOrders: number;
   costTemplates: number;
@@ -841,6 +861,7 @@ async function runImport(data: ImportPayload, emit: Emit, options: { oldBackup: 
     cargoShipments: 0,
     hazirlikListeleri: 0,
     hazirlikKalemleri: 0,
+    stantSatislari: 0,
     platformOrderFinancials: 0,
     manualOrders: 0,
     costTemplates: 0,
@@ -1710,6 +1731,15 @@ async function runImport(data: ImportPayload, emit: Emit, options: { oldBackup: 
     }),
   });
   stats.hazirlikKalemleri = jobs[jobs.length - 1].stmts.length;
+  jobs.push({
+    label: "Stant satışları",
+    statKey: "stantSatislari",
+    stmts: data.stantSatislari.map((row) => {
+      const update = columnsFrom("StantSatis", row, ["id"]);
+      return upsert("StantSatis", ["id"], { id: row.id, ...update }, update);
+    }),
+  });
+  stats.stantSatislari = jobs[jobs.length - 1].stmts.length;
 
   // ── Yazım: 500'lük gruplar, tek istek; başarısızsa satır satır güvenli yol ─
   const total = jobs.reduce((sum, job) => sum + job.stmts.length, 0);

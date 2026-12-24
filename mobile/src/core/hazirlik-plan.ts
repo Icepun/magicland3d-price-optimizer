@@ -26,7 +26,7 @@ export type HazirlikDurum = "eksik" | "hazir" | "hedefsiz";
 export const ONERI_ACIKLAMA = "Önce başladığın ürünler, sonra kalan baskısı kısa olanlar. Süresi bilinmeyenler en son.";
 
 const katman = { eksik: 0, hedefsiz: 1, hazir: 2 };
-const harfler = (s: string) => s.toLocaleLowerCase("tr-TR").normalize("NFD").replace(/[\u0300-\u036f]/g, "").replace(/ı/g, "i");
+export const harfler = (s: string) => s.toLocaleLowerCase("tr-TR").normalize("NFD").replace(/[\u0300-\u036f]/g, "").replace(/ı/g, "i");
 const tamSayi = new Intl.NumberFormat("tr-TR");
 
 export function baskiSuresi(saat: number | null) {

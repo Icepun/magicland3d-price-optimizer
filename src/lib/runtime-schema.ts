@@ -161,7 +161,9 @@ let schemaReady: Promise<void> | null = null;
 // v71: Sipariş ve stok bildirimi eşleştirmesi için ürün adı, stok kodları ve ilan barkodu.
 // v72: PrintCommand sahipliğini ve özel hazırlık tablolarını birlikte doğrula.
 //      Yerel v68–71 test kopyalarında özel hazırlık, yayımlanan v68'de sahiplik eksik olabilir.
-const CURRENT_SCHEMA_VERSION = "72";
+// v73: Stant satış modu — `StantSatis` (satış başına bir satır; fiyat ve maliyet satış anındaki değer).
+//      Yeni tablo → eski sürüm cihazlar etkilenmez.
+const CURRENT_SCHEMA_VERSION = "73";
 
 /** Kargo kuralı platform/TEX göçü bir kez koştu mu (iç durum; yedekten geri yüklenmez). */
 export const KARGO_PLATFORM_GOCU_ANAHTARI = "gocKargoPlatformTamam";
@@ -1307,6 +1309,27 @@ CREATE TABLE IF NOT EXISTS "AdBudget" (
       )
     `);
     await bufDDL(`CREATE INDEX IF NOT EXISTS "HazirlikKalemi_listeId_idx" ON "HazirlikKalemi"("listeId")`);
+    // v73: Stantta yapılan satışlar.
+    await bufDDL(`
+      CREATE TABLE IF NOT EXISTS "StantSatis" (
+        "id" TEXT NOT NULL PRIMARY KEY,
+        "listeId" TEXT NOT NULL,
+        "kalemId" TEXT NOT NULL,
+        "ad" TEXT NOT NULL DEFAULT '',
+        "adet" INTEGER NOT NULL DEFAULT 1,
+        "birimFiyat" REAL NOT NULL,
+        "odeme" TEXT NOT NULL DEFAULT 'nakit',
+        "satisAniMs" REAL NOT NULL,
+        "uretimMaliyeti" REAL NOT NULL DEFAULT 0,
+        "filamentMaliyeti" REAL NOT NULL DEFAULT 0,
+        "paketlemeMaliyeti" REAL NOT NULL DEFAULT 0,
+        "maliyetBiliniyor" BOOLEAN NOT NULL DEFAULT false,
+        "kdvOrani" REAL NOT NULL DEFAULT 20,
+        "posOrani" REAL NOT NULL DEFAULT 0
+      )
+    `);
+    await bufDDL(`CREATE INDEX IF NOT EXISTS "StantSatis_listeId_satisAniMs_idx" ON "StantSatis"("listeId", "satisAniMs")`);
+    await bufDDL(`CREATE INDEX IF NOT EXISTS "StantSatis_kalemId_idx" ON "StantSatis"("kalemId")`);
     // v65: Siparişin gerçekte ÇIKTIĞI kargo desisi (elle girilen, Shopify) — sipariş başına tek kayıt.
     await bufDDL(`
       CREATE TABLE IF NOT EXISTS "OrderCargoDesi" (
