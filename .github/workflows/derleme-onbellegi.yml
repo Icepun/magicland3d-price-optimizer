@@ -4,6 +4,10 @@ name: Derleme onbellegi
 # kaydettigi onbellegi sonraki yayin goremez. Etiket calismalari yalniz ANA DALIN onbellegini
 # okuyabildigi icin node_modules ve Next derleme onbellegi burada, ana dala her gonderimde
 # doldurulur. Yayin isleri bunlari yalniz okur (npm ci ~2 dk ve derlemenin bir kismi atlanir).
+#
+# YALNIZ WINDOWS (24 Ara 2026): GitHub bos macOS makinesi bulamayinca isi 15 dakikada iptal edip
+# calismayi "failed" sayiyordu (Aralik'ta 4 kez) — her seferinde bosuna hata maili gidiyordu ve
+# yayinin mac isiyle ayni makineler icin yarisiyordu. Mac yayini onbelleksiz de derlenir (~2-4 dk uzun).
 on:
   push:
     branches: [main]
@@ -22,11 +26,7 @@ env:
 
 jobs:
   doldur:
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [macos-latest, windows-latest]
-    runs-on: ${{ matrix.os }}
+    runs-on: windows-latest
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-node@v6

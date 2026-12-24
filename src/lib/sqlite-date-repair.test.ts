@@ -101,7 +101,7 @@ describe("repairDateColumnSql (gerçek libSQL)", () => {
     } finally {
       await kapat();
     }
-  }, 60_000);
+  });
 
   it("iso-text: METİN yakınlıklı kolonda salt sayıdan oluşan değere DOKUNMAZ", async () => {
     // SQLite bu metni Julian GÜN SAYISI sanıp anlamsız bir tarih üretir; yanlış tarih
@@ -116,7 +116,7 @@ describe("repairDateColumnSql (gerçek libSQL)", () => {
     } finally {
       await kapat();
     }
-  }, 60_000);
+  });
 
   it("iso-text: idempotent — ikinci tur hiçbir satırı değiştirmez", async () => {
     const { db, kapat } = await acDb();
@@ -130,7 +130,7 @@ describe("repairDateColumnSql (gerçek libSQL)", () => {
     } finally {
       await kapat();
     }
-  }, 60_000);
+  });
 
   it("iso-text: onarımdan sonra ay sınırı filtresi hiçbir satırı elemez (hatanın KÖKÜ)", async () => {
     const { db, kapat } = await acDb();
@@ -153,7 +153,7 @@ describe("repairDateColumnSql (gerçek libSQL)", () => {
     } finally {
       await kapat();
     }
-  }, 60_000);
+  });
 
   it("iso-text: milisaniyesiz '+00:00' damgası KANONİK SAYILMAZ, onarılır", async () => {
     // 🔴 DENETİMDE BULUNDU: '2026-08-01T00:00:00+00:00' hem 'T' içeriyor hem '+00:00' ile
@@ -185,7 +185,7 @@ describe("repairDateColumnSql (gerçek libSQL)", () => {
     } finally {
       await kapat();
     }
-  }, 60_000);
+  });
 
   it("epoch-ms: METİN yakınlıklı kolonda salt sayıdan oluşan değere DOKUNMAZ", async () => {
     // Koruma iso-text dalında vardı, epoch-ms dalında YOKTU: SQLite salt sayıdan oluşan
@@ -200,7 +200,7 @@ describe("repairDateColumnSql (gerçek libSQL)", () => {
     } finally {
       await kapat();
     }
-  }, 60_000);
+  });
 
   it("epoch-ms: metin biçimlerini tamsayıya çevirir, kolon temiz kalır", async () => {
     const { db, kapat } = await acDb();
@@ -221,7 +221,7 @@ describe("repairDateColumnSql (gerçek libSQL)", () => {
     } finally {
       await kapat();
     }
-  }, 60_000);
+  });
 });
 
 describe("canonicalDateSql — göç ile aynı satırları seçer", () => {
@@ -245,7 +245,7 @@ describe("canonicalDateSql — göç ile aynı satırları seçer", () => {
       } finally {
         await kapat();
       }
-    }, 60_000);
+    });
   }
 
   it("iso-text: onarım sonrası göç kolonu TEMİZ görür (boş UPDATE turu kalmaz)", async () => {
@@ -267,5 +267,5 @@ describe("canonicalDateSql — göç ile aynı satırları seçer", () => {
     } finally {
       await kapat();
     }
-  }, 60_000);
+  });
 });

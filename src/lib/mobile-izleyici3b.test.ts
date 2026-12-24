@@ -27,7 +27,7 @@ describe("3B izleyici paketi", () => {
     const uretilen = oku("mobile/src/lib/izleyici3b/paket.generated.ts");
     const kayitli = /export const IZLEYICI_OZETI = "([0-9a-f]+)"/.exec(uretilen)?.[1];
     expect(kayitli, "paket eski — kökten `node scripts/mobil-3b-paketle.mjs` çalıştır").toBe(ozet);
-  }, 60_000);
+  });
 
   it("paket telefonu şişirmeyecek boyutta (three.js dahil)", () => {
     const boyut = fs.statSync(path.join(ROOT, "mobile/src/lib/izleyici3b/paket.generated.ts")).size;

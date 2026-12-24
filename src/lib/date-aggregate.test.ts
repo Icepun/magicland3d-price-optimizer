@@ -121,5 +121,5 @@ describe("tarih alanında aggregate _min/_max kullanılmamalı", () => {
         /* geçici klasör işletim sistemine kalsın */
       }
     }
-  }, 60_000);
+  });
 });

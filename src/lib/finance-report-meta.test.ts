@@ -96,7 +96,7 @@ describe("Trendyol komisyon sayıları — GERÇEK libSQL", () => {
         /* geçici klasör işletim sistemine kalsın */
       }
     }
-  }, 60_000);
+  });
 
   it("boş tabloda sıfır döner, hata vermez", () => {
     expect(parseTrendyolCommissionStats([])).toEqual({

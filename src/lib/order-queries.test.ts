@@ -55,7 +55,7 @@ beforeAll(async () => {
     { productId: "c", platform: "n11", salePrice: 150, externalSku: "ortak" },
     { productId: "d", platform: "hepsiburada", salePrice: 150, barcode: "Işık 'ölçü'" },
   ] });
-}, 60_000);
+});
 
 afterEach(() => { vi.restoreAllMocks(); });
 

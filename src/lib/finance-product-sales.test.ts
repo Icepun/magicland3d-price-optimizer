@@ -370,5 +370,5 @@ describe("kalem geçmişi SQL'i GERÇEK libSQL üzerinde", () => {
         /* geçici klasör işletim sistemine kalsın */
       }
     }
-  }, 60_000);
+  });
 });

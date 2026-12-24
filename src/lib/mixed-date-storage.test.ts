@@ -142,7 +142,7 @@ describe("karışık tipli tarih kolonu", () => {
       expect(rows[0].t).toBe("text");
       expect(rows[0].ham).toBe(toDbDate(new Date("2026-07-15T10:00:00.000Z"), ISO));
     });
-  }, 60_000);
+  });
 
   it("HATANIN KANITI: düz gte filtresi tamsayı satırları sessizce eler", async () => {
     await withDb(async (db) => {
@@ -160,7 +160,7 @@ describe("karışık tipli tarih kolonu", () => {
       });
       expect(first?.externalOrderId).toBe("eski-1");
     });
-  }, 60_000);
+  });
 
   it("normalize okuma karışık veride HİÇBİR satırı düşürmez", async () => {
     await withDb(async (db) => {
@@ -186,7 +186,7 @@ describe("karışık tipli tarih kolonu", () => {
       expect(parseDbDate(bounds[0].oldest)?.toISOString()).toBe("2026-05-24T09:00:00.000Z");
       expect(parseDbDate(bounds[0].latest)?.toISOString()).toBe("2026-07-18T09:00:00.000Z");
     });
-  }, 60_000);
+  });
 
   it("onarım göçü sonrası tek biçim kalır ve düz Prisma sorgusu da tam sonuç verir", async () => {
     await withDb(async (db) => {
@@ -218,7 +218,7 @@ describe("karışık tipli tarih kolonu", () => {
         expect(row.orderedAt.toISOString()).toBe(expected.at);
       }
     });
-  }, 60_000);
+  });
 
   it("onarım idempotenttir — ikinci kez çalışınca hiçbir şey değişmez", async () => {
     await withDb(async (db) => {
@@ -233,7 +233,7 @@ describe("karışık tipli tarih kolonu", () => {
       );
       expect(after).toEqual(before);
     });
-  }, 60_000);
+  });
 
   it("aylık toplama karışık veride tam ciroyu üretir (uçtan uca)", async () => {
     await withDb(async (db) => {
@@ -266,7 +266,7 @@ describe("karışık tipli tarih kolonu", () => {
       expect(total).toBe(ORDERS.length);
       expect(revenue).toBe(ORDERS.length * 100);
     });
-  }, 60_000);
+  });
 });
 
 describe("parseDbDate", () => {

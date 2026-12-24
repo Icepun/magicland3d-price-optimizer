@@ -38,7 +38,7 @@ beforeAll(async () => {
     }
     return results;
   }));
-}, 30_000);
+});
 
 afterAll(async () => {
   await db.$disconnect();

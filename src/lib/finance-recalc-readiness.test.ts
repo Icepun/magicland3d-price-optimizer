@@ -206,7 +206,7 @@ describe("readFinanceRecalcReadiness (gerçek libSQL)", () => {
       withItems: false,
       platform: "manual",
     });
-  }, 60_000);
+  });
 
   it("kalem geçmişi olan/olmayan ayrımını veritabanından doğru okur", async () => {
     const summary = await readReadiness();

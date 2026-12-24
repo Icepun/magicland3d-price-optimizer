@@ -88,6 +88,7 @@ jobs:
       # (derleme-onbellegi.yml): GitHub her etiketin onbellegini ayri tutuyor, bir yayinin kaydettigi
       # onbellegi sonraki yayin GOREMIYORDU (her yayin 385 MB npm onbellegini bosuna yeniden yaziyordu).
       # Burada yalniz OKUNUR; kilit dosyasi degistiyse ve ana dal henuz doldurmadiysa npm ci calisir.
+      # Mac icin onbellek 24 Ara 2026'dan beri doldurulmuyor (derleme-onbellegi.yml) → burada npm ci kosar.
       - name: Restore node_modules
         id: nm
         uses: actions/cache/restore@v4

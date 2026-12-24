@@ -58,7 +58,7 @@ describe("tarih onarımı göç SQL'leri (gerçek libSQL)", () => {
     } finally {
       await kapat();
     }
-  }, 60_000);
+  });
 
   it("yedek yol (tablo listesi + PRAGMA table_info) aynı kolonları verir", async () => {
     // Tablo-değerli PRAGMA bir motorda desteklenmezse göç bu yola düşer; o yol da ölçülmeli.
@@ -79,7 +79,7 @@ describe("tarih onarımı göç SQL'leri (gerçek libSQL)", () => {
     } finally {
       await kapat();
     }
-  }, 60_000);
+  });
 
   it("iso-text: boşluklu ve Z ekli metinleri kanonik biçime çevirir, temiz kolona dokunmaz", async () => {
     // ÖLÇÜLEN GERÇEK DURUM (canlı Turso, 13 Ağu 2026): 47 tarih kolonunun 8'inde toplam 2.922
@@ -138,7 +138,7 @@ describe("tarih onarımı göç SQL'leri (gerçek libSQL)", () => {
     } finally {
       await kapat();
     }
-  }, 60_000);
+  });
 
   it("iso-text: 'T' içeren ama '+00:00' ile bitmeyen biçimler de onarılır (ofsetli/ofsetsiz)", async () => {
     // 🔴 DENETİMDE BULUNDU: eski onarım yalnız (a) '%Z' ile biten ve (b) 'T' İÇERMEYEN
@@ -191,7 +191,7 @@ describe("tarih onarımı göç SQL'leri (gerçek libSQL)", () => {
     } finally {
       await kapat();
     }
-  }, 60_000);
+  });
 
   it("iso-text: çözülemeyen metne DOKUNMAZ (NULL yazıp veriyi kaybetmez)", async () => {
     const { db, kapat } = await acDb();
@@ -208,7 +208,7 @@ describe("tarih onarımı göç SQL'leri (gerçek libSQL)", () => {
     } finally {
       await kapat();
     }
-  }, 60_000);
+  });
 
   it("nowDbDateSql() KANONİK biçim yazar (CURRENT_TIMESTAMP yazmıyordu)", async () => {
     // Senkron rotaları Listing/UnmatchedListing damgalarını CURRENT_TIMESTAMP ile yazıyordu:
@@ -244,7 +244,7 @@ describe("tarih onarımı göç SQL'leri (gerçek libSQL)", () => {
     } finally {
       await kapat();
     }
-  }, 60_000);
+  });
 
   it("epoch-ms: nowDbDateSql tamsayı yazar (o motorun kanonik biçimi)", async () => {
     const { db, kapat } = await acDb();
@@ -262,7 +262,7 @@ describe("tarih onarımı göç SQL'leri (gerçek libSQL)", () => {
     } finally {
       await kapat();
     }
-  }, 60_000);
+  });
 
   it("epoch-ms: her metin biçimi (boşluklu ve ISO) tamsayıya çevrilir", async () => {
     // Klasik yerel motorda kanonik biçim TAMSAYI'dır; eski "bozuk" tanımı 'T' içeren metni
@@ -290,7 +290,7 @@ describe("tarih onarımı göç SQL'leri (gerçek libSQL)", () => {
     } finally {
       await kapat();
     }
-  }, 60_000);
+  });
 
   it("karışık biçim sıralamayı bozar, onarım sonrası düzelir (hatanın KÖKÜ)", async () => {
     // Metin sıralamasında boşluk (0x20) 'T'den (0x54) küçüktür: karışık kolonda en yeni kayıt
@@ -316,5 +316,5 @@ describe("tarih onarımı göç SQL'leri (gerçek libSQL)", () => {
     } finally {
       await kapat();
     }
-  }, 60_000);
+  });
 });

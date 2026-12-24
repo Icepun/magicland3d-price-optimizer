@@ -41,7 +41,7 @@ describe("veritabanı isteklerinde zaman aşımı", () => {
     const sarili = withDbFetchTimeout((_i, init) => {
       icSinyal = init?.signal;
       return takilanFetch(init);
-    }, 60_000);
+    });
     const p = sarili("https://ornek", { signal: ctrl.signal });
     ctrl.abort();
     await Promise.resolve();
@@ -56,7 +56,7 @@ describe("veritabanı isteklerinde zaman aşımı", () => {
     const sarili = withDbFetchTimeout((_i, init) => {
       icSinyal = init?.signal;
       return takilanFetch(init);
-    }, 60_000);
+    });
     const p = sarili("https://ornek", { signal: ctrl.signal });
     expect(icSinyal?.aborted).toBe(true);
     void p.catch(() => {});

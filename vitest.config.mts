@@ -5,7 +5,8 @@ import { defineConfig } from "vitest/config";
 
 // Windows Actions üzerinde eşzamanlı SQLite şema kurulumları 30 saniyeyi
 // aşabiliyor. Erken sonlandırma, açık dosyaların temizliğini de engelliyor.
-const testLimit = process.platform === "win32" && process.env.GITHUB_ACTIONS === "true" ? 120_000 : 30_000;
+// Sınır TEK YERDE: dosyada elle yazılan kısa süre bunu eziyordu ve yayını düşürdü (v0.19.333, 24 Ara 2026).
+const testLimit = 120_000;
 
 export default defineConfig({
   // Kök testleri mobilin saf işlevlerini de yükler. Temiz masaüstü kurulumunda

@@ -58,7 +58,7 @@ beforeAll(async () => {
     currentSalePrice: 300, desi: 2, commissionRate: 0.2,
   } });
   await db.productCost.create({ data: { productId: "p", costMode: "manual", manualCost: 40, totalCost: 40 } });
-}, 60_000);
+});
 afterAll(async () => {
   await db?.$disconnect();
   rmSync(dir, { recursive: true, force: true });

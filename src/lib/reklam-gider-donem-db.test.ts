@@ -54,7 +54,7 @@ beforeAll(async () => {
   ({ POST: postAd } = await import("@/app/api/ad-budgets/route"));
   ({ POST: postRule } = await import("@/app/api/recurring-expenses/route"));
   ({ ensureRecurringExpenses: generate } = await import("./recurring-expense-run"));
-}, 60_000);
+});
 
 beforeEach(async () => {
   audit.reads.length = 0;
