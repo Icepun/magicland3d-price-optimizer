@@ -15,6 +15,7 @@ import { Search, RefreshCw, Loader2 } from "lucide-react";
 import { toast } from "sonner";
 import { fetchJson } from "@/lib/fetch-json";
 import { PazaryeriGorseli } from "./pazaryeri-gorseli";
+import { komisyonTamamla } from "@/lib/komisyon-tamamla-istemci";
 import { n11IlanlariniEsitle } from "@/lib/n11-esitle-istemci";
 import { useHavuzTazeleme } from "./havuz-tazeleme";
 import { HavuzTazelemeCubugu } from "./havuz-tazeleme-cubugu";
@@ -67,6 +68,7 @@ export function MatchListingModal({
     qc.invalidateQueries({ queryKey: ["profit-preview", productId] });
     qc.invalidateQueries({ queryKey: ["price-lab", productId] });
     onMatched?.();
+    if (platform !== "n11") void komisyonTamamla(qc, [productId]);
     void n11IlanlariniEsitle(qc, [productId]);
   };
   const [search, setSearch] = useState("");

@@ -529,6 +529,10 @@ async function financeTick(): Promise<void> {
         signal: ctrl.signal,
         cache: "no-store",
       }).then(r => r.body?.cancel()).catch(() => {});
+      // Komisyonu boş kalan Trendyol / Hepsiburada ilanları (eksik yoksa tek küçük sorgu).
+      if (!turGuncel(nesil) || ctrl.signal.aborted) return;
+      await fetch(`${baseUrl()}/api/komisyon/tamamla`, { method: "POST", signal: ctrl.signal, cache: "no-store" })
+        .then(r => r.body?.cancel()).catch(() => {});
     } finally {
       clearTimeout(t);
     }

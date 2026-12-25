@@ -63,8 +63,9 @@ it("ikinci paket aynı sürece yüklense de bir saatte tek tarama ve ısıtma di
   expect(h.liste).toHaveBeenCalledTimes(41);
   expect(h.envanter).toHaveBeenCalledTimes(41);
   expect(istekler("HEAD")).toHaveLength(13);
-  expect(istekler("POST")).toHaveLength(3);
-  expect(h.iste).toHaveBeenCalledTimes(16);
+  // Finans turu: HB kesintileri, Trendyol komisyonları, n11 ilanları, boş komisyonları doldurma.
+  expect(istekler("POST")).toHaveLength(4);
+  expect(h.iste).toHaveBeenCalledTimes(17);
   expect(h.sil).toHaveBeenCalledOnce();
   expect(h.oku).toHaveBeenCalledOnce();
 });

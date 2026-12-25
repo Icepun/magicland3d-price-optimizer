@@ -26,6 +26,7 @@ import { ModelFilesCard } from "@/components/products/ModelFilesCard";
 import { ProductImageEditorDialog } from "@/components/products/ProductImageEditorDialog";
 import { MatchListingModal } from "@/components/products/MatchListingModal";
 import { ShopifySecModal } from "@/components/products/ShopifySecModal";
+import { komisyonTamamla } from "@/lib/komisyon-tamamla-istemci";
 import {
   CostEditor,
   costValuesEqual,
@@ -1366,7 +1367,8 @@ function PlatformProfitCardImpl({
       patchProductsInCache(queryClient, [productId]); // listede yalnız bu ürün (tüm liste değil)
       // Panel'in ilan sağlığı da bu ürünün kârını içeriyor (staleTime: Infinity → işaretlenmezse eski kalır).
       void queryClient.invalidateQueries({ queryKey: ["dashboard"], refetchType: "none" });
-      toast.success(`${info.label} listing'i eklendi`);
+      toast.success(`${info.label} ilanı eklendi`);
+      if (platform === "trendyol" || platform === "hepsiburada") void komisyonTamamla(queryClient, [productId]);
       setEditing(false);
     },
     onError: ilanHatasi,

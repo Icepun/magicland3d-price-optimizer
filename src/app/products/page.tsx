@@ -44,6 +44,7 @@ import { ShopifyEkleDialog } from "@/components/products/ShopifyEkleDialog";
 import { ShopifySecModal } from "@/components/products/ShopifySecModal";
 import { useHavuzTazeleme } from "@/components/products/havuz-tazeleme";
 import { HavuzTazelemeCubugu } from "@/components/products/havuz-tazeleme-cubugu";
+import { komisyonTamamla } from "@/lib/komisyon-tamamla-istemci";
 import { SHOPIFY_OZET_ANAHTARI } from "@/lib/shopify-katalog";
 import { fetchJson } from "@/lib/fetch-json";
 import { Skeleton } from "@/components/ui/skeleton";
@@ -3050,9 +3051,10 @@ function MarketplaceAddModal({
         const j = (await res.json().catch(() => null)) as { error?: string } | null;
         throw new Error(j?.error || "Eklenemedi");
       }
-      return res.json();
+      return res.json() as Promise<{ id?: string }>;
     },
-    onSuccess: () => {
+    onSuccess: (urun) => {
+      if (platform !== "n11" && urun?.id) void komisyonTamamla(qc, [urun.id]);
       // Modal AÇIK kalır (peş peşe ekleme): eklenen listeden düşer; ürün listesi kapanışta tazelenir.
       eklendiRef.current = true;
       if (platform !== "n11") pazaryeriEklendiRef.current = true;
