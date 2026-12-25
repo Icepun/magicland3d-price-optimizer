@@ -1,9 +1,11 @@
 import { describe, expect, it } from "vitest";
 import {
   YOKSAYILAN_AZAMI,
+  baglamaAdaylari,
   eklemePlani,
   katalogFarki,
   katalogUrunu,
+  sadeMetin,
   varyantKimligi,
   yoksayilanOku,
   yoksayilanYaz,
@@ -238,5 +240,52 @@ describe("gizlenen listesi", () => {
     const cok = yoksayilanOku(yoksayilanYaz(new Set(), Array.from({ length: YOKSAYILAN_AZAMI + 5 }, (_, i) => String(i)), []));
     expect(cok.size).toBe(YOKSAYILAN_AZAMI);
     expect(cok.has("0")).toBe(false); // en eskiler düşer
+  });
+});
+
+/** Ürün detayında Shopify için yalnız elle giriş formu açılıyordu, listeden seçilemiyordu (25 Ara 2026). */
+describe("var olan ürüne Shopify ilanı seçme", () => {
+  const AMSTERDAM = "Amsterdam Kanal Evleri 3'lü LED Tealight Seti Yılbaşı Dekoru 3 LED Mum Dahil";
+  const katalog = [
+    urun("1", "Yılbaşı Peçete Halkası 3'lü Set", [varyant("11")]),
+    urun("2", "Kış Köyü Evleri LED Tealight Seti", [varyant("21")]),
+    urun("3", "Amsterdam Kanal Evleri LED Tealight Seti", [varyant("31", { fiyat: 649.99 })]),
+    urun("4", "İsimli Yılbaşı Kapı Çelengi", [varyant("41")]),
+    urun("5", "Ejderha Figürü", [varyant("51", { etiket: "Mavi" }), varyant("52", { etiket: "Kırmızı" })]),
+  ];
+
+  it("adı tutan ürün en üstte ve güncel fiyatıyla; hiçbir ürün kaybolmaz", () => {
+    const a = baglamaAdaylari(katalogFarki(katalog, [], new Set()), { id: "x", ad: AMSTERDAM });
+    expect(a[0]).toMatchObject({ varyantId: "31", fiyat: 649.99, benzer: true });
+    expect(a.map((x) => x.varyantId).sort()).toEqual(["11", "21", "31", "41", "51", "52"]);
+  });
+
+  it("yalnız ortak sözcük taşıyan ürün (yılbaşı, set) benzer sayılmaz", () => {
+    const a = baglamaAdaylari(katalogFarki(katalog, [], new Set()), { id: "x", ad: AMSTERDAM });
+    expect(a.filter((x) => x.benzer).map((x) => x.varyantId)).not.toContain("11");
+    expect(a.filter((x) => x.benzer).map((x) => x.varyantId)).not.toContain("41");
+  });
+
+  it("başka ürüne bağlı ilan listede yok; gizlenmiş ilan seçilebilir", () => {
+    const f = katalogFarki(katalog, [uygulama("a", "Başka", { shopifyVaryantId: "31" })], new Set(["41"]));
+    const kimlikler = baglamaAdaylari(f, { id: "x", ad: AMSTERDAM }).map((x) => x.varyantId);
+    expect(kimlikler).not.toContain("31");
+    expect(kimlikler).toContain("41");
+  });
+
+  it("barkodu tutan ürün, adı hiç benzemese de en üstte", () => {
+    const liste = [...katalog, urun("6", "Bambaşka Ad", [varyant("61", { barkod: "M3DX" })])];
+    const f = katalogFarki(liste, [uygulama("x", AMSTERDAM, { ilanBarkodlari: ["M3DX"] })], new Set());
+    expect(baglamaAdaylari(f, { id: "x", ad: AMSTERDAM })[0].varyantId).toBe("61");
+  });
+
+  it("seçenekli üründe adı tutan seçenek önce gelir", () => {
+    const a = baglamaAdaylari(katalogFarki(katalog, [], new Set()), { id: "x", ad: "Ejderha Figürü Kırmızı" });
+    expect(a.slice(0, 2).map((x) => x.varyantId)).toEqual(["52", "51"]);
+    expect(a[0].ad).toBe("Ejderha Figürü — Kırmızı");
+  });
+
+  it("arama metni Türkçe işaretlere takılmaz", () => {
+    expect(sadeMetin("Işıklı ÇELENK")).toBe(sadeMetin("isikli celenk"));
   });
 });

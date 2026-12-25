@@ -25,6 +25,7 @@ import { StockInput } from "@/components/products/StockInput";
 import { ModelFilesCard } from "@/components/products/ModelFilesCard";
 import { ProductImageEditorDialog } from "@/components/products/ProductImageEditorDialog";
 import { MatchListingModal } from "@/components/products/MatchListingModal";
+import { ShopifySecModal } from "@/components/products/ShopifySecModal";
 import {
   CostEditor,
   costValuesEqual,
@@ -1483,8 +1484,8 @@ function PlatformProfitCardImpl({
                 </Button>
               </div>
             </div>
-          ) : platform !== "shopify" ? (
-            // Trendyol / HB: ürünler sayfasındaki gibi eşleştirme akışı (barkod yapıştır / listeden seç).
+          ) : (
+            // Her platformda önce listeden seçilir; listede yoksa elle girilir.
             <div className="space-y-2">
               <Button
                 variant="outline"
@@ -1502,16 +1503,17 @@ function PlatformProfitCardImpl({
                 Listede yok mu? Manuel gir
               </button>
             </div>
-          ) : (
-            // Shopify ana ürün kaynağı — eşleştirme havuzu yok, manuel ekleme.
-            <Button
-              variant="outline"
-              size="sm"
-              className="w-full"
-              onClick={() => setEditing(true)}
-            >
-              <Plus className="h-4 w-4 mr-1.5" /> Bu Platforma Ekle
-            </Button>
+          )}
+          {matchOpen && platform === "shopify" && (
+            <ShopifySecModal
+              productId={productId}
+              productName={productName}
+              onClose={() => setMatchOpen(false)}
+              onManuel={() => {
+                setMatchOpen(false);
+                setEditing(true);
+              }}
+            />
           )}
           {matchOpen && platform !== "shopify" && (
             <MatchListingModal

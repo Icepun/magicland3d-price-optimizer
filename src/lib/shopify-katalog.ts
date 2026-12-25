@@ -101,6 +101,10 @@ export interface KatalogFarki {
   ozet: { yeniUrun: number; yeniVaryant: number; gizliUrun: number; kalkan: number };
 }
 
+/** React Query anahtarları — pencere, rozet ve ürün detayı aynı önbelleği paylaşır. */
+export const SHOPIFY_KATALOG_ANAHTARI = ["shopify-katalog"] as const;
+export const SHOPIFY_OZET_ANAHTARI = ["shopify-katalog-ozet"] as const;
+
 const VARSAYILAN_VARYANT = "Default Title";
 
 /** Shopify ürününü karşılaştırma biçimine indir. */
@@ -409,4 +413,94 @@ export function eklemePlani(
     plan.urunler.push(...eklenecek);
   }
   return plan;
+}
+
+// ─── Var olan ürüne Shopify ilanı seçme ("Bu Platforma Ekle") ───────────────
+
+export interface BaglamaAdayi {
+  varyantId: string;
+  /** "Başlık — Seçenek" (tek seçeneklide yalnız başlık). */
+  ad: string;
+  gorsel: string | null;
+  fiyat: number;
+  stok: number;
+  sku: string | null;
+  barkod: string | null;
+  /** Adı (ya da barkodu / stok kodu) bu ürünü tutuyor → listenin başında gösterilir. */
+  benzer: boolean;
+}
+
+const BENZER_AZAMI_URUN = 3;
+const BENZER_ESIGI = 0.5;
+
+/** Arama ve ad kıyası için sade metin: küçük harf, Türkçe işaretler düz ("Işık" = "isik"). */
+export function sadeMetin(s: string): string {
+  return s
+    .toLocaleLowerCase("tr")
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .replace(/ı/g, "i");
+}
+
+function sozcukler(s: string): Set<string> {
+  return new Set(sadeMetin(s).split(/[^a-z0-9]+/).filter((w) => w.length > 2));
+}
+
+/**
+ * Bir ürüne bağlanabilecek Shopify ilanları (başka ürüne bağlı OLMAYANLAR), benzeyenler başta.
+ *
+ * Benzerlik yalnız SIRALAMADIR, kendiliğinden bağlamaz. Sözcükler nadirliğine göre tartılır:
+ * "yılbaşı", "seti" her başlıkta geçer ve ayırt etmez; "Amsterdam" tek başına yeterlidir.
+ */
+export function baglamaAdaylari(
+  fark: Pick<KatalogFarki, "yeni" | "gizli">,
+  urun: { id: string; ad: string }
+): BaglamaAdayi[] {
+  const hepsi = [...fark.yeni, ...fark.gizli].map((k) => ({ k, sozcuk: sozcukler(k.baslik) }));
+  const gecis = new Map<string, number>();
+  for (const { sozcuk } of hepsi) for (const w of sozcuk) gecis.set(w, (gecis.get(w) ?? 0) + 1);
+  const agirlik = (w: string) => Math.log(1 + hepsi.length / (gecis.get(w) ?? 1));
+
+  const aranan = sozcukler(urun.ad);
+  const puanli = hepsi.map(({ k, sozcuk }) => {
+    if (k.varyantlar.some((v) => v.oneri?.urunId === urun.id)) return { k, puan: 2 };
+    let ortak = 0;
+    let ortakAdet = 0;
+    let toplam = 0;
+    for (const w of sozcuk) {
+      toplam += agirlik(w);
+      if (!aranan.has(w)) continue;
+      ortak += agirlik(w);
+      ortakAdet += 1;
+    }
+    const yeterli = ortakAdet >= Math.min(2, sozcuk.size);
+    return { k, puan: toplam > 0 && yeterli ? ortak / toplam : 0 };
+  });
+
+  const benzerler = puanli
+    .filter((x) => x.puan >= BENZER_ESIGI)
+    .sort((a, b) => b.puan - a.puan)
+    .slice(0, BENZER_AZAMI_URUN)
+    .map((x) => x.k);
+  const benzerKume = new Set(benzerler);
+
+  const satirlar = (k: FarkUrunu, benzer: boolean): BaglamaAdayi[] => {
+    const uyum = (v: FarkVaryanti) =>
+      v.oneri?.urunId === urun.id ? 100 : [...sozcukler(v.etiket)].filter((w) => aranan.has(w)).length;
+    const sirali = benzer ? [...k.varyantlar].sort((a, b) => uyum(b) - uyum(a)) : k.varyantlar;
+    return sirali.map((v) => ({
+      varyantId: v.id,
+      ad: varyantTamAdi(k.baslik, v.etiket),
+      gorsel: v.gorsel ?? k.gorsel,
+      fiyat: v.fiyat,
+      stok: v.stok,
+      sku: v.sku,
+      barkod: v.barkod,
+      benzer,
+    }));
+  };
+  return [
+    ...benzerler.flatMap((k) => satirlar(k, true)),
+    ...hepsi.filter(({ k }) => !benzerKume.has(k)).flatMap(({ k }) => satirlar(k, false)),
+  ];
 }

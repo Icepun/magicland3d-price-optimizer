@@ -40,7 +40,9 @@ import { ProductPrintModal } from "@/components/products/ProductPrintModal";
 import { MatchListingModal } from "@/components/products/MatchListingModal";
 import { n11IlanlariniEsitle } from "@/lib/n11-esitle-istemci";
 import { PazaryeriGorseli } from "@/components/products/pazaryeri-gorseli";
-import { SHOPIFY_OZET_ANAHTARI, ShopifyEkleDialog } from "@/components/products/ShopifyEkleDialog";
+import { ShopifyEkleDialog } from "@/components/products/ShopifyEkleDialog";
+import { ShopifySecModal } from "@/components/products/ShopifySecModal";
+import { SHOPIFY_OZET_ANAHTARI } from "@/lib/shopify-katalog";
 import { fetchJson } from "@/lib/fetch-json";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Checkbox } from "@/components/ui/checkbox";
@@ -449,7 +451,7 @@ const ProductRow = memo(function ProductRow({
   onAliasChange: (value: string) => void;
   onAliasCommit: () => void;
   onAliasCancel: () => void;
-  onMatch: (productId: string, productName: string, platform: "trendyol" | "hepsiburada" | "n11") => void;
+  onMatch: (productId: string, productName: string, platform: PlatformKey) => void;
   onToggleHidden: (id: string, hidden: boolean) => void;
   onDelete: (id: string, name: string) => void;
   onToggleMadeToOrder: (id: string, value: boolean) => void;
@@ -696,13 +698,6 @@ const ProductRow = memo(function ProductRow({
               </TableCell>
             );
           }
-          if (platform === "shopify") {
-            return (
-              <TableCell key={platform} className="text-center">
-                <span className="text-[10px] text-muted-foreground/40">—</span>
-              </TableCell>
-            );
-          }
           return (
             <TableCell key={platform} className="text-center">
               <Button
@@ -710,7 +705,7 @@ const ProductRow = memo(function ProductRow({
                 size="sm"
                 className="h-7 rounded-lg border-white/10 bg-white/[0.03] px-2 text-[11px] transition hover:bg-[#7A7EFF]/15 hover:text-foreground active:scale-95"
                 title={`Bu ürünü ${PLATFORM_LABEL[platform]} ilanıyla eşleştir`}
-                onClick={() => onMatch(product.id, product.name, platform as "trendyol" | "hepsiburada" | "n11")}
+                onClick={() => onMatch(product.id, product.name, platform)}
               >
                 <Link2 className="h-3 w-3 mr-1" />
                 Eşleştir
@@ -1141,7 +1136,7 @@ export default function ProductsPage() {
   const [matchModal, setMatchModal] = useState<{
     productId: string;
     productName: string;
-    platform: "trendyol" | "hepsiburada" | "n11";
+    platform: PlatformKey;
   } | null>(null);
   const queryClient = useQueryClient();
 
@@ -1582,7 +1577,7 @@ export default function ProductsPage() {
     setAliasEdit(null);
   }, []);
   const handleMatch = useCallback(
-    (productId: string, productName: string, platform: "trendyol" | "hepsiburada" | "n11") =>
+    (productId: string, productName: string, platform: PlatformKey) =>
       setMatchModal({ productId, productName, platform }),
     []
   );
@@ -2944,7 +2939,14 @@ export default function ProductsPage() {
       </Dialog>
 
       {/* Manuel match modal */}
-      {matchModal && (
+      {matchModal?.platform === "shopify" && (
+        <ShopifySecModal
+          productId={matchModal.productId}
+          productName={matchModal.productName}
+          onClose={() => setMatchModal(null)}
+        />
+      )}
+      {matchModal && matchModal.platform !== "shopify" && (
         <MatchListingModal
           productId={matchModal.productId}
           productName={matchModal.productName}

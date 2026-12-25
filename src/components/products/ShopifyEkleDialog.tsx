@@ -34,6 +34,8 @@ import { fetchJson } from "@/lib/fetch-json";
 import { formatCurrency } from "@/lib/format";
 import { cn } from "@/lib/utils";
 import {
+  SHOPIFY_KATALOG_ANAHTARI,
+  SHOPIFY_OZET_ANAHTARI,
   varyantTamAdi,
   type FarkUrunu,
   type FarkVaryanti,
@@ -43,9 +45,6 @@ import {
 
 type KatalogYaniti = { bagli: false } | ({ bagli: true; magaza: string } & KatalogFarki);
 type Sekme = "yeni" | "kalkan" | "gizli";
-
-export const SHOPIFY_KATALOG_ANAHTARI = ["shopify-katalog"] as const;
-export const SHOPIFY_OZET_ANAHTARI = ["shopify-katalog-ozet"] as const;
 
 /** Tek istekte en fazla bu kadar ürün (ilerleme çubuğu dilim dilim dolar). */
 const DILIM = 5;
