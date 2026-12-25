@@ -16,6 +16,8 @@ import { toast } from "sonner";
 import { fetchJson } from "@/lib/fetch-json";
 import { PazaryeriGorseli } from "./pazaryeri-gorseli";
 import { n11IlanlariniEsitle } from "@/lib/n11-esitle-istemci";
+import { useHavuzTazeleme } from "./havuz-tazeleme";
+import { HavuzTazelemeCubugu } from "./havuz-tazeleme-cubugu";
 
 interface UnmatchedListing {
   id: string;
@@ -25,6 +27,7 @@ interface UnmatchedListing {
   price: number;
   stock: number;
   imageUrl: string | null;
+  lastSeenAt?: string | null;
 }
 
 /**
@@ -75,12 +78,20 @@ export function MatchListingModal({
     return () => clearTimeout(t);
   }, [search]);
 
-  const { data: unmatched = [], isLoading } = useQuery<UnmatchedListing[]>({
+  const { data: havuz, isLoading } = useQuery<UnmatchedListing[]>({
     queryKey: ["unmatched-listings", platform, debouncedSearch],
     queryFn: () =>
       fetchJson(
         `/api/unmatched-listings?platform=${platform}${debouncedSearch ? `&search=${encodeURIComponent(debouncedSearch)}` : ""}`
       ),
+  });
+
+  const unmatched = havuz ?? [];
+  const { tazeleniyor, tazele } = useHavuzTazeleme({
+    platform,
+    liste: havuz,
+    aramaBos: debouncedSearch === "",
+    basariMetni: `${platformLabel} listesi tazelendi`,
   });
 
   const match = useMutation({
@@ -138,21 +149,6 @@ export function MatchListingModal({
     onError: (e: unknown) => toast.error(e instanceof Error ? e.message : "Eşleştirilemedi"),
   });
 
-  const refreshPool = useMutation({
-    mutationFn: () =>
-      fetchJson(`/api/${platform}/sync-products`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ mode: "add-new" }),
-      }),
-    onSuccess: () => {
-      qc.invalidateQueries({ queryKey: ["unmatched-listings"] });
-      qc.invalidateQueries({ queryKey: ["products"] });
-      toast.success(`${platformLabel} listesi tazelendi`);
-    },
-    onError: (e: Error) => toast.error(e.message),
-  });
-
   // Windowed render: 300+ listing'i tek seferde DOM'a basmak modalı kasıyordu → başta 60, scroll'da artar.
   const [visibleWindow, setVisibleWindow] = useState({ search: "", count: 60 });
   const visibleCount = visibleWindow.search === debouncedSearch ? visibleWindow.count : 60;
@@ -165,7 +161,7 @@ export function MatchListingModal({
           <DialogTitle>{platformLabel} Ürünü Eşleştir</DialogTitle>
           <p className="text-xs text-muted-foreground mt-1">
             <strong className="text-foreground line-clamp-1">{productName}</strong>{" "}
-            ürününe bağlanacak {platformLabel} listing&apos;ini seç.
+            {`ürününe bağlanacak ${platformLabel} ilanını seç.`}
           </p>
         </DialogHeader>
 
@@ -210,14 +206,15 @@ export function MatchListingModal({
           <Button
             variant="outline"
             size="sm"
-            disabled={refreshPool.isPending}
-            onClick={() => refreshPool.mutate()}
+            disabled={tazeleniyor}
+            onClick={tazele}
             title={`${platformLabel}'dan güncel ürün listesini çek`}
           >
-            <RefreshCw className={`h-4 w-4 mr-1.5 ${refreshPool.isPending ? "animate-spin" : ""}`} />
-            {refreshPool.isPending ? "Tazeleniyor…" : "Tazele"}
+            <RefreshCw className={`h-4 w-4 mr-1.5 ${tazeleniyor ? "animate-spin motion-reduce:animate-none" : ""}`} />
+            {tazeleniyor ? "Tazeleniyor…" : "Tazele"}
           </Button>
         </div>
+        <HavuzTazelemeCubugu acik={tazeleniyor} />
 
         <div
           className="flex-1 overflow-y-auto -mx-2 px-2"
@@ -239,7 +236,7 @@ export function MatchListingModal({
             <div className="py-8 text-center text-sm text-muted-foreground">
               {search
                 ? `"${search}" için sonuç yok`
-                : `Eşleşmemiş ${platformLabel} listing'i bulunmuyor. Önce ${platformLabel} ürünlerini senkronize et.`}
+                : `Eşleşmemiş ${platformLabel} ilanı yok. Yeni eklediysen Tazele'ye bas.`}
             </div>
           ) : (
             <div className="space-y-1">

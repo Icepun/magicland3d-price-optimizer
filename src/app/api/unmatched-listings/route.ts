@@ -49,7 +49,9 @@ export async function GET(req: NextRequest) {
   }
 
   const where = `WHERE ${filters.join(" AND ")}`;
-  const sql = `SELECT u.* FROM UnmatchedListing u ${where} ORDER BY u.lastSeenAt DESC LIMIT 200`;
+  // Sıra tazelemede DEĞİŞMEZ (ilk görülme + ad): pencere açıkken liste yenilenince satırlar tıklanacak
+  // yerden kaymasın. lastSeenAt her tazelemede yeniden yazıldığı için sıralamada kullanılmaz.
+  const sql = `SELECT u.* FROM UnmatchedListing u ${where} ORDER BY u.createdAt DESC, u.name, u.id LIMIT 200`;
   const items = await prisma.$queryRawUnsafe<UnmatchedRow[]>(sql, ...params);
 
   return NextResponse.json(items);

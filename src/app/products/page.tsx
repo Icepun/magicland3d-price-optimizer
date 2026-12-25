@@ -42,6 +42,8 @@ import { n11IlanlariniEsitle } from "@/lib/n11-esitle-istemci";
 import { PazaryeriGorseli } from "@/components/products/pazaryeri-gorseli";
 import { ShopifyEkleDialog } from "@/components/products/ShopifyEkleDialog";
 import { ShopifySecModal } from "@/components/products/ShopifySecModal";
+import { useHavuzTazeleme } from "@/components/products/havuz-tazeleme";
+import { HavuzTazelemeCubugu } from "@/components/products/havuz-tazeleme-cubugu";
 import { SHOPIFY_OZET_ANAHTARI } from "@/lib/shopify-katalog";
 import { fetchJson } from "@/lib/fetch-json";
 import { Skeleton } from "@/components/ui/skeleton";
@@ -3012,7 +3014,7 @@ function MarketplaceAddModal({
     [qc]
   );
 
-  const { data: unmatched = [], isLoading, isError: havuzHatasi, refetch: havuzuYenidenDene, isFetching: havuzYukleniyor } = useQuery<
+  const { data: havuz, isLoading, isError: havuzHatasi, refetch: havuzuYenidenDene, isFetching: havuzYukleniyor } = useQuery<
     Array<{
       id: string;
       barcode: string;
@@ -3021,6 +3023,7 @@ function MarketplaceAddModal({
       price: number;
       stock: number;
       imageUrl: string | null;
+      lastSeenAt?: string | null;
     }>
   >({
     queryKey: ["unmatched-listings", platform, debouncedSearch],
@@ -3028,6 +3031,13 @@ function MarketplaceAddModal({
       fetchJson(
         `/api/unmatched-listings?platform=${platform}${debouncedSearch ? `&search=${encodeURIComponent(debouncedSearch)}` : ""}`
       ),
+  });
+  const unmatched = havuz ?? [];
+  const { tazeleniyor, tazele } = useHavuzTazeleme({
+    platform,
+    liste: configured.length ? havuz : undefined,
+    aramaBos: debouncedSearch === "",
+    basariMetni: "Pazaryeri listesi tazelendi",
   });
 
   const promote = useMutation({
@@ -3050,20 +3060,6 @@ function MarketplaceAddModal({
       qc.invalidateQueries({ queryKey: ["products"], refetchType: "none" });
       qc.invalidateQueries({ queryKey: ["dashboard"] });
       toast.success("Ürün eklendi");
-    },
-    onError: (e: Error) => toast.error(e.message),
-  });
-
-  const refreshPool = useMutation({
-    mutationFn: () =>
-      fetchJson(`/api/${platform}/sync-products`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ mode: "add-new" }),
-      }),
-    onSuccess: () => {
-      qc.invalidateQueries({ queryKey: ["unmatched-listings"] });
-      toast.success("Pazaryeri listesi tazelendi");
     },
     onError: (e: Error) => toast.error(e.message),
   });
@@ -3123,14 +3119,15 @@ function MarketplaceAddModal({
               <Button
                 variant="outline"
                 size="sm"
-                disabled={refreshPool.isPending}
-                onClick={() => refreshPool.mutate()}
+                disabled={tazeleniyor}
+                onClick={tazele}
                 title={`${platformLabel}'dan güncel ürün listesini çek`}
               >
-                <RefreshCw className={`h-4 w-4 mr-1.5 ${refreshPool.isPending ? "animate-spin" : ""}`} />
-                {refreshPool.isPending ? "Tazeleniyor…" : "Tazele"}
+                <RefreshCw className={`h-4 w-4 mr-1.5 ${tazeleniyor ? "animate-spin motion-reduce:animate-none" : ""}`} />
+                {tazeleniyor ? "Tazeleniyor…" : "Tazele"}
               </Button>
             </div>
+            <HavuzTazelemeCubugu acik={tazeleniyor} />
 
             <div
               className="flex-1 overflow-y-auto -mx-2 px-2"

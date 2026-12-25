@@ -11,6 +11,7 @@ import { jsonError } from "@/lib/api-error";
 import { ensureRuntimeSchema } from "@/lib/runtime-schema";
 import { nowDbDateSql } from "@/lib/sqlite-date";
 import { hbGorselleriTopla } from "@/lib/hepsiburada-gorsel";
+import { hbKullanilirIlanlar } from "@/lib/hepsiburada-ilan";
 
 /**
  * Hepsiburada ürün/listing senkronu (Shopify ana ürün kaynağı):
@@ -19,8 +20,8 @@ import { hbGorselleriTopla } from "@/lib/hepsiburada-gorsel";
  *  - "refresh-prices": mevcut HB listing'lerinde değişen fiyat/stok'u yaz.
  *  - "full":           ikisi birden.
  *
- * SADECE AKTİF ürünler: satışta + tükenen (stok 0). Satıcı-kapalı (deactivationReasons "ByMerchant"),
- * kilitli (isLocked), askıda/dondurulmuş (isSuspended/isFrozen) ATLANIR.
+ * SADECE AKTİF ürünler: satışta + tükenen (stok 0). Hangi ilanın sayıldığı ve mağaza kapalıyken ne
+ * olduğu: lib/hepsiburada-ilan.
  *
  * İSİM/BARKOD: Listing API'si sadece sku/fiyat/stok verir → ürün ADI + HB barkodu KATALOG'tan
  * (all-products-of-merchant) merchantSku ile join edilir. GÖRSEL: katalog yalnız dosya adı verir →
@@ -71,15 +72,6 @@ function arrField(res: any, keys: string[]): any[] {
   return [];
 }
 
-/** Listing AKTİF mi? Kilitli/askıda/dondurulmuş VEYA satıcı-kapalı (ByMerchant) → HARİÇ.
- *  Boş deactivationReasons (satışta) veya sadece stok/fiyat-0 (tükendi) → DAHİL. (Canlı veriyle doğrulandı.) */
-function isActiveHbListing(item: any): boolean {
-  if (item?.isLocked === true || item?.isSuspended === true || item?.isFrozen === true) return false;
-  const reasons = Array.isArray(item?.deactivationReasons) ? item.deactivationReasons : [];
-  if (reasons.includes("ByMerchant")) return false;
-  return true;
-}
-
 interface CatalogInfo { productName: string; barcode: string; categoryName: string }
 
 export async function POST(req: NextRequest) {
@@ -119,6 +111,7 @@ export async function POST(req: NextRequest) {
     // ucunda en çok 50); "istenenden az geldiyse son sayfa" varsayımı listenin geri kalanını
     // sessizce kaybettirirdi. totalCount yoksa eski kural.
     const fetched = new Map<string, FetchedHb>();
+    const hamIlanlar: any[] = [];
     let offset = 0;
     for (let page = 0; page < input.maxPages; page += 1) {
       const res = (await client.listListings({ offset, limit: input.limit })) as any;
@@ -126,23 +119,28 @@ export async function POST(req: NextRequest) {
       if (items.length === 0) break;
       offset += items.length;
       const toplam = Number(res?.totalCount ?? res?.total ?? res?.data?.totalCount);
-      for (const it of items as any[]) {
-        if (!isActiveHbListing(it)) continue;
-        const msku = firstStr(it.merchantSku, it.stockCode, it.sku);
-        if (!msku || fetched.has(msku)) continue;
-        const cat = catalog.get(msku);
-        fetched.set(msku, {
-          merchantSku: msku,
-          hbBarcode: firstStr(cat?.barcode, it.barcode) || msku,
-          hbSku: firstStr(it.hepsiburadaSku, it.listingId, it.productId) || msku,
-          name: firstStr(cat?.productName) || msku,
-          categoryName: firstStr(cat?.categoryName) || "Hepsiburada",
-          // Fiyat alanı yoksa NaN (bilinmiyor) — 0 sayılmaz; aşağıda yazılmaz.
-          price: fiyatOku(it.price ?? it.salePrice ?? it.listingPrice),
-          stock: Math.max(0, Math.floor(num(it.availableStock ?? it.stock ?? it.quantity))),
-        });
-      }
+      hamIlanlar.push(...items);
       if (Number.isFinite(toplam) && toplam > 0 ? offset >= toplam : items.length < input.limit) break;
+    }
+    // Süzgeç bütün liste gelince uygulanır: mağazanın kapalı olduğu ancak tamamına bakınca anlaşılır.
+    for (const it of hbKullanilirIlanlar(hamIlanlar)) {
+      const msku = firstStr(it.merchantSku, it.stockCode, it.sku);
+      if (!msku || fetched.has(msku)) continue;
+      const cat = catalog.get(msku);
+      fetched.set(msku, {
+        merchantSku: msku,
+        hbBarcode: firstStr(cat?.barcode, it.barcode) || msku,
+        hbSku: firstStr(it.hepsiburadaSku, it.listingId, it.productId) || msku,
+        name: firstStr(cat?.productName) || msku,
+        categoryName: firstStr(cat?.categoryName) || "Hepsiburada",
+        // Fiyat alanı yoksa NaN (bilinmiyor) — 0 sayılmaz; aşağıda yazılmaz.
+        price: fiyatOku(it.price ?? it.salePrice ?? it.listingPrice),
+        stock: Math.max(0, Math.floor(num(it.availableStock ?? it.stock ?? it.quantity))),
+      });
+    }
+    // Hiç ilan gelmediyse "tazelendi" / "fiyatlar güncel" denmez: 25 Ara 2026'ya dek boş yanıt başarı sayılıyordu.
+    if (fetched.size === 0) {
+      throw new Error("Hepsiburada'dan ilan gelmedi. Liste ve fiyatlar değişmedi.");
     }
 
     async function refreshPrices() {
