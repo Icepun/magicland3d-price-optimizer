@@ -30,6 +30,7 @@ import { Checkbox } from "@/components/ui/checkbox";
 import { Progress } from "@/components/ui/progress";
 import { Skeleton } from "@/components/ui/skeleton";
 import { AnimatedNumber } from "@/components/ui/animated-number";
+import { aramaSuzgeci } from "@/core/arama";
 import { fetchJson } from "@/lib/fetch-json";
 import { formatCurrency } from "@/lib/format";
 import { cn } from "@/lib/utils";
@@ -77,10 +78,6 @@ function kucukGorsel(url: string | null, genislik = 160): string | null {
   if (!url) return null;
   if (!/cdn\.shopify\.com|\/cdn\/shop\//.test(url)) return url;
   return `${url}${url.includes("?") ? "&" : "?"}width=${genislik}`;
-}
-
-function normalize(s: string): string {
-  return s.toLocaleLowerCase("tr").normalize("NFD").replace(/[̀-ͯ]/g, "");
 }
 
 function tarihKisa(iso: string | null): string | null {
@@ -297,10 +294,10 @@ export function ShopifyEkleDialog({ onClose, ilkSekme = "yeni" }: { onClose: () 
     }
   }
 
-  const q = normalize(arama.trim());
-  const eslesir = (metin: string) => !q || normalize(metin).includes(q);
+  const uyar = aramaSuzgeci(arama);
+  const eslesir = (metin: string) => uyar(metin);
   const yeniListe = (fark?.yeni ?? []).filter(
-    (u) => !cikanlar.has(u.id) && (eslesir(u.baslik) || u.varyantlar.some((v) => eslesir(v.etiket)))
+    (u) => !cikanlar.has(u.id) && uyar(u.baslik, ...u.varyantlar.map((v) => v.etiket))
   );
   const kalkanListe = (fark?.kalkan ?? []).filter((k) => !cikanlar.has(k.urunId) && eslesir(k.ad));
   const gizliListe = (fark?.gizli ?? []).filter((u) => !cikanlar.has(`gizli:${u.id}`) && eslesir(u.baslik));
@@ -439,8 +436,8 @@ export function ShopifyEkleDialog({ onClose, ilkSekme = "yeni" }: { onClose: () 
                 yeniListe.length === 0 ? (
                   <BosDurum
                     ikon={<CheckCircle2 className="h-9 w-9 text-emerald-500" />}
-                    baslik={q ? `"${arama}" için sonuç yok` : "Mağazandaki bütün ürünler uygulamada"}
-                    aciklama={q ? undefined : "Shopify'a yeni ürün ekleyince burada görünür."}
+                    baslik={arama.trim() ? `"${arama}" için sonuç yok` : "Mağazandaki bütün ürünler uygulamada"}
+                    aciklama={arama.trim() ? undefined : "Shopify'a yeni ürün ekleyince burada görünür."}
                   />
                 ) : (
                   <div className="space-y-2">

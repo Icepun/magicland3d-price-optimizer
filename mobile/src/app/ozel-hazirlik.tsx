@@ -12,6 +12,7 @@ import {
   Button, Chip, EmptyState, ErrorState, Glass, Input, Pill, PressableScale,
   Progress, Screen, SearchInput, ShimmerList, SubHeader, Tint, Txt,
 } from "@/components/kit";
+import { aramaSuzgeci } from "@/core/arama";
 import { getDashboardData } from "@/lib/db/dashboard";
 import {
   stantAdetKaydet, stantKalemleri, stantListeleri, stantOlustur, stantSiraKaydet, stantUrunEkle, type StantKalemi,
@@ -71,9 +72,9 @@ export default function OzelHazirlikScreen() {
   const adaylar = useMemo(() => {
     if (pencere !== "urun") return [];
     const ekli = new Set(detay.data?.map(k => k.productId));
-    const q = urunAra.trim().toLocaleLowerCase("tr-TR");
+    const uyar = aramaSuzgeci(urunAra);
     return katalog.data?.filter(p => !ekli.has(p.id) &&
-      [p.name, p.variantLabel].join(" ").toLocaleLowerCase("tr-TR").includes(q)) ?? [];
+      uyar(p.name, p.variantLabel)) ?? [];
   }, [detay.data, katalog.data, pencere, urunAra]);
 
   function listeSec(yeni: string) {

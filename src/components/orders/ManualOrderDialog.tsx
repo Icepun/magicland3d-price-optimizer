@@ -48,6 +48,7 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { LabeledSelect } from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
+import { aramaSuzgeci } from "@/core/arama";
 
 type ManualOrderMode = "catalog" | "freeform";
 
@@ -828,21 +829,10 @@ export function ManualOrderDialog({
   }, [costRates, filamentById, form.freeformItems]);
 
   const productResults = useMemo(() => {
-    const query = productSearch.trim().toLocaleLowerCase("tr-TR");
-    if (!query) return [];
+    if (!productSearch.trim()) return [];
+    const uyar = aramaSuzgeci(productSearch);
     return products
-      .filter((product) =>
-        [
-          product.name,
-          product.alias,
-          product.variantLabel,
-          product.variantGroupName,
-        ]
-          .filter(Boolean)
-          .some((value) =>
-            String(value).toLocaleLowerCase("tr-TR").includes(query)
-          )
-      )
+      .filter((product) => uyar(product.name, product.alias, product.variantLabel, product.variantGroupName))
       .slice(0, 10);
   }, [productSearch, products]);
 

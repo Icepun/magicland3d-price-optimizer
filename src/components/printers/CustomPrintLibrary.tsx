@@ -27,6 +27,7 @@ import {
 } from "@/components/printers/print-flow";
 import { startBackgroundPrint } from "@/lib/print-jobs";
 import { dedupeFiles, familyDisplayName, printerFamilyKey } from "@/core/printers/printer-family";
+import { aramaSuzgeci } from "@/core/arama";
 
 /** Yazıcılar sayfasının canlı yazıcı listesinden (PanelPrinter) gereken alanlar. */
 export interface LivePrinter {
@@ -158,11 +159,11 @@ export function CustomPrintLibrary({ printers, onClose }: { printers: LivePrinte
   }, [items, canliAile]);
 
   const filtered = useMemo(() => {
-    const query = q.trim().toLocaleLowerCase("tr-TR");
+    const uyar = aramaSuzgeci(q);
     let list = items.filter(
       (it) =>
         (!printerFilter || aileOf(it) === printerFilter) &&
-        (!query || it.originalName.toLocaleLowerCase("tr-TR").includes(query))
+        uyar(it.originalName)
     );
     if (sortBySize) list = [...list].sort((a, b) => b.sizeBytes - a.sizeBytes);
     return list; // varsayılan sıralama API'den: en yeni üstte

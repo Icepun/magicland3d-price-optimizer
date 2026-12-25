@@ -31,6 +31,7 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { ProductImageEditorDialog } from "@/components/products/ProductImageEditorDialog";
 import { fetchJson } from "@/lib/fetch-json";
 import { formatCurrency, cn } from "@/lib/utils";
+import { aramaSuzgeci } from "@/core/arama";
 
 interface VMember {
   id: string;
@@ -633,10 +634,10 @@ function VariantPicker({
   const exclude = useMemo(() => new Set(excludeIds), [excludeIds]);
   const list = useMemo(() => {
     const all = Array.isArray(data) ? data : [];
-    const query = debouncedQ.trim().toLocaleLowerCase("tr-TR");
+    const uyar = aramaSuzgeci(debouncedQ);
     return all
       .filter((p) => !exclude.has(p.id))
-      .filter((p) => !query || p.name.toLocaleLowerCase("tr-TR").includes(query))
+      .filter((p) => uyar(p.name))
       .slice(0, 50);
   }, [data, debouncedQ, exclude]);
 

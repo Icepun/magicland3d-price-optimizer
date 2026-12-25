@@ -1,3 +1,4 @@
+import { aramaMetni } from "@/core/arama";
 import { normalizeMatchKey } from "@/core/order-match";
 import type { ShopifyProduct } from "@/services/shopify-client";
 
@@ -433,17 +434,8 @@ export interface BaglamaAdayi {
 const BENZER_AZAMI_URUN = 3;
 const BENZER_ESIGI = 0.5;
 
-/** Arama ve ad kıyası için sade metin: küçük harf, Türkçe işaretler düz ("Işık" = "isik"). */
-export function sadeMetin(s: string): string {
-  return s
-    .toLocaleLowerCase("tr")
-    .normalize("NFD")
-    .replace(/[\u0300-\u036f]/g, "")
-    .replace(/ı/g, "i");
-}
-
 function sozcukler(s: string): Set<string> {
-  return new Set(sadeMetin(s).split(/[^a-z0-9]+/).filter((w) => w.length > 2));
+  return new Set(aramaMetni(s).split(/[^a-z0-9]+/).filter((w) => w.length > 2));
 }
 
 /**

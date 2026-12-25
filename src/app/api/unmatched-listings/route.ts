@@ -1,6 +1,9 @@
 import { NextRequest, NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
 import { ensureRuntimeSchema } from "@/lib/runtime-schema";
+import { aramaSuzgeci } from "@/core/arama";
+
+const AZAMI_SATIR = 200;
 
 interface UnmatchedRow {
   id: string;
@@ -42,17 +45,14 @@ export async function GET(req: NextRequest) {
     filters.push("u.platform = ?");
     params.push(platform);
   }
-  if (search) {
-    filters.push("(u.barcode LIKE ? OR u.externalSku LIKE ? OR u.name LIKE ?)");
-    const like = `%${search}%`;
-    params.push(like, like, like);
-  }
 
   const where = `WHERE ${filters.join(" AND ")}`;
   // Sıra tazelemede DEĞİŞMEZ (ilk görülme + ad): pencere açıkken liste yenilenince satırlar tıklanacak
   // yerden kaymasın. lastSeenAt her tazelemede yeniden yazıldığı için sıralamada kullanılmaz.
-  const sql = `SELECT u.* FROM UnmatchedListing u ${where} ORDER BY u.createdAt DESC, u.name, u.id LIMIT 200`;
+  const sql = `SELECT u.* FROM UnmatchedListing u ${where} ORDER BY u.createdAt DESC, u.name, u.id`;
   const items = await prisma.$queryRawUnsafe<UnmatchedRow[]>(sql, ...params);
 
-  return NextResponse.json(items);
+  // Arama veritabanında DEĞİL burada: SQLite Türkçe harfte büyük/küçük ayırır (bkz. core/arama).
+  const uyar = aramaSuzgeci(search ?? "");
+  return NextResponse.json(items.filter((u) => uyar(u.name, u.barcode, u.externalSku)).slice(0, AZAMI_SATIR));
 }

@@ -8,6 +8,7 @@ import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/u
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Skeleton } from "@/components/ui/skeleton";
+import { aramaSuzgeci } from "@/core/arama";
 import { fetchJson } from "@/lib/fetch-json";
 import { formatCurrency } from "@/lib/format";
 import { patchProductsInCache } from "@/lib/products-cache";
@@ -15,7 +16,6 @@ import {
   SHOPIFY_KATALOG_ANAHTARI,
   SHOPIFY_OZET_ANAHTARI,
   baglamaAdaylari,
-  sadeMetin,
   type BaglamaAdayi,
   type KatalogFarki,
 } from "@/lib/shopify-katalog";
@@ -45,7 +45,7 @@ export function ShopifySecModal({
 }) {
   const qc = useQueryClient();
   const [arama, setArama] = useState("");
-  const aranan = useDeferredValue(sadeMetin(arama.trim()));
+  const aranan = useDeferredValue(arama.trim());
   const [pencere, setPencere] = useState({ aranan: "", adet: SAYFA });
   const [baglandi, setBaglandi] = useState<string | null>(null);
 
@@ -61,12 +61,8 @@ export function ShopifySecModal({
     [data, productId, productName]
   );
   const suzulen = useMemo(() => {
-    if (!aranan) return adaylar;
-    const parcalar = aranan.split(/\s+/);
-    return adaylar.filter((a) => {
-      const metin = sadeMetin(`${a.ad} ${a.sku ?? ""} ${a.barkod ?? ""}`);
-      return parcalar.every((p) => metin.includes(p));
-    });
+    const uyar = aramaSuzgeci(aranan);
+    return adaylar.filter((a) => uyar(a.ad, a.sku, a.barkod));
   }, [adaylar, aranan]);
 
   const adet = pencere.aranan === aranan ? pencere.adet : SAYFA;

@@ -74,6 +74,7 @@ import {
 import {
   NO_PENDING, addPending, pendingFor, removePending, type PendingMap,
 } from "./pending-actions";
+import { aramaSuzgeci } from "@/core/arama";
 
 // 3B izleyici three (~539KB) çeker → yalnız açıldığında yüklensin.
 // Parça inerken ekran BOŞ kalmasın: tıklamanın işe yaradığı anında görünsün.
@@ -3611,8 +3612,8 @@ function MatchModal({ target, onClose }: { target: { id: string; filename: strin
 
   const list = useMemo(() => {
     const all = Array.isArray(data) ? data : [];
-    const query = q.trim().toLocaleLowerCase("tr-TR");
-    return all.filter((p) => !query || p.name.toLocaleLowerCase("tr-TR").includes(query)).slice(0, 50);
+    const uyar = aramaSuzgeci(q);
+    return all.filter((p) => uyar(p.name)).slice(0, 50);
   }, [data, q]);
 
   const match = useMutation({
@@ -3800,8 +3801,8 @@ function StartModal({ target, onClose }: { target: { id: string; name: string; b
 
   const nodes = useMemo(() => buildPickNodes(data?.models ?? []), [data]);
   const filtered = useMemo(() => {
-    const query = q.trim().toLocaleLowerCase("tr-TR");
-    return (query ? nodes.filter((n) => n.searchText.includes(query)) : nodes).slice(0, 200);
+    const uyar = aramaSuzgeci(q);
+    return nodes.filter((n) => uyar(n.searchText)).slice(0, 200);
   }, [nodes, q]);
 
   const openNode = nodes.find((n) => n.key === openKey) ?? null;

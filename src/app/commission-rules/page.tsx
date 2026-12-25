@@ -28,6 +28,7 @@ import { formatCurrency, formatNumber } from "@/lib/format";
 import { komisyonYuzdeMetni } from "@/core/komisyon-kurali-donem";
 import { komisyonOzeti, type KomisyonSiparisi } from "@/lib/komisyon-ozeti";
 import { PLATFORM_RENGI } from "@/lib/platform-renkleri";
+import { aramaSuzgeci } from "@/core/arama";
 
 interface CommissionRule {
   id: string;
@@ -360,13 +361,8 @@ export default function CommissionRulesPage() {
   });
 
   const aranan = useMemo(() => {
-    const q = search.trim().toLocaleLowerCase("tr-TR");
-    if (!q) return rules;
-    return rules.filter((rule) =>
-      [rule.name, rule.categoryName]
-        .filter(Boolean)
-        .some((value) => String(value).toLocaleLowerCase("tr-TR").includes(q))
-    );
+    const uyar = aramaSuzgeci(search);
+    return rules.filter((rule) => uyar(rule.name, rule.categoryName));
   }, [rules, search]);
   // Yürürlükteki kurallar listede; kapanmış dönemler geçmiş siparişler için ayrı, kapalı bölümde.
   const filteredRules = useMemo(() => aranan.filter((r) => yururlukte(r)), [aranan]);

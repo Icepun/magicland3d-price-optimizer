@@ -54,6 +54,7 @@ import { Label } from "@/components/ui/label";
 import { Skeleton } from "@/components/ui/skeleton";
 import { EmptyState } from "@/components/ui/empty-state";
 import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
+import { aramaSuzgeci } from "@/core/arama";
 
 const KART = "rounded-2xl bg-card ring-1 ring-white/[0.07] shadow-[0_1px_0_0_rgba(255,255,255,0.04)_inset,0_18px_40px_-28px_rgba(0,0,0,0.8)]";
 const GIRDI = "h-8 rounded-lg border-white/[0.08] bg-white/[0.03] tabular-nums dark:bg-white/[0.03] focus-visible:border-[#7A7EFF]/50 focus-visible:ring-[#7A7EFF]/25";
@@ -805,10 +806,10 @@ function UrunSecici({
   const [secili, setSecili] = useState<Set<string>>(new Set());
 
   const sonuclar = useMemo(() => {
-    const q = arama.trim().toLocaleLowerCase("tr");
+    const uyar = aramaSuzgeci(arama);
     return (data ?? [])
       .filter((u) => !mevcut.has(u.id))
-      .filter((u) => !q || `${u.name} ${u.variantLabel ?? ""}`.toLocaleLowerCase("tr").includes(q))
+      .filter((u) => uyar(u.name, u.variantLabel))
       .slice(0, 200);
   }, [data, arama, mevcut]);
 

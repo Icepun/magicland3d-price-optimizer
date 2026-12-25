@@ -7,6 +7,7 @@
  * görmek ve onlar bitmeye yaklaşınca sipariş vermem gerektiğini görmek." Açık makaralar
  * yazıcılarda; burada sayılmazlar. Tüketim kaydı, makara maliyeti ve "aç" işlemi kaldırıldı.
  */
+import { aramaSuzgeci } from "./arama";
 import {
   FILAMENT_COLORS, esikBul, filamentAyarlariniCoz, groupSpools, parseGroupKey, titleFromKey,
   type FilamentAyarlari, type FilamentGroup, type SpoolLike, type WatchedGroup,
@@ -192,9 +193,9 @@ export function renkCipleri(
 
 /** Filtre — "sadece bitenleri gör" artık eşiği bozmadan yapılabiliyor. */
 export function filtrele(cipler: RenkCip[], filtre: StokFiltre, arama: string): RenkCip[] {
-  const q = arama.trim().toLocaleLowerCase("tr-TR");
+  const uyar = aramaSuzgeci(arama);
   return cipler.filter((c) => {
-    if (q && !c.colorName.toLocaleLowerCase("tr-TR").includes(q)) return false;
+    if (!uyar(c.colorName)) return false;
     if (filtre === "biten") return c.durum === "biten";
     if (filtre === "azalan") return c.durum === "biten" || c.durum === "azalan";
     return true;

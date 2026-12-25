@@ -5,7 +5,6 @@ import {
   eklemePlani,
   katalogFarki,
   katalogUrunu,
-  sadeMetin,
   varyantKimligi,
   yoksayilanOku,
   yoksayilanYaz,
@@ -283,9 +282,5 @@ describe("var olan ürüne Shopify ilanı seçme", () => {
     const a = baglamaAdaylari(katalogFarki(katalog, [], new Set()), { id: "x", ad: "Ejderha Figürü Kırmızı" });
     expect(a.slice(0, 2).map((x) => x.varyantId)).toEqual(["52", "51"]);
     expect(a[0].ad).toBe("Ejderha Figürü — Kırmızı");
-  });
-
-  it("arama metni Türkçe işaretlere takılmaz", () => {
-    expect(sadeMetin("Işıklı ÇELENK")).toBe(sadeMetin("isikli celenk"));
   });
 });
