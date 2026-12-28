@@ -14,6 +14,7 @@ import {
 } from "@/core/printers/bambu";
 import { processSingleton } from "@/core/printers/process-singleton";
 import { EN_COK_SILME, type SilmeIlerlemesi } from "@/core/printers/silme-sonucu";
+import { kartBoyutu } from "@/core/printers/kart-boyutu";
 
 export const dynamic = "force-dynamic";
 
@@ -71,7 +72,7 @@ function bambuBolumleri(veri: BambuStorageSummary) {
  * Yazıcının YEREL depolaması: dosya listesi + kullanım.
  *  - Moonraker (Elegoo/Snapmaker): gcodes kökü + gerçek disk_usage (toplam/boş).
  *  - Bambu: kartın TAMAMI klasör klasör (baskı dosyaları, kamera kayıtları, timelapse, yazıcı
- *    günlükleri). Kapasite: yazıcı bildiriyorsa oradan, yoksa kullanıcının girdiği kart boyutu.
+ *    günlükleri). Kapasite: yazıcı bildiriyorsa oradan, yoksa seçilen boyut, o da yoksa kutu kartı (32 GB).
  */
 export async function GET(req: NextRequest, { params }: { params: Promise<{ id: string }> }) {
   try {
@@ -85,9 +86,10 @@ export async function GET(req: NextRequest, { params }: { params: Promise<{ id: 
     if (cfg.type === "bambu") {
       if (!cfg.accessCode) return NextResponse.json({ error: "Erişim kodu eksik" }, { status: 400 });
       const taze = req.nextUrl.searchParams.get("fresh") === "1";
-      const [veri, gb] = await Promise.all([bambuDokum(cfg.host, cfg.accessCode, taze), kapasiteGb(id)]);
+      const [veri, secilenGb] = await Promise.all([bambuDokum(cfg.host, cfg.accessCode, taze), kapasiteGb(id)]);
       const used = veri.folders.reduce((s, f) => s + f.bytes, 0);
-      // Yazıcı kartın boyutunu bildiriyorsa o esastır; bildirmiyorsa kullanıcının girdiği boyut.
+      // Yazıcı kartın boyutunu bildiriyorsa o esastır; sonra kullanıcının seçtiği, sonra kutu kartı.
+      const { gb, varsayildi } = kartBoyutu(secilenGb, used);
       const kart = cfg.serial ? (await getBambuStatus(cfg.host, cfg.accessCode, cfg.serial).catch(() => null))?.kart ?? null : null;
       const total = kart?.toplam ?? (gb ? Math.round(gb * 1e9) : null);
       return NextResponse.json({
@@ -100,6 +102,8 @@ export async function GET(req: NextRequest, { params }: { params: Promise<{ id: 
         capacityGb: gb,
         /** Boyutu yazıcı bildirdi: kullanıcıya sorulmaz. */
         kartOkundu: !!kart,
+        /** Kullanıcı seçmedi: yazıcının kutusundan çıkan kart varsayıldı. */
+        kartVarsayildi: !kart && varsayildi,
         ipcam: {
           count: veri.ipcamFiles.length,
           bytes: veri.ipcamFiles.reduce((s, f) => s + f.size, 0),
@@ -117,7 +121,7 @@ export async function GET(req: NextRequest, { params }: { params: Promise<{ id: 
 
 /**
  * Kart boyutunu kaydet (yalnız Bambu): body { capacityGb: number | null }.
- * null/0 → ayar silinir (gösterge yine "kullanılan"a döner).
+ * null/0 → ayar silinir (gösterge kutudan çıkan kart boyutuna döner).
  */
 export async function PUT(req: NextRequest, { params }: { params: Promise<{ id: string }> }) {
   try {

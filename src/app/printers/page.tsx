@@ -3096,10 +3096,12 @@ interface PrinterStorageResp {
   files: { name: string; size: number; modified: number | null }[];
   /** Bambu: kartın doluluğu gruplara ayrılmış (baskı dosyaları, kamera kayıtları, …). */
   parts?: { key: string; label: string; bytes: number }[];
-  /** Bambu: kullanıcının girdiği kart boyutu (GB); girilmediyse null. */
+  /** Bambu: kart boyutu (GB) — seçilen ya da kutudan çıkan; bilinmiyorsa null. */
   capacityGb?: number | null;
   /** Bambu: kartın boyutunu yazıcı bildirdi (kullanıcıya sorulmaz). */
   kartOkundu?: boolean;
+  /** Bambu: boyut seçilmedi, kutudan çıkan kart varsayıldı. */
+  kartVarsayildi?: boolean;
   /** Bambu: yazıcının kendi kamera kayıtları. */
   ipcam?: { count: number; bytes: number };
 }
@@ -3371,7 +3373,7 @@ function PrinterStorageDialog({ printerId, activeFile, onClose }: { printerId: s
 /**
  * BAMBU KARTI — gerçek doluluk, kart boyutu ve kamera kayıtları.
  *
- * Yazıcı kart boyutunu bildiriyorsa sorulmaz; bildirmiyorsa kullanıcı bir kez seçer. Doluluk kartın TAMAMI:
+ * Yazıcı kart boyutunu bildirmiyorsa kutudan çıkan 32 GB varsayılır, kullanıcı değiştirebilir. Doluluk kartın TAMAMI:
  * sahada 12,3 GB'ın 8,9 GB'ı yazıcının kendi kamera kayıtlarıydı ve eski gösterge onları hiç
  * saymıyordu (2,3 GB gösteriyordu).
  */
@@ -3444,7 +3446,7 @@ function BambuKartBolumu({ printerId, st }: { printerId: string; st: PrinterStor
             />
           </div>
           <p className="text-[11px] text-muted-foreground tabular-nums flex items-center gap-1.5">
-            {fmtKart(used)} dolu · {fmtKart(st.free ?? 0)} boş · kart {st.kartOkundu ? fmtKart(st.total ?? 0) : `${st.capacityGb} GB`}
+            {fmtKart(used)} dolu · {fmtKart(st.free ?? 0)} boş · kart {st.kartOkundu ? fmtKart(st.total ?? 0) : `${st.capacityGb} GB${st.kartVarsayildi ? " (kutudan çıkan)" : ""}`}
             {!st.kartOkundu && <button onClick={() => setBoyutSec((v) => !v)} className="ml-auto text-primary hover:underline">değiştir</button>}
           </p>
           {boyutSec && boyutSecici}
