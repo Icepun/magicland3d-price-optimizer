@@ -90,7 +90,8 @@ export async function GET(req: NextRequest, { params }: { params: Promise<{ id: 
       const used = veri.folders.reduce((s, f) => s + f.bytes, 0);
       // Yazıcı kartın boyutunu bildiriyorsa o esastır; sonra kullanıcının seçtiği, sonra kutu kartı.
       const { gb, varsayildi } = kartBoyutu(secilenGb, used);
-      const kart = cfg.serial ? (await getBambuStatus(cfg.host, cfg.accessCode, cfg.serial).catch(() => null))?.kart ?? null : null;
+      const durum = cfg.serial ? await getBambuStatus(cfg.host, cfg.accessCode, cfg.serial).catch(() => null) : null;
+      const kart = durum?.kart ?? null;
       const total = kart?.toplam ?? (gb ? Math.round(gb * 1e9) : null);
       return NextResponse.json({
         kind: "bambu",
@@ -108,6 +109,8 @@ export async function GET(req: NextRequest, { params }: { params: Promise<{ id: 
           count: veri.ipcamFiles.length,
           bytes: veri.ipcamFiles.reduce((s, f) => s + f.size, 0),
         },
+        /** Kamera her baskıyı kaydediyor mu; yazıcı bildirmediyse null (düğme çizilmez). */
+        kayitAcik: durum?.kamerakaydi ?? null,
       });
     }
 

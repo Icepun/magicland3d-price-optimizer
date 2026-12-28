@@ -9,7 +9,7 @@ import {
   moonrakerSicaklik, moonrakerExcludeObject, moonrakerExcludeObjects, moonrakerUnexcludeObject, type ExcludeSonucu,
 } from "@/core/printers/moonraker";
 import {
-  bambuControl, bambuHataTemizle, bambuIsik, bambuSetSpeedLevel, bambuSicaklik, getBambuStatus, BAMBU_SPEED_LEVELS,
+  bambuControl, bambuHataTemizle, bambuIsik, bambuKayit, bambuSetSpeedLevel, bambuSicaklik, getBambuStatus, BAMBU_SPEED_LEVELS,
 } from "@/core/printers/bambu";
 import { ISITMA_DK, isitmaKaydet } from "@/lib/on-isitma";
 import { bambuCanliIptal } from "@/lib/bambu-parts";
@@ -24,7 +24,7 @@ const Schema = z.object({
   action: z.enum([
     "pause", "resume", "cancel", "start",
     "speed", "light", "pauseAtLayer", "changeFilament",
-    "excludeObject", "unexcludeObject", "temp", "clearError",
+    "excludeObject", "unexcludeObject", "temp", "clearError", "record",
   ]),
   /** temp: hedef sıcaklıklar (0 = kapat). `kafa` yalnız U1; verilmezse hepsi. */
   nozul: z.number().optional(),
@@ -40,6 +40,8 @@ const Schema = z.object({
   speedLevel: z.number().optional(),
   /** light: true = aç, false = kapa, "toggle" = değiştir (durumu okunamayan modeller). */
   light: z.union([z.boolean(), z.literal("toggle")]).optional(),
+  /** record (yalnız Bambu): kamera her baskıyı karta kaydetsin mi. */
+  record: z.boolean().optional(),
   /** pauseAtLayer: null = duraklatmayı kaldır. */
   layer: z.number().nullable().optional(),
 });
@@ -122,6 +124,12 @@ export async function POST(req: NextRequest, { params }: { params: Promise<{ id:
         bumpBambuStatus(cfg.host, cfg.serial);
         return NextResponse.json({ ok: true });
       }
+      if (action === "record") {
+        if (body.record === undefined) return NextResponse.json({ error: "Geçersiz istek." }, { status: 400 });
+        const record = await bambuKayit(cfg.host, cfg.accessCode, cfg.serial, body.record);
+        bumpBambuStatus(cfg.host, cfg.serial);
+        return NextResponse.json({ ok: true, record });
+      }
       if (action === "clearError") {
         await bambuHataTemizle(cfg.host, cfg.accessCode, cfg.serial);
         bumpBambuStatus(cfg.host, cfg.serial);
@@ -167,6 +175,9 @@ export async function POST(req: NextRequest, { params }: { params: Promise<{ id:
       isitmaKaydet(cfg.id, !!isi.nozul || !!isi.tabla);
       bumpMoonrakerStatus(cfg.host, cfg.port);
       return NextResponse.json({ ok: true });
+    }
+    if (action === "record") {
+      return NextResponse.json({ error: "Bu yazıcıda kamera kaydı ayarı yok." }, { status: 400 });
     }
     if (action === "clearError") {
       return NextResponse.json({ error: "Bu yazıcıda uyarı ekrandan kapatılır." }, { status: 400 });

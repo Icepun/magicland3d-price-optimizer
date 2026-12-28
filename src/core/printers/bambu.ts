@@ -75,6 +75,8 @@ export interface BambuStatus {
   kart?: { toplam: number; bos: number | null } | null;
   /** Işık: açık/kapalı; yazıcı bildirmiyorsa null. */
   isik?: boolean | null;
+  /** Baskıları kendiliğinden videoya alıyor mu; bildirmiyorsa null. */
+  kamerakaydi?: boolean | null;
   /** Duraklatma/hata NEDENİ — sade Türkçe (yoksa null). */
   statusReason: string | null;
 }
@@ -484,6 +486,7 @@ export async function getBambuStatus(host: string, accessCode: string, serial: s
     activeTray: aktif,
     kafadaFilament: p.ams?.tray_now == null ? null : Number(p.ams.tray_now) !== 255,
     isik: bambuIsikDurumu(p),
+    kamerakaydi: bambuKayitDurumu(p),
     kart: bambuKartBoyutu(p),
     statusReason: bambuStatusReason(gcodeState, printError, warnings, printErrorText),
   };
@@ -750,7 +753,9 @@ function baskiRaporuBirlestir(conn: Conn, fark: Record<string, unknown>, serial:
     for (const alan of ["mc_percent", "mc_remaining_time", "layer_num", "total_layer_num",
       "print_error", "stg_cur", "mc_print_line_number", "s_obj", "gcode_start_time"]) delete p[alan];
   }
-  Object.assign(p, fark);
+  // Kamera alanı parça parça gelebilir; kayıt ayarı, içinde olmadığı bir farkla kaybolmasın.
+  const kamera = p.ipcam && fark.ipcam ? { ...(p.ipcam as object), ...(fark.ipcam as object) } : undefined;
+  Object.assign(p, fark, kamera && { ipcam: kamera });
   if (["FINISH", "IDLE", "FAILED"].includes(sonra) || hazirlik) conn.yenidenBaglanti = undefined;
   if (!etkin(sonra) || !isAdi(p)) conn.jobKey = undefined;
   else if (!conn.jobKey) {
@@ -1156,13 +1161,38 @@ export async function bambuIsik(host: string, accessCode: string, serial: string
     sequence_id: "0", command: "ledctrl", led_node: "chamber_light", led_mode: ac ? "on" : "off",
     led_on_time: 500, led_off_time: 500, loop_times: 0, interval_time: 0,
   } });
+  if (!(await rapordaGorundu(conn, serial, () => bambuIsikDurumu(conn.print) === ac))) {
+    throw new Error("Işık komutu gönderildi ama yazıcı uygulamadı.");
+  }
+  return ac;
+}
+
+/** Taze rapor iste ve koşul sağlanana kadar (en çok 6 sn) bekle. */
+async function rapordaGorundu(conn: Conn, serial: string, kosul: () => boolean): Promise<boolean> {
   publishPushall(conn, serial);
   const son = Date.now() + 6000;
   while (Date.now() < son) {
-    if (bambuIsikDurumu(conn.print) === ac) return ac;
+    if (kosul()) return true;
     await new Promise((r) => setTimeout(r, 300));
   }
-  throw new Error("Işık komutu gönderildi ama yazıcı uygulamadı.");
+  return false;
+}
+
+/** Kameranın her baskıyı karta kaydetme ayarı (`ipcam.ipcam_record`); bildirilmiyorsa null. */
+export function bambuKayitDurumu(print: Record<string, any> | undefined | null): boolean | null {
+  const d = print?.ipcam?.ipcam_record;
+  return d === "enable" ? true : d === "disable" ? false : null;
+}
+
+/** Baskı kaydını aç/kapat ve rapordan doğrula — Bambu Studio'nun gönderdiği komut. Canlı görüntüye dokunmaz. */
+export async function bambuKayit(host: string, accessCode: string, serial: string, ac: boolean): Promise<boolean> {
+  const conn = await tazeBaglanti(host, accessCode, serial);
+  if (bambuKayitDurumu(conn.print) == null) throw new Error("Bu yazıcının kamera kaydı uygulamadan yönetilemiyor.");
+  await birKezGonder(conn, serial, { camera: { sequence_id: "0", command: "ipcam_record_set", control: ac ? "enable" : "disable" } });
+  if (!(await rapordaGorundu(conn, serial, () => bambuKayitDurumu(conn.print) === ac))) {
+    throw new Error("Komut gönderildi ama yazıcı kayıt ayarını değiştirmedi.");
+  }
+  return ac;
 }
 
 /** Ekranda kalan hata uyarısını kapat (yazıcının "Tamam"ı). Süren baskıyı etkilemez. */

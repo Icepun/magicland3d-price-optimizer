@@ -16,7 +16,7 @@ vi.mock("mqtt", () => ({ default: { connect: () => {
   return c;
 } } }));
 
-import { bambuHataTemizle, bambuIsik, bambuIsikDurumu, bambuMakaraDegistir, bambuSicaklik, dropBambuConns, getBambuStatus } from "./bambu";
+import { bambuHataTemizle, bambuIsik, bambuIsikDurumu, bambuKayit, bambuKayitDurumu, bambuMakaraDegistir, bambuSicaklik, dropBambuConns, getBambuStatus } from "./bambu";
 import { amsDurumunuCoz, makaraIsisi, makaraKomutu } from "./bambu-makara";
 
 const Y = ["10.0.0.21", "12345678", "SER9"] as const;
@@ -115,6 +115,31 @@ describe("ışık, sıcaklık, uyarı", () => {
     rapor({ lights_report: [{ node: "chamber_light", mode: "on" }] });
     await vi.advanceTimersByTimeAsync(400);
     await expect(is).resolves.toBe(true);
+  });
+  it("baskı kaydı kapanır; ayar içinde olmayan kamera raporu durumu silmez", async () => {
+    expect(bambuKayitDurumu({ ipcam: {} })).toBeNull();
+    await baglan({ gcode_state: "RUNNING", ipcam: { ipcam_record: "enable", timelapse: "disable" } });
+    const is = bambuKayit(...Y, false);
+    await vi.advanceTimersByTimeAsync(100);
+    expect(komutlar()).toEqual([{ camera: { sequence_id: "0", command: "ipcam_record_set", control: "disable" } }]);
+    rapor({ ipcam: { ipcam_record: "disable" } });
+    await vi.advanceTimersByTimeAsync(400);
+    await expect(is).resolves.toBe(false);
+    rapor({ ipcam: { timelapse: "enable" } });
+    const s = getBambuStatus(...Y);
+    await vi.advanceTimersByTimeAsync(300);
+    expect((await s).kamerakaydi).toBe(false);
+  });
+  it("yazıcı kayıt ayarını uygulamazsa ya da bildirmiyorsa başarı sayılmaz", async () => {
+    await baglan({ ipcam: { ipcam_record: "enable" } });
+    const is = expect(bambuKayit(...Y, false)).rejects.toThrow(/değiştirmedi/);
+    await vi.advanceTimersByTimeAsync(7_000);
+    await is;
+    dropBambuConns(Y[0], Y[2]);
+    await baglan({});
+    const once = komutlar().length;
+    await expect(bambuKayit(...Y, false)).rejects.toThrow(/yönetilemiyor/);
+    expect(komutlar()).toHaveLength(once);
   });
   it("sıcaklık boştayken gider, basarken reddedilir", async () => {
     await baglan({});

@@ -6,6 +6,7 @@ import { TimelapseStrip } from "@/components/printers/TimelapseGallery";
 import { samePrinterEndpoint } from "@/lib/printer-public";
 import { ViewerLoadingShell } from "@/components/printers/ViewerLoadingShell";
 import { DolulukSeridi } from "@/components/printers/DolulukSeridi";
+import { silmeyiYurut, useSilmeIsi } from "@/components/printers/silme-isleri";
 import { memo, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import dynamic from "next/dynamic";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
@@ -14,7 +15,7 @@ import {
   RefreshCw, Settings2, Plus, Trash2, Pause, Play, Ban, Pencil, WifiOff,
   Check, X, Search, Package, Link2, ArrowRight, AlertTriangle,
   Upload, FileBox, Weight, ChevronLeft, ChevronRight, FolderOpen, HardDrive,
-  Lightbulb, Gauge, Rotate3d, Minus, Hourglass, Eye, RectangleHorizontal, Activity, Scissors, Camera,
+  Lightbulb, Gauge, Rotate3d, Minus, Hourglass, Eye, RectangleHorizontal, Activity, Scissors, Camera, Video,
   ArrowUpFromLine, Tag, Repeat2, Hand, Snowflake,
 } from "lucide-react";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
@@ -26,6 +27,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Skeleton } from "@/components/ui/skeleton";
+import { Switch } from "@/components/ui/switch";
 import { cn, formatCurrency } from "@/lib/utils";
 import { usePageHidden, usePrefersReducedMotion } from "@/lib/client-state";
 import { AnimatedNumber } from "@/components/ui/animated-number";
@@ -3104,6 +3106,8 @@ interface PrinterStorageResp {
   kartVarsayildi?: boolean;
   /** Bambu: yazıcının kendi kamera kayıtları. */
   ipcam?: { count: number; bytes: number };
+  /** Bambu: kamera her baskıyı kaydediyor mu; bilinmiyorsa null. */
+  kayitAcik?: boolean | null;
 }
 function fmtBytes(n: number): string {
   if (n >= 1024 ** 3) return `${(n / 1024 ** 3).toFixed(1).replace(".", ",")} GB`;
@@ -3186,6 +3190,7 @@ function PrinterStorageStrip({ printerId, accent, activeFile }: { printerId: str
     refetchOnWindowFocus: false,
   });
   const st = q.data;
+  const silme = useSilmeIsi(printerId);
   const filesBytes = useMemo(() => (st?.files ?? []).reduce((s, f) => s + f.size, 0), [st]);
   const pctUsed = st?.total && st.used != null ? Math.min(100, Math.round((st.used / st.total) * 100)) : null;
   return (
@@ -3196,7 +3201,17 @@ function PrinterStorageStrip({ printerId, accent, activeFile }: { printerId: str
         title="Yazıcı depolamasını görüntüle / temizle"
       >
         <HardDrive className="h-3.5 w-3.5 shrink-0" />
-        {q.isLoading ? (
+        {silme ? (
+          <>
+            <span className="relative h-1.5 flex-1 overflow-hidden rounded-full bg-white/[0.06]">
+              <span
+                className="absolute inset-y-0 left-0 rounded-full bg-destructive transition-[width] duration-300 ease-out"
+                style={{ width: `${silme.toplam ? Math.round((silme.biten / silme.toplam) * 100) : 0}%` }}
+              />
+            </span>
+            <span role="status" className="tabular-nums shrink-0">Siliniyor · {silme.biten} / {silme.toplam}</span>
+          </>
+        ) : q.isLoading ? (
           <Skeleton className="h-1.5 flex-1 rounded-full" />
         ) : q.isError || !st ? (
           <span className="flex-1 text-left">Depolama okunamadı</span>
@@ -3250,8 +3265,8 @@ function PrinterStorageDialog({ printerId, activeFile, onClose }: { printerId: s
     refetchOnMount: "always",
   });
   const [sel, setSel] = useState<Set<string>>(new Set());
-  const [busy, setBusy] = useState(false);
-  const [ilerleme, setIlerleme] = useState<{ biten: number; toplam: number } | null>(null);
+  const silme = useSilmeIsi(printerId); // pencere kapanıp açılsa da süren silme görünür
+  const busy = !!silme;
   const files = q.data?.files ?? [];
   const activeNorm = normFileName(activeFile);
   const isActive = (name: string) => activeNorm !== "" && normFileName(name) === activeNorm;
@@ -3264,11 +3279,9 @@ function PrinterStorageDialog({ printerId, activeFile, onClose }: { printerId: s
 
   const removeSel = async () => {
     if (!sel.size || busy) return;
-    setBusy(true);
     try {
       const istenen = [...sel];
-      setIlerleme({ biten: 0, toplam: istenen.length });
-      const j = await yazicidanSil(printerId, { files: istenen }, (biten, toplam) => setIlerleme({ biten, toplam }));
+      const j = await silmeyiYurut(printerId, "dosya", istenen.length, (ilerle) => yazicidanSil(printerId, { files: istenen }, ilerle));
       const kalan = new Set(j.kalan);
       if (kalan.size) toast.warning(`${j.deleted} dosya silindi · ${kalan.size} dosya silinemedi`);
       else if (j.blockedActive) toast.warning(`${j.deleted} dosya silindi · basılmakta olan dosya korundu`);
@@ -3283,8 +3296,6 @@ function PrinterStorageDialog({ printerId, activeFile, onClose }: { printerId: s
       toast.error(e instanceof Error ? e.message : "Silinemedi");
     } finally {
       void qc.invalidateQueries({ queryKey: ["printer-storage", printerId] });
-      setIlerleme(null);
-      setBusy(false);
     }
   };
 
@@ -3292,7 +3303,7 @@ function PrinterStorageDialog({ printerId, activeFile, onClose }: { printerId: s
   const filesBytes = files.reduce((s, f) => s + f.size, 0);
   const pctUsed = st?.total && st.used != null ? Math.min(100, Math.round((st.used / st.total) * 100)) : null;
   return (
-    <Dialog open onOpenChange={(o) => !o && !busy && onClose()}>
+    <Dialog open onOpenChange={(o) => !o && onClose()}>
       <DialogContent className="max-w-md max-h-[80vh] flex flex-col">
         <DialogHeader>
           <DialogTitle className="flex items-center gap-2"><HardDrive className="h-4 w-4 text-primary" /> Yazıcı Depolaması</DialogTitle>
@@ -3357,9 +3368,9 @@ function PrinterStorageDialog({ printerId, activeFile, onClose }: { printerId: s
             })}
           </div>
         )}
-        {ilerleme && <SilmeCubugu {...ilerleme} />}
+        {silme && <SilmeCubugu {...silme} />}
         <DialogFooter>
-          <Button variant="ghost" onClick={onClose} disabled={busy}>Kapat</Button>
+          <Button variant="ghost" onClick={onClose}>{busy ? "Arka planda devam etsin" : "Kapat"}</Button>
           <Button variant="destructive" disabled={!sel.size || busy} onClick={removeSel}>
             {busy ? <Loader2 className="h-4 w-4 mr-1.5 animate-spin" /> : <Trash2 className="h-4 w-4 mr-1.5" />}
             Sil ({sel.size}{sel.size ? ` · ${fmtBytes(selBytes)}` : ""})
@@ -3399,10 +3410,9 @@ function BambuKartBolumu({ printerId, st }: { printerId: string; st: PrinterStor
     },
     onError: (e) => toast.error(e instanceof Error ? e.message : "Kaydedilemedi"),
   });
-  const [kayitIlerleme, setKayitIlerleme] = useState<{ biten: number; toplam: number } | null>(null);
+  const silme = useSilmeIsi(printerId);
   const kayitTemizle = useMutation({
-    mutationFn: () => yazicidanSil(printerId, { ipcam: "all" }, (biten, toplam) => setKayitIlerleme({ biten, toplam })),
-    onSettled: () => setKayitIlerleme(null),
+    mutationFn: () => silmeyiYurut(printerId, "kayit", ipcam.count, (ilerle) => yazicidanSil(printerId, { ipcam: "all" }, ilerle)),
     onSuccess: (r) => {
       setKayitOnay(false);
       if (r.kalan.length) toast.warning(`${r.deleted} kayıt silindi · ${r.kalan.length} kayıt silinemedi`);
@@ -3415,6 +3425,22 @@ function BambuKartBolumu({ printerId, st }: { printerId: string; st: PrinterStor
     },
     onError: (e) => toast.error(e instanceof Error ? e.message : "Silinemedi"),
   });
+
+  const kayitAyari = useMutation({
+    mutationFn: (record: boolean) =>
+      fetchJson<{ record: boolean }>(`/api/printers/${printerId}/action`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "record", record }),
+      }),
+    onSuccess: ({ record }) => {
+      qc.setQueriesData<PrinterStorageResp>({ queryKey: ["printer-storage", printerId] }, (o) => o && { ...o, kayitAcik: record });
+      toast.success(record ? "Baskılar kaydedilecek" : "Baskılar artık kaydedilmeyecek");
+    },
+    onError: (e) => toast.error(e instanceof Error ? e.message : "Değiştirilemedi"),
+  });
+  // Yazıcı onaylayana kadar düğme istenen yönde dursun; reddederse kendiliğinden geri döner.
+  const kayitAcik = kayitAyari.isPending ? kayitAyari.variables : st.kayitAcik;
 
   const boyutSecici = (
     <div className="flex flex-wrap gap-1.5 animate-in fade-in slide-in-from-top-1 duration-200">
@@ -3442,7 +3468,7 @@ function BambuKartBolumu({ printerId, st }: { printerId: string; st: PrinterStor
           <div className="relative h-2 w-full overflow-hidden rounded-full bg-muted">
             <div
               className="h-full rounded-full transition-[width] duration-700 ease-out"
-              style={{ width: `${pct}%`, background: pct >= 90 ? "oklch(0.63 0.2 25)" : pct >= 75 ? "oklch(0.75 0.15 75)" : "oklch(0.62 0.14 250)" }}
+              style={{ width: `${pct}%`, background: pct >= 90 ? "#FB7185" : pct >= 75 ? "#A9AEFF" : "oklch(0.62 0.14 250)" }}
             />
           </div>
           <p className="text-[11px] text-muted-foreground tabular-nums flex items-center gap-1.5">
@@ -3481,8 +3507,10 @@ function BambuKartBolumu({ printerId, st }: { printerId: string; st: PrinterStor
         </div>
       )}
 
-      {ipcam.count > 0 && (
-        <div className="flex items-center gap-2 rounded-lg border bg-muted/30 px-2.5 py-2 text-[11px]">
+      {(ipcam.count > 0 || st.kayitAcik != null) && (
+        <div className="rounded-lg border bg-muted/30 text-[11px] divide-y">
+        {ipcam.count > 0 && (
+        <div className="flex items-center gap-2 px-2.5 py-2">
           <Camera className="h-3.5 w-3.5 text-muted-foreground shrink-0" />
           <span className="flex-1">
             Kamera kayıtları · <span className="tabular-nums">{ipcam.count} video · {fmtKart(ipcam.bytes)}</span>
@@ -3498,13 +3526,27 @@ function BambuKartBolumu({ printerId, st }: { printerId: string; st: PrinterStor
               </Button>
             </span>
           ) : (
-            <Button size="sm" variant="outline" className="h-6 px-2 text-[11px] transition-transform active:scale-95" onClick={() => setKayitOnay(true)}>
+            <Button size="sm" variant="outline" className="h-6 px-2 text-[11px] transition-transform active:scale-95" disabled={!!silme} onClick={() => setKayitOnay(true)}>
               Temizle
             </Button>
           )}
         </div>
+        )}
+        {st.kayitAcik != null && (
+          <label className="flex cursor-pointer items-center gap-2 px-2.5 py-2">
+            <Video className={cn("h-3.5 w-3.5 shrink-0 transition-colors duration-300", kayitAcik ? "text-primary" : "text-muted-foreground/60")} />
+            <span className="flex-1">
+              Baskıları videoya kaydet
+              <span key={String(kayitAcik)} className="block text-muted-foreground motion-safe:animate-in motion-safe:fade-in duration-300">
+                {kayitAcik ? "Her baskı karta kaydediliyor" : "Yeni kayıt alınmıyor"}
+              </span>
+            </span>
+            {kayitAyari.isPending && <Loader2 className="h-3.5 w-3.5 animate-spin text-muted-foreground" />}
+            <Switch checked={!!kayitAcik} disabled={kayitAyari.isPending} onCheckedChange={(v) => kayitAyari.mutate(v)} aria-label="Baskıları videoya kaydet" />
+          </label>
+        )}
+        </div>
       )}
-      {kayitIlerleme && <SilmeCubugu {...kayitIlerleme} />}
     </div>
   );
 }
