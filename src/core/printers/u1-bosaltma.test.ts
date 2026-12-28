@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { bosaltmaIsisi, bosaltmaKomutu, bosaltmaSirasi, hizliBosaltmaKomutlari, hizliCekilebilir, ucMesafesi, UC_MESAFESI, type BosaltilacakKafa } from "./u1-bosaltma";
+import { bosaltmaIsisi, bosaltmaKomutu, bosaltmaSirasi, hizliBosaltmaKomutlari, hizliCekilebilir, sayacKomutu, ucMesafesi, UC_MESAFESI, type BosaltilacakKafa } from "./u1-bosaltma";
 import { bosaltmaYuzdesi, kafaYuzdesi } from "./bosaltma-durumu";
 
 const k = (kafa: number, tur: string | null = "PLA", sicaklik: number | null = 25): BosaltilacakKafa => ({ kafa, tur, sicaklik });
@@ -41,16 +41,31 @@ describe("hızlı çekme (deneme)", () => {
     expect(hizliCekilebilir(p(0, { nozulHacmi: "high_flow" }))).toBe(false);
     expect(hizliCekilebilir(k(0))).toBe(false);
   });
-  it("gerekirse eve gider, ucu yazıcınınki kadar (70 mm) geri çeker ve kafayı 'yüklü' bırakmaz", () => {
+  it("gerekirse eve gider; yazıcının itiş, yavaş çekiş ve 70 mm mesafesi korunur; çekiş iki sayaçla ölçülür", () => {
     const c = hizliBosaltmaKomutlari([p(2), p(0)], 0, false);
-    expect(c.isit.split("\n")).toEqual(["M104 S220 T2 A0", "M104 S220 T0 A0", "G28 X Y", "T2 A0", "MOVE_TO_DISCARD_FILAMENT_POSITION", "M109 S220"]);
+    expect(c.isit.split("\n")).toEqual(["M104 S250 T2 A0", "M104 S250 T0 A0", "G28 X Y", "T2 A0", "MOVE_TO_DISCARD_FILAMENT_POSITION", "M109 S250"]);
     expect(hizliBosaltmaKomutlari([p(2)], 0, true).isit).not.toContain("G28");
     // Yazıcının kendi PLA 0,4 hareketi (fluidd.cfg CONTROL_RETRACT_ACTION).
     const yazicininki = [20, 10, -35, -5, 25, 15, -35, -5, -30].map((e) => `G1 E${e} F1000`).join("\n");
     expect(ucMesafesi(yazicininki)).toBe(UC_MESAFESI);
     expect(ucMesafesi(c.cek)).toBe(UC_MESAFESI);
-    expect(c.cek.split("\n").at(-1)).toBe("AUTO_FEEDING EXTRUDER=2 UNLOAD=1 STAGE=cancel");
-    expect(c.cek.indexOf("M104 S0")).toBeGreaterThan(0);
+    const [itis, cekis, son] = c.cek.split(sayacKomutu(2));
+    expect(itis).toContain("G1 E20 F400\nG1 E10 F1500");
+    expect(itis).not.toContain("E-");
+    expect(cekis).toContain("G1 E-35 F3300\nG1 E-5 F25\nG1 E-30 F1500");
+    expect(son).toBe("");
+  });
+  it("kafa ancak filament geldikten sonra soğutulup 'boş' sayılır", () => {
+    const c = hizliBosaltmaKomutlari([p(2)], 0, true);
+    expect(c.cek).not.toMatch(/M104|cancel/);
+    expect(c.bitir.split("\n")[0]).toBe("M104 S0");
+    expect(c.bitir.split("\n").at(-1)).toBe("AUTO_FEEDING EXTRUDER=2 UNLOAD=1 STAGE=cancel");
+  });
+  it("sayaç komutu yazıcının kendi besleyici eşlemesini kullanır", () => {
+    expect([0, 1, 2, 3].map(sayacKomutu)).toEqual([
+      "FEED_WHEEL_TACH MODULE=left CHANNEL=1", "FEED_WHEEL_TACH MODULE=left CHANNEL=0",
+      "FEED_WHEEL_TACH MODULE=right CHANNEL=0", "FEED_WHEEL_TACH MODULE=right CHANNEL=1",
+    ]);
   });
 });
 

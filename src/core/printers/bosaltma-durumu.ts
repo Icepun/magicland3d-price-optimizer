@@ -3,7 +3,7 @@
 export type KafaAsamasi =
   | { asama: "bekliyor" }
   | { asama: "isiniyor"; sicaklik: number | null; hedef: number | null; basladi: number }
-  | { asama: "cekiliyor"; basladi: number }
+  | { asama: "cekiliyor"; basladi: number; yeniden?: boolean }
   /** Boşaldı. Yalnız boşaltmada son adım; renk değiştirmede sırada makara var. */
   | { asama: "bitti" }
   /** Eski filament elle çıkarılacak → yeni makara takılacak → yazıcı içeri alıyor → yüklenmeyi bekliyor. */

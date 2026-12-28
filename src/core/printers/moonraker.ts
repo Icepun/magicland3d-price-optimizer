@@ -37,7 +37,7 @@ import crypto from "node:crypto";
 import type { SilmeIlerlemesi, SilmeSonucu } from "./silme-sonucu";
 import { pickProgress, type ProgressSource } from "./eta";
 import {
-  bosaltmaKomutu, bosaltmaSirasi, hizliBosaltmaKomutlari, hizliCekilebilir, yuklemeKomutu, type BosaltilacakKafa,
+  bosaltmaKomutu, bosaltmaSirasi, EN_AZ_CEKIS_MM, hizliBosaltmaKomutlari, hizliCekilebilir, sayacKomutu, yuklemeKomutu, type BosaltilacakKafa,
 } from "./u1-bosaltma";
 import {
   parseGcodeThumbnails, pickLargestThumbnail, thumbnailDataUrl,
@@ -3119,7 +3119,8 @@ export async function moonrakerSicaklik(
 /** Filament boşaltma akışının olayları (arayüz ilerlemesi için). */
 export type BosaltmaOlayi =
   | { asama: "isiniyor"; kafa: number; sicaklik: number | null; hedef: number | null }
-  | { asama: "cekiliyor"; kafa: number }
+  /** `yeniden`: hızlı çekişte filament gelmedi, yazıcının kendi yöntemi uygulanıyor. */
+  | { asama: "cekiliyor"; kafa: number; yeniden?: boolean }
   | { asama: "bitti"; kafa: number };
 
 /** U1 kafa numarası (0 tabanlı) → Klipper ısıtıcı nesnesi. */
@@ -3148,31 +3149,42 @@ async function kanalDurumu(
   };
 }
 
-/** Kafa → besleyici modülü ve kanalı (yazıcının kendi eşlemesi). */
-const BESLEYICI = [["left", 1], ["left", 0], ["right", 0], ["right", 1]] as const;
 /** Besleyici tekerleği: 31,4 mm çevre, turda 12 sayım. */
 const SAYIM_MM = 31.4159 / 12;
+type Sayac = [number, number];
+
+/** Yazıcının yanıt geçmişindeki sayaç satırları (eskiden yeniye); `sonra`dan yeni olanlar. */
+async function sayacYanitlari(host: string, port: number, sonra: number, adet: number): Promise<{ sayaclar: Sayac[]; son: number }> {
+  const res = await mreq(host, port, `/server/gcode_store?count=${adet}`, undefined, 4000);
+  const satirlar = (unwrap(await res.json())?.gcode_store ?? []) as { message?: string; time?: number }[];
+  const sayaclar: Sayac[] = [];
+  for (const s of satirlar) {
+    const m = (s.time ?? 0) > sonra ? /\bcnt: (\d+)[\s\S]*\bcnt2: (\d+)/.exec(s.message ?? "") : null;
+    if (m) sayaclar.push([Number(m[1]), Number(m[2])]);
+  }
+  return { sayaclar, son: satirlar.at(-1)?.time ?? 0 };
+}
 
 /**
- * Besleyicideki iki filament sayacı. Salt okunur, hiçbir şeyi hareket ettirmez. NEDEN: yazıcının "bitti"si
- * yalnız makronun bittiğini söyler, kafadaki sensör de filament elle çekilene kadar "var" der; filamentin
- * gerçekten yürüyüp yürümediği yalnız buradan anlaşılır.
+ * Komut içindeki ilk ve son sayaç okuması arasında filamentin kaç mm yürüdüğü. NEDEN: yazıcının "bitti"si
+ * yalnız makronun bittiğini söyler, kafadaki sensör de filament elle çekilene kadar "var" der. Okunamazsa null;
+ * ölçüm işi asla durdurmaz, komutun kendi hatası aynen yükselir. `sayacKafasi` verilirse sayaç komuttan önce
+ * ve sonra ayrıca okutulur (yazıcının kendi boşaltması); verilmezse komutun içinde okunuyordur (hızlı çekme).
  */
-async function filamentSayaci(host: string, port: number, kafa: number): Promise<[number, number] | null> {
-  try {
-    const [modul, kanal] = BESLEYICI[kafa];
-    await moonrakerGcodeScript(host, port, `FEED_WHEEL_TACH MODULE=${modul} CHANNEL=${kanal}`, { timeoutMs: 4000 });
-    const res = await mreq(host, port, "/server/gcode_store?count=12", undefined, 2500);
-    const satirlar = (unwrap(await res.json())?.gcode_store ?? []) as { message?: string }[];
-    for (const s of [...satirlar].reverse()) {
-      const m = /\bcnt: (\d+)[\s\S]*\bcnt2: (\d+)/.exec(s.message ?? "");
-      if (m) return [Number(m[1]), Number(m[2])];
-    }
-  } catch { /* ölçüm boşaltmayı asla durdurmaz */ }
-  return null;
+async function olcerekCalistir(host: string, port: number, komut: () => Promise<void>, sayacKafasi?: number): Promise<number | null> {
+  const okut = async () => {
+    if (sayacKafasi != null) await moonrakerGcodeScript(host, port, sayacKomutu(sayacKafasi), { timeoutMs: 4000 }).catch(() => {});
+  };
+  const once = await sayacYanitlari(host, port, Infinity, 1).catch(() => null);
+  await okut();
+  await komut();
+  await okut();
+  // Isınırken yazıcı saniyede bir sıcaklık satırı yazar; ilk okuma onların arkasında kalmasın.
+  const s = once ? (await sayacYanitlari(host, port, once.son, 400).catch(() => null))?.sayaclar ?? [] : [];
+  if (s.length < 2) return null;
+  const [a, b] = [s[0], s[s.length - 1]];
+  return Math.round(Math.max(b[0] - a[0], b[1] - a[1]) * SAYIM_MM);
 }
-const yuruyenMm = (a: [number, number] | null, b: [number, number] | null) =>
-  a && b ? Math.round(Math.max(b[0] - a[0], b[1] - a[1]) * SAYIM_MM) : null;
 
 /** Boşaltma planının girdisi: seçilen kafaların sıcaklığı, filament türü ve nozul hacmi. */
 async function kafaBilgileri(host: string, port: number, kafalar: number[]): Promise<BosaltilacakKafa[]> {
@@ -3223,7 +3235,7 @@ export async function moonrakerFilamentBosalt(
   kafalar: number[],
   onOlay: (o: BosaltmaOlayi) => void,
   durdur: () => boolean = () => false,
-  opts: { hizli?: boolean; olcum?: (o: { kafa: number; hizli: boolean; mm: number | null }) => void } = {},
+  opts: { hizli?: boolean; olcum?: (o: { kafa: number; hizli: boolean; mm: number | null; takildi?: boolean }) => void } = {},
 ): Promise<void> {
   const secilen = [...new Set(kafalar.filter((k) => Number.isInteger(k) && k >= 0 && k <= 3))].sort((a, b) => a - b);
   if (!secilen.length) throw new Error("Boşaltılacak kafa seçilmedi.");
@@ -3238,23 +3250,29 @@ export async function moonrakerFilamentBosalt(
       const { kafa } = sira[i];
       aktif = kafa;
       onOlay({ asama: "isiniyor", kafa, sicaklik: null, hedef: null });
+      let yeniden = false;
       if (opts.hizli && hizliCekilebilir(sira[i])) {
         const k = hizliBosaltmaKomutlari(sira, i, await xyEvde(host, port));
         const dur = isinmayiIzle(host, port, kafa, onOlay);
         try { await moonrakerGcodeScript(host, port, k.isit, { timeoutMs: 5 * 60_000, failMessage: HATA }); } finally { await dur(); }
         onOlay({ asama: "cekiliyor", kafa });
-        const once = opts.olcum ? await filamentSayaci(host, port, kafa) : null;
-        await moonrakerGcodeScript(host, port, k.cek, { timeoutMs: 5 * 60_000, failMessage: HATA });
-        opts.olcum?.({ kafa, hizli: true, mm: yuruyenMm(once, await filamentSayaci(host, port, kafa)) });
-        onOlay({ asama: "bitti", kafa });
-        aktif = null;
-        continue;
+        const mm = await olcerekCalistir(host, port, () => moonrakerGcodeScript(host, port, k.cek, { timeoutMs: 5 * 60_000, failMessage: HATA })).catch(() => null);
+        const geldi = mm != null && mm >= EN_AZ_CEKIS_MM;
+        opts.olcum?.({ kafa, hizli: true, mm, takildi: !geldi });
+        if (geldi) {
+          await moonrakerGcodeScript(host, port, k.bitir, { timeoutMs: 60_000, failMessage: HATA });
+          onOlay({ asama: "bitti", kafa });
+          aktif = null;
+          continue;
+        }
+        // Takıldı, ölçülemedi ya da komut düştü: kafa hâlâ sıcak ve yerinde, aşağıda yazıcının kendi yöntemiyle çekilir.
+        yeniden = true;
+        onOlay({ asama: "cekiliyor", kafa, yeniden });
       }
 
-      const once = opts.olcum ? await filamentSayaci(host, port, kafa) : null;
       // Komut boşaltma bitene dek dönmüyor; bu sırada kanal durumu + sıcaklık saniyede bir okunur.
       let sur = true;
-      let cekiyor = false;
+      let cekiyor = yeniden;
       const izle = (async () => {
         while (sur) {
           try {
@@ -3270,9 +3288,12 @@ export async function moonrakerFilamentBosalt(
         }
       })();
       const basla = Date.now();
+      let mm: number | null = null;
       try {
         try {
-          await moonrakerGcodeScript(host, port, bosaltmaKomutu(sira, i), { timeoutMs: 12 * 60_000, failMessage: HATA });
+          const bosalt = () => moonrakerGcodeScript(host, port, bosaltmaKomutu(sira, i), { timeoutMs: 12 * 60_000, failMessage: HATA });
+          if (opts.olcum) mm = await olcerekCalistir(host, port, bosalt, kafa);
+          else await bosalt();
         } catch (e) {
           // Yazıcı komutu hiç BAŞLAMADAN reddettiyse (yazılım sürümü farkı) kendi akışıyla bir kez dene.
           const d = await kanalDurumu(host, port, kafa).catch(() => null);
@@ -3291,7 +3312,7 @@ export async function moonrakerFilamentBosalt(
         sur = false;
         await izle;
       }
-      opts.olcum?.({ kafa, hizli: false, mm: yuruyenMm(once, await filamentSayaci(host, port, kafa)) });
+      opts.olcum?.({ kafa, hizli: false, mm });
       if (!cekiyor) onOlay({ asama: "cekiliyor", kafa });
       onOlay({ asama: "bitti", kafa });
       aktif = null;

@@ -38,42 +38,52 @@ export function bosaltmaIsisi(tur: string | null | undefined, nozulHacmi?: strin
 }
 
 /**
- * HIZLI ÇEKME (deneme) — yalnız PLA + 0,4 standart nozul. Yazıcının kendi çekmesi ucu düzgün kesmek için
- * iki kez itip çekiyor ve son 5 mm'yi 12 saniyede alıyor (`E-5 F25`), ardından 5 sn soğutuyor: 34 sn.
- * Burada tek itiş, daha kısa soğutma ve 220 °C var.
- *
- * Filament UCU nozülden 70 mm uzaklaşmalı: yazıcının bütün çekmelerinde böyle, ancak o zaman dişliden
- * kurtulup elle çıkıyor. İtilen kısım nozülden dışarı aktığı için hesaba KATILMAZ. İlk sürüm itiş-çekiş
- * farkını (40 mm) eşitlemişti, uç 55 mm'de kalıyordu. (28 Ara'da U1 Üst'ün 2. kafası çıkmadı; 3 ve 4 aynı
- * hareketle çıktığı için tek neden bu olmayabilir → her boşaltmada yürüyen mm günlüğe yazılıyor.)
+ * HIZLI ÇEKME (deneme) — yalnız PLA + 0,4 standart nozul. Yazıcının çekmesi 34 sn: İKİ kez itip çekiyor, 5 sn
+ * soğutuyor. Burada tek tur var (~23 sn). İlk iki denemede (28 Ara 2026) 6 kafanın 3'ü çıkmadı: sayaca göre
+ * filament ilk 35 mm'lik çekişten sonra durmuştu. En olası neden 1. ve 2. madde; yazıcıdaki gibi KALIR:
+ *   • Önce 30 mm itiş: nozülün üstünde yumuşayıp şişen kısım dışarı atılmazsa geri çekerken sıkışır.
+ *   • Son 5 mm 12 sn'de (`F25`): uç yavaşça ilerlerken katılaşır; yumuşakken hızlı çekilirse tıkar.
+ *   • Uç nozülden 70 mm uzaklaşır; itilen kısım dışarı aktığı için hesaba katılmaz.
+ * Çekiş ölçülür; filament yeterince yürümediyse kafa hemen yazıcının kendi yöntemiyle yeniden çekilir.
  */
 export const UC_MESAFESI = 70;
+/** Çekişte besleyici sayacı en az bu kadar yürümeli: takılan 27 mm'de kalmıştı, tam çekiş 70 − hortum boşluğu. */
+export const EN_AZ_CEKIS_MM = 45;
 /** Hareketlerden sonra filament ucunun nozüle uzaklığı (mm). */
 export function ucMesafesi(komut: string): number {
   let uc = 0;
   for (const m of komut.matchAll(/^G1 E(-?[\d.]+)/gm)) uc = Math.min(0, uc + Number(m[1]));
   return -uc;
 }
-const HIZLI_ISI = 220;
-const HIZLI_CEKME = [
-  "M83", "G1 E15 F900", "G1 E-35 F3000", "G1 E-5 F100", "G1 E-30 F1500", "M400",
+const HIZLI_ISI = STANDART.PLA;
+const HIZLI_ITIS = ["M83", "G1 E20 F400", "G1 E10 F1500"];
+const HIZLI_CEKIS = ["G1 E-35 F3300", "G1 E-5 F25", "G1 E-30 F1500"];
+const HIZLI_TEMIZLIK = [
   "M104 S0", "M106 S255", "G4 P2000",
   "INNER_CUTOFF_BASE_DISCARD", "INNER_ROUGHLY_CLEAN_NOZZLE_BASE_DISCARD ACTION=2", "INNER_DISCARD_FILAMENT_BASE_DISCARD", "M107", "M400",
 ];
 export function hizliCekilebilir(k: BosaltilacakKafa): boolean {
   return (k.tur ?? "").trim().toUpperCase() === "PLA" && k.nozulHacmi === "standard" && k.nozulCapi === 0.4;
 }
-/** Önce kafayı alıp ısıtan, sonra çeken komut (arada ilerleme gösterilir). */
-export function hizliBosaltmaKomutlari(sira: readonly BosaltilacakKafa[], i: number, evde: boolean): { isit: string; cek: string } {
+/** Besleyicideki filament sayacını yazdıran komut (salt okunur). */
+export function sayacKomutu(kafa: number): string {
+  const [modul, kanal] = ([["left", 1], ["left", 0], ["right", 0], ["right", 1]] as const)[kafa];
+  return `FEED_WHEEL_TACH MODULE=${modul} CHANNEL=${kanal}`;
+}
+/** Üç adım: kafayı alıp ısıt → it, çek ve çekişi ölç → (filament geldiyse) temizle. */
+export function hizliBosaltmaKomutlari(sira: readonly BosaltilacakKafa[], i: number, evde: boolean): { isit: string; cek: string; bitir: string } {
   const { kafa } = sira[i];
   const isit = [`M104 S${HIZLI_ISI} T${kafa} A0`];
   if (sira[i + 1] && hizliCekilebilir(sira[i + 1])) isit.push(`M104 S${HIZLI_ISI} T${sira[i + 1].kafa} A0`);
   if (!evde) isit.push("G28 X Y");
   isit.push(`T${kafa} A0`, "MOVE_TO_DISCARD_FILAMENT_POSITION", `M109 S${HIZLI_ISI}`);
+  // Sayaç yazıcının içinde, hareketle aynı komutta okunur: ağ gecikmesi çekişi bekletmez.
+  const olc = ["G4 P300", "M400", sayacKomutu(kafa)];
   return {
     isit: isit.join("\n"),
+    cek: [...HIZLI_ITIS, ...olc, ...HIZLI_CEKIS, ...olc].join("\n"),
     // Kanal durumunu yazıcının kendi "iptal" adımı tazeler: kafa artık yüklü sayılmaz, sonraki baskı yükler.
-    cek: [...HIZLI_CEKME, `AUTO_FEEDING EXTRUDER=${kafa} UNLOAD=1 STAGE=cancel`].join("\n"),
+    bitir: [...HIZLI_TEMIZLIK, `AUTO_FEEDING EXTRUDER=${kafa} UNLOAD=1 STAGE=cancel`].join("\n"),
   };
 }
 

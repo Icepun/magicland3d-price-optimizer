@@ -104,10 +104,10 @@ export function bosaltmaBaslat(
         const satir = is.kafalar.find((k) => k.kafa === o.kafa);
         if (!satir) return;
         satir.durum = o.asama === "isiniyor" ? { asama: "isiniyor", sicaklik: o.sicaklik, hedef: o.hedef, basladi: baslangic(satir.durum, "isiniyor") }
-          : o.asama === "cekiliyor" ? { asama: "cekiliyor", basladi: baslangic(satir.durum, "cekiliyor") } : { asama: "bitti" };
+          : o.asama === "cekiliyor" ? (o.yeniden ? { asama: "cekiliyor", yeniden: true, basladi: Date.now() } : { asama: "cekiliyor", basladi: baslangic(satir.durum, "cekiliyor") }) : { asama: "bitti" };
       }, () => is.durdur, {
         hizli: opts.hizli,
-        olcum: ({ kafa, hizli, mm }) => baskiGunlugu({ olay: "bosaltma-olcum", yazici: yazici.name, kafa: kafa + 1, hizli, yuruyenMm: mm }),
+        olcum: ({ kafa, hizli, mm, takildi }) => baskiGunlugu({ olay: "bosaltma-olcum", yazici: yazici.name, kafa: kafa + 1, hizli, yuruyenMm: mm, takildi }),
       }));
       baskiGunlugu({ olay: "bosaltma-bitti", yazici: yazici.name, sureSn: Math.round((Date.now() - basla) / 1000) });
       opts.bosalinca?.();

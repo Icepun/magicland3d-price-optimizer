@@ -358,7 +358,7 @@ function AsamaMetni({ d, durduruluyor }: { d: KafaAsamasi; durduruluyor: boolean
   switch (d.asama) {
     case "bekliyor": return <span className="text-muted-foreground">{durduruluyor ? "Boşaltılmayacak" : "Sırada"}</span>;
     case "isiniyor": return isi(d.sicaklik, d.hedef);
-    case "cekiliyor": return donen("Geri çekiliyor");
+    case "cekiliyor": return donen(d.yeniden ? "Takıldı, yeniden çekiliyor" : "Geri çekiliyor");
     case "bitti": return oldu("Boşaldı");
     case "cikar": return senin("Makarayı çıkar");
     case "tak": return senin(d.tekrar ? "Çıkarıp yeniden tak" : "Yeni makarayı tak");
