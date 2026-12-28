@@ -16,7 +16,11 @@ import { katmanTahmini } from "@/core/printer-detail";
 import { printJobDisplayName } from "@/lib/print-job-name";
 import { vpnAcikMi } from "@/core/printers/vpn-durumu";
 import { bosaltmaGorunumu } from "@/lib/filament-bosaltma-isi";
-import type { BosaltmaGorunumu } from "@/core/printers/bosaltma-durumu";
+import { bitincePlani } from "@/lib/bitince-bosalt";
+import { bambuMakaraGorunumu } from "@/lib/bambu-makara-isi";
+import { isitmaBitisi } from "@/lib/on-isitma";
+import type { BambuMakaraIsi } from "@/core/printers/bambu-makara";
+import type { BitincePlani, BosaltmaGorunumu } from "@/core/printers/bosaltma-durumu";
 // Canlı yoklama yerine PAYLAŞILAN önbellek: relay ile tek yoklayıcı, çevrimdışı yazıcıya üstel
 // backoff + arka planda tazeleme → çevrimdışı yazıcı 5sn'lik paneli HİÇ geciktirmez.
 import {
@@ -137,6 +141,18 @@ export interface PanelPrinter {
   siradaKomut?: "pause" | "resume" | "cancel";
   /** Süren ya da az önce biten filament boşaltma (yalnız U1). */
   bosaltma?: BosaltmaGorunumu;
+  /** Bambu: süren ya da az önce biten boşalt/yükle işi. */
+  makaraIsi?: BambuMakaraIsi;
+  /** Bambu: kafada filament duruyor mu. */
+  kafadaFilament?: boolean | null;
+  /** Bambu: kafadaki filamentin makarası (dış makara/bilinmiyor → null). */
+  kafadakiMakara?: number | null;
+  /** Bambu: ekranda kapatılabilir hata var. */
+  hataTemizlenir?: boolean;
+  /** Elle ısıtma ne zaman kendiliğinden kapanacak (epoch ms). */
+  isitmaBitis?: number | null;
+  /** Baskı bitince boşaltılacak kafalar (yalnız U1). */
+  bitince?: BitincePlani;
   slots: { slot: number; color: string; type: string; empty: boolean; etiket?: { uid: string; durum: "tanimli" | "yeni" } }[];
   job: PrinterJob | null;
 }
@@ -494,9 +510,15 @@ export async function GET(req: NextRequest) {
           matchedProductId: bMatchedId,
           temps: { nozzle: bs.nozzle, nozzleTarget: bs.nozzleTarget, bed: bs.bed, bedTarget: bs.bedTarget },
           caps: {
-            pauseResume: true, speed: true, light: false, lightReadable: false,
+            pauseResume: true, speed: true, light: bs.isik != null, lightReadable: bs.isik != null,
             pauseAtLayer: false, filamentChange: false, defectDetection: false,
           },
+          light: { supported: bs.isik != null, readable: bs.isik != null, on: bs.isik ?? null },
+          makaraIsi: bambuMakaraGorunumu(c.id),
+          kafadaFilament: bs.kafadaFilament ?? null,
+          kafadakiMakara: bs.activeTray,
+          hataTemizlenir: !!bs.printError,
+          isitmaBitis: isitmaBitisi(c.id),
           speed: {
             percent: BAMBU_SPEED_LEVELS.find((l) => l.level === bs.speedLevel)?.pct ?? null,
             presets: SPEED_PRESETS_PCT,
@@ -641,6 +663,8 @@ export async function GET(req: NextRequest) {
         raporYasiSn: panelRaporYasiSn(c),
         status,
         bosaltma: bosaltmaGorunumu(c.id),
+        bitince: bitincePlani(c.id),
+        isitmaBitis: isitmaBitisi(c.id),
         siradaKomut: siradakiKomut(c.host),
         // Duraklatma/hata NEDENİ (örn. "Filament runout") kartta görünsün.
         statusMessage: status === "error" || status === "paused" ? st.message : null,

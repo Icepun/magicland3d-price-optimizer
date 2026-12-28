@@ -83,6 +83,8 @@ export type PrintPrefs = {
   timelapse: boolean; bedLeveling: boolean; flowCali: boolean;
   /** Yalnız bu baskı için: U1'in boş tabla kontrolü atlanır. */
   tablaTemiz?: boolean;
+  /** Baskı bitince boşaltılacak kafalar (U1, 0 tabanlı). */
+  bitinceBosalt?: number[];
 };
 /** Başlatma penceresinin baskıya geçirdiği seçenekler (tüm girişler aynı tipi kullanır). */
 export type BaskiSecenekleri = {
@@ -661,6 +663,30 @@ function SlotForm({
                     {o.label}
                   </button>
                 ))}
+              </div>
+            )}
+
+            {/* Yalnız rengi değişecek kafalar: her baskıda boşaltmak filamenti ve ucu yıpratır. */}
+            {isSnapmaker && !waitingForSlots && slots.some((s) => !s.empty) && (
+              <div className="flex flex-wrap items-center gap-1.5 pt-2 border-t border-border/50">
+                <span className="mr-1 text-xs text-muted-foreground">Baskı bitince boşalt</span>
+                {slots.filter((s) => !s.empty).map((s) => {
+                  const sec = !!prefs.bitinceBosalt?.includes(s.slot);
+                  return (
+                    <button key={s.slot} type="button" aria-pressed={sec} disabled={printing}
+                      title={`${s.slot + 1}. kafa`}
+                      onClick={() => setPrefs((p) => {
+                        const eski = p.bitinceBosalt ?? [];
+                        return { ...p, bitinceBosalt: sec ? eski.filter((k) => k !== s.slot) : [...eski, s.slot] };
+                      })}
+                      className={cn("flex items-center gap-1 rounded-md border px-2 py-1 text-[11px] transition-all active:scale-95",
+                        sec ? "border-primary bg-primary/10 ring-1 ring-primary/30" : "border-border hover:bg-muted")}>
+                      <span className="font-bold tabular-nums">{s.slot + 1}</span>
+                      <span className="h-3 w-3 rounded-full border border-black/10" style={{ background: s.color }} />
+                      {sec && <Check className="h-3 w-3 text-primary motion-safe:animate-in motion-safe:zoom-in-50" />}
+                    </button>
+                  );
+                })}
               </div>
             )}
 

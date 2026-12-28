@@ -18,7 +18,7 @@
  *    3B'ye geçer (gerçek biçimler, üstüne gelince parlayan parça). Tepeden görünüş hazır olana
  *    dek ve 3B açılamazsa yedek olarak kalır.
  *  • BAMBU (6 Ara 2026): yazıcı basmıyorken (duraklatılmış, baskı başı hazırlığı) istenen iptal
- *    "iptal sırada" diye bekler, yazıcı basmaya geçince gider; yazıcı iptal edilen parçayı basmaya devam ederse parça "atlanmadı" (kırmızı) olur —
+ *    "sırada" diye bekler, yazıcı basmaya geçince gider; yazıcı iptal edilen parçayı basmaya devam ederse parça "atlanamadı" (kırmızı) olur —
  *    uygulama hiçbir zaman olmamış bir iptali "iptal edildi" diye göstermez.
  */
 import { useCallback, useEffect, useMemo, useState } from "react";
@@ -305,6 +305,18 @@ export function PartCancelDialog({
               {parts.map((p) => {
                 const kapali = iptalEdilmis(p);
                 const durum = parcaDurumu(p);
+                // Klipper'da atlanan parça her zaman geri alınabilir (bu pencereden iptal edilmese de).
+                if (durum === "iptal" && geriAlinabilir) {
+                  return (
+                    <span key={p.name} className="inline-flex items-center overflow-hidden rounded-md border text-xs motion-safe:animate-in motion-safe:fade-in duration-300">
+                      <span className="px-2 py-1 tabular-nums opacity-50"><span className="font-semibold line-through">{p.no}. parça</span> <span className="text-[10px]">atlandı</span></span>
+                      <button type="button" disabled={calisiyor} onClick={() => geriAl(p.name)}
+                        className="border-l px-2 py-1 text-[11px] font-medium text-primary transition-colors hover:bg-primary/10 active:scale-95 disabled:opacity-50">
+                        Geri al
+                      </button>
+                    </span>
+                  );
+                }
                 return (
                   <button
                     key={p.name}
@@ -326,13 +338,13 @@ export function PartCancelDialog({
                     {p.name === currentName && !kapali && (
                       <span className="text-[10px] text-muted-foreground">aktif bölüm</span>
                     )}
-                    {durum === "iptal" && <span className="text-[10px] text-muted-foreground">iptal edildi</span>}
+                    {durum === "iptal" && <span className="text-[10px] text-muted-foreground">atlandı</span>}
                     {durum === "bekliyor" && (
                       <span className="inline-flex items-center gap-1 text-[10px]" style={{ color: "var(--status-paused)" }}>
-                        <Clock className={cn("h-3 w-3", !reduceMotion && "motion-safe:animate-pulse")} /> iptal sırada
+                        <Clock className={cn("h-3 w-3", !reduceMotion && "motion-safe:animate-pulse")} /> sırada
                       </span>
                     )}
-                    {durum === "atlanmadi" && <span className="text-[10px] font-medium text-destructive">{unconfirmed.includes(p.name) ? "belirsiz" : "atlanmadı"}</span>}
+                    {durum === "atlanmadi" && <span className="text-[10px] font-medium text-destructive">{unconfirmed.includes(p.name) ? "belirsiz" : "atlanamadı"}</span>}
                   </button>
                 );
               })}
@@ -388,7 +400,7 @@ export function PartCancelDialog({
               <div className="flex items-start gap-2 rounded-lg border border-destructive/50 bg-destructive/10 p-2.5 motion-safe:animate-in motion-safe:fade-in motion-safe:slide-in-from-bottom-1 duration-300">
                 <AlertTriangle className="h-4 w-4 shrink-0 mt-0.5 text-destructive" />
                 <p className="text-xs">
-                  <span className="font-semibold">{atlanmayanNo} parça atlanmadı.</span>{" "}
+                  <span className="font-semibold">{atlanmayanNo} parça atlanamadı.</span>{" "}
                   {geriAlinabilir ? "Yazıcı parçayı basmaya devam edebilir." : "Bu baskıda yeniden iptal edilemez."}
                 </p>
               </div>
@@ -405,20 +417,15 @@ export function PartCancelDialog({
                 style={{ borderColor: "var(--status-paused-line)", backgroundColor: "var(--status-paused-soft)" }}
               >
                 <Clock className="h-4 w-4 shrink-0 mt-0.5" style={{ color: "var(--status-paused)" }} />
-                <p className="text-xs" role="status">{bekleyenNo} parça için yazıcıdan iptal onayı bekleniyor.</p>
+                <p className="text-xs" role="status">{bekleyenNo} parça sırada. Yazıcı uygun ana gelince atlayacak.</p>
               </div>
             )}
 
             {teyitli.length > 0 && (
               <div className="flex flex-wrap items-center gap-2 rounded-lg border bg-muted/30 p-2.5">
                 <p className="flex-1 text-xs" role="status">
-                  Yazıcı {numaralar(teyitli)} parçayı atlama listesine aldı. {uyari}
+                  {numaralar(teyitli)} parça atlandı. {uyari}
                 </p>
-                {geriAlinabilir && teyitli.map(ad => (
-                  <Button key={ad} size="sm" variant="outline" className="h-7 text-xs" disabled={calisiyor} onClick={() => geriAl(ad)}>
-                    {numaralar([ad])} parçayı geri al
-                  </Button>
-                ))}
               </div>
             )}
             {geriAlindi && (

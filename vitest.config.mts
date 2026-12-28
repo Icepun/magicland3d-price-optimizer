@@ -21,6 +21,7 @@ export default defineConfig({
     },
   },
   test: {
+    setupFiles: ["./vitest.setup.ts"],
     hookTimeout: testLimit,
     testTimeout: testLimit,
   },

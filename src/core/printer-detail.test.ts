@@ -6,7 +6,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
-import { BOS_DETAY, dakikayaYuvarla, katmanTahmini, parcaKomutu, parcaKomutuOku, yaziciDetayOku, type YaziciDetay } from "./printer-detail";
+import { BOS_DETAY, dakikayaYuvarla, katmanTahmini, parcaGeriAlKomutu, parcaKomutlari, parcaKomutlariOku, parcaKomutu, parcaKomutuOku, yaziciDetayOku, type YaziciDetay } from "./printer-detail";
 
 const ROOT = path.resolve(fileURLToPath(new URL("../..", import.meta.url)));
 
@@ -116,5 +116,21 @@ describe("başlangıç saati dakikaya yuvarlanır", () => {
     expect(dakikayaYuvarla(t + 4_000)).toBe(dakikayaYuvarla(t - 3_000));
     expect(dakikayaYuvarla(null)).toBeNull();
     expect(dakikayaYuvarla(0)).toBeNull();
+  });
+});
+
+describe("telefondan birden çok parça", () => {
+  it("tek parça eski biçimde gider (eski masaüstü anlasın), birden çoğu tek komutta", () => {
+    expect(parcaKomutlari(["SOL"], "is")).toBe(parcaKomutu("SOL", "is"));
+    expect(parcaKomutlariOku(parcaKomutlari(["SOL"], "is"))).toEqual({ adlar: ["SOL"], jobKey: "is" });
+    expect(parcaKomutlariOku(parcaKomutlari(["SOL", "Sağ [1]", "SOL"], "is"))).toEqual({ adlar: ["SOL", "Sağ [1]"], jobKey: "is" });
+    expect(parcaKomutlariOku(parcaKomutlari(["is:5", "is:6"], null))).toEqual({ adlar: ["is:5", "is:6"] });
+    expect(parcaKomutlariOku("HAM_AD")).toEqual({ adlar: ["HAM_AD"], jobKey: undefined });
+  });
+  it("geri alma ayrı komuttur, iptalle karışmaz; bozuk komut reddedilir", () => {
+    expect(parcaKomutlariOku(parcaGeriAlKomutu("SOL", "is"))).toEqual({ adlar: ["SOL"], jobKey: "is", geriAl: true });
+    for (const bozuk of ['parts-v1:["is",[]]', 'parts-v1:["",["A"]]', 'parts-v1:["is",[1]]', 'undo-v1:["is",""]', "parts-v1:{}"]) {
+      expect(() => parcaKomutlariOku(bozuk)).toThrow();
+    }
   });
 });

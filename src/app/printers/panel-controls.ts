@@ -54,7 +54,7 @@ export function transportControls(p: {
 }
 
 /** Basılan düğmenin ara durum metni — "sadece soluklaşma" yerine ne olduğunu söyler. */
-export const PENDING_LABEL: Record<"pause" | "resume" | "cancel" | "start" | "speed" | "light" | "pauseAtLayer" | "changeFilament", string> = {
+export const PENDING_LABEL: Record<"pause" | "resume" | "cancel" | "start" | "speed" | "light" | "pauseAtLayer" | "changeFilament" | "temp" | "clearError", string> = {
   pause: "Duraklatılıyor…",
   resume: "Devam ediliyor…",
   cancel: "İptal ediliyor…",
@@ -63,6 +63,8 @@ export const PENDING_LABEL: Record<"pause" | "resume" | "cancel" | "start" | "sp
   light: "Değiştiriliyor…",
   pauseAtLayer: "Kuruluyor…",
   changeFilament: "Duraklatılıyor…",
+  temp: "Ayarlanıyor…",
+  clearError: "Kapatılıyor…",
 };
 
 /** Komut gönderilirken rozet ARA durumda kalsın — kullanıcı "oldu mu?" diye bakmasın. */

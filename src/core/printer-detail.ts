@@ -257,6 +257,34 @@ export function parcaKomutuOku(param: string): { ad: string; jobKey?: string } {
   return { jobKey: veri[0], ad: veri[1] };
 }
 
+/** Masaüstü birden çok parçayı ve geri almayı tek komutta anlıyor mu (`printRelayCaps`). */
+export const COKLU_PARCA_YETENEGI = "parcalar";
+
+/** Birden çok parça tek komutta. Tek parça eski biçimde gider (eski masaüstü de anlar). */
+export function parcaKomutlari(adlar: readonly string[], jobKey: string | null): string {
+  return adlar.length === 1 ? parcaKomutu(adlar[0], jobKey) : "parts-v1:" + JSON.stringify([jobKey, adlar]);
+}
+/** Bir parçanın iptalini geri al (yalnız U1/Klipper). */
+export function parcaGeriAlKomutu(ad: string, jobKey: string): string {
+  return "undo-v1:" + JSON.stringify([jobKey, ad]);
+}
+
+export function parcaKomutlariOku(param: string): { adlar: string[]; jobKey?: string; geriAl?: boolean } {
+  const onek = /^(parts|undo)-v1:/.exec(param);
+  if (!onek) {
+    const { ad, jobKey } = parcaKomutuOku(param);
+    return { adlar: [ad], jobKey };
+  }
+  const veri: unknown = JSON.parse(param.slice(onek[0].length));
+  const gecersiz = () => new Error("Baskı ve parça seçimi doğrulanamadı.");
+  if (!Array.isArray(veri) || veri.length !== 2) throw gecersiz();
+  const [is, secim] = veri as [unknown, unknown];
+  const adlar = onek[1] === "undo" ? [secim] : secim;
+  if ((is !== null && (typeof is !== "string" || !is)) || !Array.isArray(adlar) || !adlar.length || adlar.length > 300 ||
+      !adlar.every((v): v is string => typeof v === "string" && v.length > 0)) throw gecersiz();
+  return { adlar: [...new Set(adlar)], ...(is ? { jobKey: is as string } : {}), ...(onek[1] === "undo" ? { geriAl: true } : {}) };
+}
+
 function adListesi(v: unknown): string[] {
   return Array.isArray(v) ? v.filter((x): x is string => typeof x === "string" && x.length > 0) : [];
 }

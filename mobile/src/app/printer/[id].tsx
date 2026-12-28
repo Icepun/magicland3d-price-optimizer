@@ -26,9 +26,9 @@ import { ParcaIptalKarti } from "@/components/ParcaIptalKarti";
 import { Yazici3B } from "@/components/Yazici3B";
 import { YaziciKamerasi } from "@/components/YaziciKamerasi";
 import { kalanBaskiSn, satirBayatMi, satirYasiMs } from "@/lib/yazici-tazelik";
-import { parcaKomutu, type YaziciDetay, type YaziciUyarisi } from "@core/printer-detail";
+import { COKLU_PARCA_YETENEGI, parcaGeriAlKomutu, parcaKomutlari, type YaziciDetay, type YaziciUyarisi } from "@core/printer-detail";
 import { uyariParcala } from "@core/yazici-uyari";
-import { getPrinterSnapshots, type PrinterSnapshot } from "@/lib/db/printers";
+import { getPrinterSnapshots, relayYetenekleri, type PrinterSnapshot } from "@/lib/db/printers";
 import { thumbUrl } from "@/lib/image";
 import { useYaziciKomutu } from "@/lib/use-yazici-komut";
 import { bitisSaati, durumBilgisi, kalanSure, katmanMetni } from "@/lib/yazici-durum";
@@ -61,6 +61,9 @@ type Gorunum = "baski" | "3b" | "kamera";
  */
 export default function YaziciEkrani() {
   const { id } = useLocalSearchParams<{ id: string }>();
+  // Eski masaüstü tek parça anlıyor; yetenek bildirilmediyse tek seçim kalır.
+  const { data: yetenekler } = useQuery({ queryKey: ["relay-caps"], queryFn: relayYetenekleri, staleTime: 5 * 60_000 });
+  const coklu = !!yetenekler?.includes(COKLU_PARCA_YETENEGI);
   const { data: yazicilar, isLoading, isError, error, refetch, isFetching } = useQuery({
     queryKey: ["printer-snapshots"],
     queryFn: getPrinterSnapshots,
@@ -249,7 +252,10 @@ export default function YaziciEkrani() {
           atlanmayanlar={d.atlanmayanParcalar}
           basilan={d.currentObject}
           mesgul={mesgul}
-          onIptal={(p) => gonder(s, "exclude", parcaKomutu(p.ad, d.partJobKey))}
+          coklu={coklu}
+          onIptal={(p) => gonder(s, "exclude", parcaKomutlari(p.map((x) => x.ad), d.partJobKey))}
+          onGeriAl={coklu && s.brand?.toLowerCase() !== "bambu" && d.partJobKey
+            ? (p) => gonder(s, "exclude", parcaGeriAlKomutu(p.ad, d.partJobKey!)) : undefined}
         />
       ) : null}
 

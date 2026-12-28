@@ -20,15 +20,16 @@ import { prisma, remotePrisma } from "@/lib/prisma";
 import { ensureRuntimeSchema } from "@/lib/runtime-schema";
 import { getObjectBytesWithProgress, getR2Config } from "@/lib/r2";
 import {
-  moonrakerControl, moonrakerUploadAndPrint, moonrakerExcludeObject, moonrakerAtlamaGorunumu, type ExcludeSonucu,
+  moonrakerControl, moonrakerUploadAndPrint, moonrakerExcludeObject, moonrakerExcludeObjects, moonrakerUnexcludeObject, moonrakerAtlamaGorunumu, type ExcludeSonucu,
   moonrakerFileSize, moonrakerStartExisting, fetchMoonrakerSlots,
   type MoonrakerMeta, type MoonrakerState,
 } from "./moonraker";
-import { bambuAtlanmayanBildirimleri, bambuControl, bambuDurumMesaji, bambuIptalTeyidi, mapBambuState, BAMBU_SPEED_LEVELS } from "./bambu";
+import { bambuAtlanmayanBildirimleri, bambuControl, bambuDurumMesaji, bambuIptalTeyidi, bambuSicaklik, mapBambuState, BAMBU_SPEED_LEVELS } from "./bambu";
 import { bambuAtlamaDenetiminiHazirla, bambuCanliIptal } from "@/lib/bambu-parts";
+import { kayipIptalAl } from "./bambu-iptal-kaydi";
 import { moonrakerTelefonParcalari, bambuTelefonParcalari } from "./telefon-parcalar";
 import {
-  BOS_DETAY, dakikayaYuvarla, katmanTahmini, parcaKomutuOku, type YaziciDetay,
+  BOS_DETAY, dakikayaYuvarla, katmanTahmini, COKLU_PARCA_YETENEGI, parcaKomutlariOku, type YaziciDetay,
 } from "@/core/printer-detail";
 import { fileMatchKey } from "./file-match";
 import { bambuKalanSure, moonrakerKalanSure } from "./eta-memory";
@@ -49,6 +50,8 @@ import { pushToAllDevices } from "@/lib/push-notify";
 import { okunmamisBildirimBellegi } from "@/lib/okunmamis-bildirimler";
 import { baskiAktarimiBaslat, yarimKalanAktarimlariBildir } from "@/lib/print-transfer";
 import { yarimKalanBosaltmalariTopla } from "@/lib/filament-bosaltma-isi";
+import { bitinceBosaltmayiIzle } from "@/lib/bitince-bosalt";
+import { isitmayiIzle } from "@/lib/on-isitma";
 import { kafaEslesmesiOku } from "@/lib/kafa-eslesmesi";
 import { printDialogColors } from "@/lib/print-dialog-model";
 import { guvenliKafaEslemesi } from "./slot-assignment";
@@ -70,7 +73,12 @@ import { nabizDinle, nabizSonAt, startTelefonNabzi } from "./telefon-nabzi";
 
 const TICK_MS = 10_000;
 /** Telefonun okuduğu yetenek listesi (AppSetting `printRelayCaps`). */
-const RELAY_CAPS = "r2start,heartbeat,cmdttl,camera,detail";
+const RELAY_CAPS = `r2start,heartbeat,cmdttl,camera,detail,${COKLU_PARCA_YETENEGI}`;
+
+/** Birlikte iptal edilen parçaların tek sonucu: en kötüsü söylenir. */
+function ortakSonuc(l: readonly ExcludeSonucu[]): ExcludeSonucu {
+  return l.includes("red") ? "red" : l.every((d) => d === "atlandi") ? "atlandi" : "belirsiz";
+}
 /** Gcode'a gömülü küçük resmin data-URL karakter sınırı (base64 ≈ bayt × 4/3). */
 const SNAPSHOT_IMAGE_MAX_CHARS = Math.round((SNAPSHOT_IMAGE_MAX_BYTES * 4) / 3);
 /** Turun toplu yazması en çok bu kadar beklenir; aşarsa tur bırakır, sonraki tur yeniden yazar.
@@ -278,6 +286,8 @@ async function buildSnapshot(
     if (!turGuncel(nesil)) return null;
     if (!bs.online) return offlineSnap(c);
     const status = mapBambuState(bs.gcodeState);
+    isitmayiIzle(c, status === "printing" || status === "paused",
+      () => bambuSicaklik(c.host, c.accessCode!, c.serial!, { nozul: 0, tabla: 0 }));
     const matched = bs.filename ? await urunBul(c.id, bs.filename) : undefined;
     if (!turGuncel(nesil) || !yaziciAyariGuncel(c)) return null;
     // MADDE 14: duraklatma/hata nedeni telefona da AYNI metinle gitsin.
@@ -293,6 +303,11 @@ async function buildSnapshot(
     if (status === "printing" || status === "paused") {
       bambuAtlamaDenetiminiHazirla(c.id, c.host, c.accessCode, c.serial);
       if (bambuAtlanmayanBildirimleri(c.host, c.serial).length) void notifySkipFailed(c, bs.filename).catch(() => {});
+    }
+    const kayip = kayipIptalAl(c.serial);
+    if (kayip) {
+      void yaziciOlayiBildir(c.id, "printer-skip-failed", "Parça iptal edilemedi ⚠️",
+        `${c.name} — ${printJobDisplayName(kayip.is) || kayip.is} · Baskı, ${kayip.adet} parçanın iptali yazıcıya ulaşmadan bitti.`).catch(() => {});
     }
     // Telefondan parça iptali: yalnız süren/duraklamış işte (iş başına önbellekli).
     const parcaBilgisi = bs.filename && bs.jobKey && (status === "printing" || status === "paused")
@@ -342,6 +357,9 @@ async function buildSnapshot(
   if (!yaziciAyariGuncel(c)) return null;
   // İptal edilen parça kafa değişiminde beklemesin: ısıtmayı zamanında ver (yalnız gerekirse ağa çıkar).
   isitmaTelafisiniIzle(c.host, c.port);
+  // U1/Klipper süreyi kendisi tutuyor; burada yalnız ekrandaki kayıt düşer.
+  isitmayiIzle(c, st.state === "printing" || st.state === "paused", async () => {});
+  bitinceBosaltmayiIzle({ id: c.id, name: c.name, host: c.host, port: c.port ?? 7125 }, st);
   // Makara etiketi: tanımlı etiketli makara takıldıysa rengini/türünü yazıcıya gönder (U1).
   // Beklenmez — yoklamayı yavaşlatmasın; hata kendi içinde yutulur.
   if (st.etiketler?.length) {
@@ -448,24 +466,39 @@ async function executeCommand(c: Cfg, cmd: { action: string; modelFileId: string
    */
   const nesil = gucNesli();
   if (cmd.action === "exclude") {
-    const ad = cmd.param?.trim();
-    if (!ad) throw new Error("Parça belirtilmedi");
+    const param = cmd.param?.trim();
+    if (!param) throw new Error("Parça belirtilmedi");
+    const secim = parcaKomutlariOku(param);
     if (c.type === "bambu") {
       if (!c.accessCode || !c.serial) throw new Error("Bambu erişim kodu veya seri no eksik");
-      const eslesme = /^([^:]+):([1-9]\d*)$/.exec(ad);
-      if (!eslesme) throw new Error("Baskı kimliği eksik. Telefonda parça listesini yenile.");
-      const [, jobKey, id] = eslesme;
-      const [sonuc] = await bambuCanliIptal(c.id, c.host, c.accessCode, c.serial, jobKey, [id]);
-      if (sonuc.durum === "sirada") {
-        return { teyit: bambuIptalTeyidi(c.host, c.accessCode, c.serial, jobKey, Number(id)) };
+      if (secim.geriAl) throw new Error("Bambu'da atlanan parça geri alınamaz.");
+      // Bambu'da parça adı işin anahtarını da taşır: "<iş>:<kimlik>".
+      const cozulen = secim.adlar.map((ad) => /^([^:]+):([1-9]\d*)$/.exec(ad));
+      const jobKey = cozulen[0]?.[1];
+      if (!jobKey || cozulen.some((m) => m?.[1] !== jobKey)) throw new Error("Baskı kimliği eksik. Telefonda parça listesini yenile.");
+      const ids = cozulen.map((m) => m![2]);
+      const sonuclar = await bambuCanliIptal(c.id, c.host, c.accessCode, c.serial, jobKey, ids);
+      const sirada = sonuclar.filter((s) => s.durum === "sirada");
+      if (sonuclar.some((s) => s.durum !== "sirada" && s.durum !== "atlandi")) throw new Error("Parça iptali doğrulanamadı.");
+      if (sirada.length) {
+        return { teyit: Promise.all(sirada.map((s) => bambuIptalTeyidi(c.host, c.accessCode!, c.serial!, jobKey, Number(s.name)))).then(ortakSonuc) };
       }
-      if (sonuc.durum !== "atlandi") throw new Error("Parça iptali doğrulanamadı.");
+      return;
+    }
+    if (secim.geriAl) {
+      await moonrakerUnexcludeObject(c.host, c.port, secim.adlar[0], secim.jobKey);
       return;
     }
     // Güncel nesneleri, bekleyen istekleri ve son parçayı aynı kontrolde değerlendir.
-    const parca = parcaKomutuOku(ad);
-    const sonuc = await moonrakerExcludeObject(c.host, c.port, parca.ad, parca.jobKey);
-    if (sonuc.bekliyor) return { teyit: sonuc.teyit };
+    if (secim.adlar.length === 1) {
+      const sonuc = await moonrakerExcludeObject(c.host, c.port, secim.adlar[0], secim.jobKey);
+      if (sonuc.bekliyor) return { teyit: sonuc.teyit };
+      return;
+    }
+    const sonuclar = await moonrakerExcludeObjects(c.host, c.port, secim.adlar, secim.jobKey, 30_000);
+    if (sonuclar.some((s) => s.durum === "sirada")) return { teyit: Promise.all(sonuclar.map((s) => s.teyit ?? s.durum)).then(ortakSonuc) };
+    const ortak = ortakSonuc(sonuclar.map((s) => s.durum));
+    if (ortak !== "atlandi") throw new Error(ortak === "red" ? "Parça iptal edilemedi." : "Parça iptali doğrulanamadı.");
     return;
   }
   if (cmd.action === "start") {

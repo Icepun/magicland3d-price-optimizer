@@ -41,7 +41,7 @@ const TEMEL_RENKLER: { ad: string; hex: string }[] = [
 ];
 
 export function FilamentRenkDialog({
-  printerId, printerName, isBambu, slot, mevcut, etiket, onClose,
+  printerId, printerName, isBambu, slot, mevcut, etiket, onKaydet, onClose,
 }: {
   printerId: string;
   /** Başlıkta gösterilir (baskı başlatma penceresinden açılınca verilmez). */
@@ -51,6 +51,8 @@ export function FilamentRenkDialog({
   mevcut: { color: string; type: string };
   /** Makara etiketi (U1): yeni = ilk kez takıldı, henüz tanıtılmadı. */
   etiket?: { uid: string; yeni: boolean };
+  /** Verilirse seçim yazıcıya hemen değil buraya gider (renk değiştirme sürerken yazıcı meşgul). */
+  onKaydet?: (renk: string, tip: string | null) => Promise<void>;
   onClose: () => void;
 }) {
   const qc = useQueryClient();
@@ -103,6 +105,12 @@ export function FilamentRenkDialog({
     setDurum("kaydediliyor");
     setHata(null);
     try {
+      if (onKaydet) {
+        await onKaydet(renk, tip && tip !== mevcut.type ? tip : null);
+        setDurum("tamam");
+        setTimeout(onClose, 500);
+        return;
+      }
       const r = etiket
         ? await fetch(`/api/printers/${printerId}/makara-etiketi`, {
             method: "POST",
@@ -242,6 +250,8 @@ export function FilamentRenkDialog({
               <><Check className="h-3.5 w-3.5 mr-1 motion-safe:animate-in motion-safe:zoom-in-50" /> Kaydedildi</>
             ) : etiket ? (
               "Makaraya kaydet"
+            ) : onKaydet ? (
+              "Seç"
             ) : (
               "Yazıcıya kaydet"
             )}

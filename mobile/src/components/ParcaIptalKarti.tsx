@@ -10,11 +10,11 @@ import { color, radius, space } from "@/theme/tokens";
  * BOZULAN PARÇAYI İPTAL ET — telefondan, masaüstü seçicisinin küçük kardeşi.
  *
  * Parçalar tabladaki yerlerine göre numaralı (masaüstüyle AYNI numaralar — masaüstü hesaplayıp
- * yazıyor); ham ad gösterilmez. Dokunmak SEÇER, iptal ayrı bir onaydan geçer. Son kalan parça
+ * yazıyor); ham ad gösterilmez. Dokunmak SEÇER (birden çok olabilir), iptal ayrı bir onaydan geçer. Son kalan parça
  * iptal edilemez (yazıcı boşa çalışırdı — o durumda baskıyı iptal etmek gerekir).
  *
  * Bambu: yazıcı basmıyorken istenen iptal sırada bekler (sarı), basmaya geçince gider; yazıcı
- * iptal edilen parçayı basmaya devam ederse parça "atlanmadı" olur (kırmızı).
+ * iptal edilen parçayı basmaya devam ederse parça "atlanamadı" olur (kırmızı).
  */
 export function ParcaIptalKarti({
   bambu,
@@ -24,7 +24,9 @@ export function ParcaIptalKarti({
   atlanmayanlar = BOS,
   basilan,
   mesgul,
+  coklu = false,
   onIptal,
+  onGeriAl,
 }: {
   bambu: boolean;
   parcalar: YaziciParca[];
@@ -35,9 +37,15 @@ export function ParcaIptalKarti({
   atlanmayanlar?: string[];
   basilan: string | null;
   mesgul: boolean;
-  onIptal: (p: YaziciParca) => void;
+  /** Masaüstü birden çok parçayı tek komutta alabiliyor. */
+  coklu?: boolean;
+  onIptal: (p: YaziciParca[]) => void;
+  /** Atlanan parçayı geri al (yalnız U1; masaüstü destekliyorsa verilir). */
+  onGeriAl?: (p: YaziciParca) => void;
 }) {
-  const [secili, setSecili] = useState<string | null>(null);
+  const [secim, setSecim] = useState<string[]>([]);
+  const sec = (ad: string) =>
+    setSecim((o) => (o.includes(ad) ? o.filter((x) => x !== ad) : coklu ? [...o, ad] : [ad]));
 
   // Çerçeve: parçaların kapladığı alan + pay, kare (tabla ölçüsü telefonda bilinmiyor).
   const cerceve = useMemo(() => {
@@ -53,16 +61,18 @@ export function ParcaIptalKarti({
     atlanmayanlar.includes(ad) ? "atlanmadi" : bekleyenler.includes(ad) ? "bekliyor" : iptaller.includes(ad) ? "iptal" : null;
   const kalan = parcalar.filter((p) => !iptaller.includes(p.ad) && !bekleyenler.includes(p.ad)).length;
   const sonParca = kalan <= 1;
-  const seciliParca = parcalar.find((p) => p.ad === secili && !durumu(p.ad)) ?? null;
+  const secililer = parcalar.filter((p) => secim.includes(p.ad) && !durumu(p.ad)).sort((a, b) => a.no - b.no);
+  const seciliNo = veIleBagla(secililer.map((p) => `${p.no}.`));
+  const fazla = secililer.length >= kalan;
   const numaralar = (adlar: string[]) =>
     veIleBagla([...parcalar].sort((a, b) => a.no - b.no).filter((p) => adlar.includes(p.ad)).map((p) => `${p.no}.`));
   const atlanmayanNo = numaralar(atlanmayanlar);
   const bekleyenNo = numaralar(bekleyenler);
 
   const iptalEt = () => {
-    if (!seciliParca || sonParca) return;
+    if (!secililer.length || fazla) return;
     Alert.alert(
-      `${seciliParca.no}. parça iptal edilsin mi?`,
+      `${seciliNo} parça iptal edilsin mi?`,
       bambu
         ? "Parça yarım kalacak. İptal geri alınamaz. Atlama gecikebilir ve AMS geçişleri sürebilir."
         : "Parça yarım kalacak. Planlanmış hareketler ve kafa değişimleri sürebilir. Kalan süre baskı ilerledikçe güncellenir.",
@@ -72,13 +82,19 @@ export function ParcaIptalKarti({
           text: "İptal et",
           style: "destructive",
           onPress: () => {
-            onIptal(seciliParca);
-            setSecili(null);
+            onIptal(secililer);
+            setSecim([]);
           },
         },
       ],
     );
   };
+
+  const geriAl = (p: YaziciParca) =>
+    Alert.alert(`${p.no}. parça geri alınsın mı?`, "Bundan sonraki katmanlar basılır. Atlanan katmanlarda iz kalabilir.", [
+      { text: "Vazgeç", style: "cancel" },
+      { text: "Geri al", onPress: () => onGeriAl?.(p) },
+    ]);
 
   // Tabla koordinatı → çizim: Y ekranda TERS (tablanın arkası yukarıda).
   const cx = (x: number) => x - cerceve.x;
@@ -102,15 +118,15 @@ export function ParcaIptalKarti({
             .map((p) => {
               const d = durumu(p.ad);
               const kapali = d !== null;
-              const sec = p.ad === secili && !kapali;
+              const secildi = secim.includes(p.ad) && !kapali;
               const aktif = p.ad === basilan && (!kapali || d === "atlanmadi");
               const [x0, y0, x1, y1] = p.kutu;
               const dolgu =
-                d === "atlanmadi" ? color.badSoft : d === "bekliyor" ? color.warnSoft : kapali ? "rgba(255,255,255,0.04)" : sec ? color.badSoft : color.accentSoft;
+                d === "atlanmadi" ? color.badSoft : d === "bekliyor" ? color.warnSoft : kapali ? "rgba(255,255,255,0.04)" : secildi ? color.badSoft : color.accentSoft;
               const cizgi =
-                d === "atlanmadi" ? color.bad : d === "bekliyor" ? color.warn : kapali ? color.line : sec ? color.bad : aktif ? color.good : color.accentBright;
+                d === "atlanmadi" ? color.bad : d === "bekliyor" ? color.warn : kapali ? color.line : secildi ? color.bad : aktif ? color.good : color.accentBright;
               return (
-                <G key={p.ad} onPress={kapali ? undefined : () => setSecili(p.ad)}>
+                <G key={p.ad} onPress={kapali ? undefined : () => sec(p.ad)}>
                   <Rect
                     x={cx(x0)}
                     y={cy(y1)}
@@ -119,7 +135,7 @@ export function ParcaIptalKarti({
                     rx={2}
                     fill={dolgu}
                     stroke={cizgi}
-                    strokeWidth={sec || aktif || d === "atlanmadi" ? 1.6 : 0.8}
+                    strokeWidth={secildi || aktif || d === "atlanmadi" ? 1.6 : 0.8}
                     strokeDasharray={d === "iptal" || d === "bekliyor" ? "3 2" : undefined}
                   />
                 </G>
@@ -151,15 +167,15 @@ export function ParcaIptalKarti({
         {[...parcalar].sort((a, b) => a.no - b.no).map((p) => {
           const d = durumu(p.ad);
           const etiket =
-            d === "atlanmadi" ? "atlanmadı" : d === "bekliyor" ? "iptal sırada" : d === "iptal" ? "iptal" : p.ad === basilan ? "basılıyor" : null;
+            d === "atlanmadi" ? "atlanamadı" : d === "bekliyor" ? "sırada" : d === "iptal" ? (onGeriAl ? "atlandı · geri al" : "atlandı") : p.ad === basilan ? "basılıyor" : null;
           return (
             <Chip
               key={p.ad}
               label={etiket ? `${p.no}. parça · ${etiket}` : `${p.no}. parça`}
-              selected={p.ad === secili && !d}
+              selected={secim.includes(p.ad) && !d}
               dot={d === "atlanmadi" ? color.bad : d === "bekliyor" ? color.warn : undefined}
-              onPress={d ? undefined : () => setSecili(p.ad)}
-              style={d === "iptal" ? { opacity: 0.45 } : undefined}
+              onPress={d === "iptal" && onGeriAl && !mesgul ? () => geriAl(p) : d ? undefined : () => sec(p.ad)}
+              style={d === "iptal" ? { opacity: onGeriAl ? 0.7 : 0.45 } : undefined}
             />
           );
         })}
@@ -168,14 +184,14 @@ export function ParcaIptalKarti({
       {atlanmayanNo ? (
         <FadeInView>
           <Txt v="small" tone="bad">
-            {atlanmayanNo} parçanın iptalini kontrol et. Yazıcı basmaya devam ediyor olabilir.
+            {atlanmayanNo} parça atlanamadı. Yazıcı basmaya devam ediyor olabilir.
           </Txt>
         </FadeInView>
       ) : null}
       {bekleyenNo ? (
         <FadeInView>
           <Txt v="small" tone="warn">
-            {bekleyenNo} parça için yazıcının onayı bekleniyor.
+            {bekleyenNo} parça sırada. Yazıcı uygun ana gelince atlayacak.
           </Txt>
         </FadeInView>
       ) : null}
@@ -186,10 +202,10 @@ export function ParcaIptalKarti({
         </Txt>
       ) : (
         <Button
-          label={seciliParca ? `${seciliParca.no}. parçayı iptal et` : "İptal edilecek parçayı seç"}
+          label={fazla && secililer.length ? "En az bir parça kalmalı" : secililer.length > 1 ? `${secililer.length} parçayı iptal et` : secililer.length ? `${seciliNo} parçayı iptal et` : coklu ? "İptal edilecek parçaları seç" : "İptal edilecek parçayı seç"}
           icon="scissors"
           variant="danger"
-          disabled={!seciliParca || mesgul}
+          disabled={!secililer.length || fazla || mesgul}
           onPress={iptalEt}
         />
       )}

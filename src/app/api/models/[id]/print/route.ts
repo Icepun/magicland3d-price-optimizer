@@ -11,6 +11,7 @@ import { verifyPrintFile } from "@/lib/print-download";
 import { moonrakerUploadAndPrint, moonrakerStartExisting, moonrakerFileSize, moonrakerBaslangictaAtla, fetchMoonrakerSlots } from "@/core/printers/moonraker";
 import { yuklenenBoyutOku, yuklenenBoyutYaz } from "@/lib/yuklenen-boyut";
 import { kafaEslesmesiYaz } from "@/lib/kafa-eslesmesi";
+import { bitincePlaniYaz } from "@/lib/bitince-bosalt";
 import { bambuUploadAndPrint, bambuStartExisting, bambuRemoteFileSize, getBambuStatus, getBambuAmsDurumu, bambuRaporBekle, bambuBaslangictaAtla, bambuBitisBeklemesiMs } from "@/core/printers/bambu";
 import { bambuBaslangicTeyidi, type BaslatmaOncesi } from "@/core/printers/bambu-baslatma";
 import { secilmeyenParcalariBosalt } from "@/core/printers/bambu-bosaltma";
@@ -99,6 +100,8 @@ export async function POST(req: NextRequest, { params }: { params: Promise<{ id:
       : [];
     /** "Tablayı temizledim": yalnız bu baskıda boş tabla kontrolü atlanır (U1). */
     const tablaTemiz = prefsRaw.tablaTemiz === true;
+    const bitinceBosalt: number[] = Array.isArray(prefsRaw.bitinceBosalt)
+      ? prefsRaw.bitinceBosalt.filter((k: unknown): k is number => typeof k === "number" && Number.isInteger(k) && k >= 0 && k <= 3) : [];
     const atlaIdleri = skipParts.map(Number).filter((n) => Number.isInteger(n) && n > 0);
 
     const mf = await prisma.productModelFile.findUnique({ where: { id } });
@@ -495,6 +498,11 @@ export async function POST(req: NextRequest, { params }: { params: Promise<{ id:
             create: { printerConfigId: printer.id, filename: matchFilename, productId: mf.productId },
             update: { productId: mf.productId },
           }).then(() => invalidatePrintFileMatches()).catch(() => { /* eşleştirme kaydı kritik değil */ });
+
+          // Yeni baskı önceki baskının planını geçersiz kılar; boş liste onu siler.
+          if (!isBambu && moonrakerFilename && isU1(printer)) {
+            bitincePlaniYaz(printer.id, moonrakerFilename, { kafalar: bitinceBosalt, tur: "degistir" });
+          }
 
           // Seçilen kafalar saklanır: telefondan "tekrar bas" aynı filamentleri kullansın.
           if (!isBambu && !prepared && amsMapping?.length && isU1(printer)) {

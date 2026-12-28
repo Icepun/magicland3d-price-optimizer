@@ -34,8 +34,11 @@ import { renkKodu, U1_FILAMENT_TIPLERI } from "./filament-tipleri";
 import { filamentDetectEtiketleri, type KanalEtiketi } from "./makara-etiketi";
 import http from "node:http";
 import crypto from "node:crypto";
+import type { SilmeIlerlemesi, SilmeSonucu } from "./silme-sonucu";
 import { pickProgress, type ProgressSource } from "./eta";
-import { bosaltmaKomutu, bosaltmaSirasi, type BosaltilacakKafa } from "./u1-bosaltma";
+import {
+  bosaltmaKomutu, bosaltmaSirasi, hizliBosaltmaKomutlari, hizliCekilebilir, yuklemeKomutu, type BosaltilacakKafa,
+} from "./u1-bosaltma";
 import {
   parseGcodeThumbnails, pickLargestThumbnail, thumbnailDataUrl,
   parseGcodeEstimatedTimeSec, parseGcodeFilamentColours, parseGcodeFilamentGrams,
@@ -1033,20 +1036,19 @@ export async function moonrakerStorage(host: string, port: number): Promise<Moon
 }
 
 /** gcodes kökünden dosya sil. Silinen sayısını döndürür (tek tek; biri hata verirse devam). */
-export async function moonrakerDeleteFiles(host: string, port: number, names: string[]): Promise<number> {
-  let ok = 0;
-  for (const n of names) {
-    if (!n || n.includes("..")) continue;
-    try {
-      const res = await mreq(
-        host, port,
-        `/server/files/gcodes/${encodeURIComponent(n)}`,
-        { method: "DELETE" }, 10000
-      );
-      if (res.ok) ok++;
-    } catch { /* sıradakine geç */ }
+export async function moonrakerDeleteFiles(host: string, port: number, names: string[], onIlerle?: SilmeIlerlemesi): Promise<SilmeSonucu> {
+  const adlar = [...new Set(names)];
+  const kalan: string[] = [];
+  let silinen = 0;
+  for (const [i, n] of adlar.entries()) {
+    // Yalnız yol kaçışı engellenir; adında ".." geçen dosya ("a..gcode") silinebilmeli.
+    const uygun = !!n && !n.split(/[\\/]/).includes("..");
+    const res = uygun ? await mreq(host, port, `/server/files/gcodes/${encodeURIComponent(n)}`, { method: "DELETE" }, 10000).catch(() => null) : null;
+    if (res?.ok || res?.status === 404) silinen++; // 404: zaten yok
+    else kalan.push(n);
+    onIlerle?.(i + 1, adlar.length);
   }
-  return ok;
+  return { silinen, kalan };
 }
 
 /**
@@ -3095,6 +3097,25 @@ export async function moonrakerEtiketBilgisiYaz(
   }
 }
 
+/**
+ * Elle ısıt / soğut (yalnız boştayken). Yazıcı 5 dk işlem görmezse ısıtıcıları kapatıyor; ön ısıtmada bu
+ * süre `dk`ya çıkarılır, soğutunca eski hâline döner. Süreyi yazıcı tuttuğu için uygulama kapansa da soğur.
+ */
+export async function moonrakerSicaklik(
+  host: string, port: number, isi: { nozul?: number; tabla?: number; kafa?: number }, dk: number, brand?: string | null,
+): Promise<void> {
+  await assertMoonrakerIdle(host, port);
+  const u1 = (brand ?? "").toLowerCase() === "snapmaker";
+  const isitiliyor = !!isi.nozul || !!isi.tabla;
+  const kafalar = isi.kafa != null ? [isi.kafa] : [0, 1, 2, 3];
+  const satirlar = [
+    `SET_IDLE_TIMEOUT TIMEOUT=${isitiliyor ? dk * 60 : 300}`,
+    ...(isi.tabla != null ? [`M140 S${isi.tabla}`] : []),
+    ...(isi.nozul != null ? (u1 ? kafalar.map((k) => `M104 S${isi.nozul} T${k} A0`) : [`M104 S${isi.nozul}`]) : []),
+  ];
+  await moonrakerGcodeScript(host, port, satirlar.join("\n"), { timeoutMs: 15_000, failMessage: "Sıcaklık ayarlanamadı." });
+}
+
 /** Filament boşaltma akışının olayları (arayüz ilerlemesi için). */
 export type BosaltmaOlayi =
   | { asama: "isiniyor"; kafa: number; sicaklik: number | null; hedef: number | null }
@@ -3130,7 +3151,7 @@ async function kanalDurumu(
 /** Boşaltma planının girdisi: seçilen kafaların sıcaklığı, filament türü ve nozul hacmi. */
 async function kafaBilgileri(host: string, port: number, kafalar: number[]): Promise<BosaltilacakKafa[]> {
   try {
-    const alanlar = kafalar.map((k) => `${kafaNesnesi(k)}=temperature,nozzle_volume_type`).join("&");
+    const alanlar = kafalar.map((k) => `${kafaNesnesi(k)}=temperature,nozzle_volume_type,nozzle_diameter`).join("&");
     const res = await mreq(host, port, `/printer/objects/query?print_task_config=filament_type&${alanlar}`, undefined, 3000);
     const st = res.ok ? unwrap(await res.json())?.status ?? {} : {};
     const turler = st.print_task_config?.filament_type;
@@ -3141,6 +3162,7 @@ async function kafaBilgileri(host: string, port: number, kafalar: number[]): Pro
         sicaklik: typeof n?.temperature === "number" ? n.temperature : null,
         tur: Array.isArray(turler) && typeof turler[kafa] === "string" ? turler[kafa] : null,
         nozulHacmi: typeof n?.nozzle_volume_type === "string" ? n.nozzle_volume_type : null,
+        nozulCapi: typeof n?.nozzle_diameter === "number" ? n.nozzle_diameter : null,
       };
     });
   } catch {
@@ -3175,6 +3197,7 @@ export async function moonrakerFilamentBosalt(
   kafalar: number[],
   onOlay: (o: BosaltmaOlayi) => void,
   durdur: () => boolean = () => false,
+  opts: { hizli?: boolean } = {},
 ): Promise<void> {
   const secilen = [...new Set(kafalar.filter((k) => Number.isInteger(k) && k >= 0 && k <= 3))].sort((a, b) => a - b);
   if (!secilen.length) throw new Error("Boşaltılacak kafa seçilmedi.");
@@ -3183,14 +3206,22 @@ export async function moonrakerFilamentBosalt(
   const HATA = "Filament boşaltılamadı — yazıcının ekranını kontrol et.";
   const sira = bosaltmaSirasi(await kafaBilgileri(host, port, secilen));
   let aktif: number | null = null;
-  try {
-    // START zaman aşımına uğrasa da yazıcıda açılmış olabilir → STOP'un gideceği blokta.
-    await moonrakerGcodeScript(host, port, "AUTO_FEEDING_BATCH ACTION=START", { timeoutMs: 15_000, failMessage: HATA });
+  await beslemeOturumu(host, port, HATA, async () => { try {
     for (let i = 0; i < sira.length; i++) {
       if (durdur()) break;
       const { kafa } = sira[i];
       aktif = kafa;
       onOlay({ asama: "isiniyor", kafa, sicaklik: null, hedef: null });
+      if (opts.hizli && hizliCekilebilir(sira[i])) {
+        const k = hizliBosaltmaKomutlari(sira, i, await xyEvde(host, port));
+        const dur = isinmayiIzle(host, port, kafa, onOlay);
+        try { await moonrakerGcodeScript(host, port, k.isit, { timeoutMs: 5 * 60_000, failMessage: HATA }); } finally { await dur(); }
+        onOlay({ asama: "cekiliyor", kafa });
+        await moonrakerGcodeScript(host, port, k.cek, { timeoutMs: 5 * 60_000, failMessage: HATA });
+        onOlay({ asama: "bitti", kafa });
+        aktif = null;
+        continue;
+      }
 
       // Komut boşaltma bitene dek dönmüyor; bu sırada kanal durumu + sıcaklık saniyede bir okunur.
       let sur = true;
@@ -3243,17 +3274,113 @@ export async function moonrakerFilamentBosalt(
       }).catch(() => {});
     }
     throw e;
+  } });
+}
+
+/**
+ * Besleme oturumu: açıkken yazıcı baskı başlatmaz. Kapanışta BÜTÜN ısıtıcılar kapanır, bu yüzden hata
+ * olsa da kapatılır ve bağlantı o an koptuysa birkaç kez denenir.
+ */
+async function beslemeOturumu(host: string, port: number, hata: string, is: () => Promise<void>): Promise<void> {
+  try {
+    // START zaman aşımına uğrasa da yazıcıda açılmış olabilir → STOP'un gideceği blokta.
+    await moonrakerGcodeScript(host, port, "AUTO_FEEDING_BATCH ACTION=START", { timeoutMs: 15_000, failMessage: hata });
+    await is();
   } finally {
-    // Isıtıcıları kapatan komut: bağlantı o an koptuysa birkaç kez daha dene.
     for (let i = 0; i < 3; i++) {
       try {
-        await moonrakerGcodeScript(host, port, "AUTO_FEEDING_BATCH ACTION=STOP", { timeoutMs: 30_000, failMessage: HATA });
+        await moonrakerGcodeScript(host, port, "AUTO_FEEDING_BATCH ACTION=STOP", { timeoutMs: 30_000, failMessage: hata });
         break;
       } catch {
         if (i < 2) await new Promise((r) => setTimeout(r, 4000));
       }
     }
   }
+}
+
+async function xyEvde(host: string, port: number): Promise<boolean> {
+  const res = await mreq(host, port, "/printer/objects/query?toolhead=homed_axes", undefined, 3000).catch(() => null);
+  const eksen = res?.ok ? unwrap(await res.json().catch(() => null))?.status?.toolhead?.homed_axes : null;
+  return typeof eksen === "string" && eksen.includes("x") && eksen.includes("y");
+}
+
+/** Kafanın sıcaklığını saniyede bir bildirir; dönen fonksiyon izlemeyi bitirir. */
+function isinmayiIzle(host: string, port: number, kafa: number, onOlay: (o: { asama: "isiniyor"; kafa: number; sicaklik: number | null; hedef: number | null }) => void): () => Promise<void> {
+  let sur = true;
+  const izle = (async () => {
+    while (sur) {
+      const d = await kanalDurumu(host, port, kafa).catch(() => null);
+      if (sur && d) onOlay({ asama: "isiniyor", kafa, sicaklik: d.sicaklik, hedef: d.hedef });
+      await new Promise((r) => setTimeout(r, 1000));
+    }
+  })();
+  return async () => { sur = false; await izle; };
+}
+
+/** U1 besleyici kanalı: `durum` yazıcının kendi adı (`wait_insert`, `preload_finish`, `load_finish`…). */
+export interface U1Kanali { durum: string | null; takili: boolean | null }
+
+/** Dört kanalın durumu + yazıcı basıyor mu. Okunamazsa null. */
+export async function u1Kanallari(host: string, port: number): Promise<{ kanallar: Record<number, U1Kanali>; basiyor: boolean } | null> {
+  try {
+    const res = await mreq(host, port, "/printer/objects/query?print_stats=state&filament_feed%20left&filament_feed%20right", undefined, 3000);
+    const st = res.ok ? unwrap(await res.json())?.status : null;
+    if (!st) return null;
+    const hepsi = { ...st["filament_feed left"], ...st["filament_feed right"] } as Record<string, { channel_state?: unknown; filament_detected?: unknown }>;
+    const kanallar: Record<number, U1Kanali> = {};
+    for (let i = 0; i < 4; i++) {
+      const k = hepsi[`extruder${i}`];
+      if (k) kanallar[i] = {
+        durum: typeof k.channel_state === "string" ? k.channel_state : null,
+        takili: typeof k.filament_detected === "boolean" ? k.filament_detected : null,
+      };
+    }
+    const durum = st.print_stats?.state;
+    return { kanallar, basiyor: durum === "printing" || durum === "paused" };
+  } catch {
+    return null;
+  }
+}
+
+/** Filament yükleme akışının olayları. */
+export type YuklemeOlayi =
+  | { asama: "besleniyor" | "itiliyor" | "temizleniyor"; kafa: number }
+  | { asama: "isiniyor"; kafa: number; sicaklik: number | null; hedef: number | null };
+
+/**
+ * TAKILI FİLAMENTİ YÜKLE (U1) — normalde baskının başında kafa başına ~68 sn süren adım. Kullanıcı yeni
+ * makarayı takınca burada yapılır, baskı beklemeden başlar. Yazıcının kendi komutu kullanılır; komut
+ * besleyici kapalıysa sessizce hiçbir şey yapmadan dönebildiği için sonuç kanaldan doğrulanır.
+ */
+export async function moonrakerFilamentYukle(
+  host: string, port: number, kafa: number, onOlay: (o: YuklemeOlayi) => void,
+): Promise<void> {
+  if (!Number.isInteger(kafa) || kafa < 0 || kafa > 3) throw new Error("Kafa tanınmadı.");
+  await assertMoonrakerIdle(host, port);
+  const HATA = `${kafa + 1}. kafa yüklenemedi. Yazıcının ekranını kontrol et.`;
+  await beslemeOturumu(host, port, HATA, async () => {
+    let sur = true;
+    const izle = (async () => {
+      while (sur) {
+        const d = await kanalDurumu(host, port, kafa).catch(() => null);
+        if (sur && d) {
+          if (d.kanal === "load_extruding") onOlay({ asama: "itiliyor", kafa });
+          else if (d.kanal === "load_flushing") onOlay({ asama: "temizleniyor", kafa });
+          else if (d.kanal === "load_heating") onOlay({ asama: "isiniyor", kafa, sicaklik: d.sicaklik, hedef: d.hedef });
+          else onOlay({ asama: "besleniyor", kafa });
+        }
+        await new Promise((r) => setTimeout(r, 1000));
+      }
+    })();
+    try {
+      await moonrakerGcodeScript(host, port, yuklemeKomutu(kafa), { timeoutMs: 8 * 60_000, failMessage: HATA });
+    } finally {
+      sur = false;
+      await izle;
+    }
+    const son = await kanalDurumu(host, port, kafa).catch(() => null);
+    if (son && son.kanal !== "load_finish") throw new Error(HATA);
+  });
 }
 
 /**

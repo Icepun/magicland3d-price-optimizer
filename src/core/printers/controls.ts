@@ -136,3 +136,13 @@ export const NO_CONTROL_CAPS: PrinterControlCaps = {
 export function unsupportedMessage(printerName: string, what: string): string {
   return `${printerName} bu özelliği desteklemiyor: ${what}`;
 }
+
+/** Elle ısıtma sınırları: 0 = kapalı. Üst sınırlar U1 ve A1/A2L'nin kendi sınırlarının içinde. */
+export const NOZUL_ISI = { min: 100, max: 300 } as const;
+export const TABLA_ISI = { min: 30, max: 100 } as const;
+
+export function validateIsi(v: number | undefined, sinir: { min: number; max: number }, ad: string): Validated<number | undefined> {
+  if (v === undefined || v === 0) return { ok: true, value: v };
+  if (!Number.isInteger(v) || v < sinir.min || v > sinir.max) return { ok: false, error: `${ad} ${sinir.min}–${sinir.max} °C arasında olmalı.` };
+  return { ok: true, value: v };
+}

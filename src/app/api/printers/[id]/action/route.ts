@@ -6,11 +6,14 @@ import { jsonError } from "@/lib/api-error";
 import {
   moonrakerControl, moonrakerStartExisting, moonrakerSetSpeed, moonrakerSetLight,
   moonrakerSetPauseAtLayer, moonrakerChangeFilament, fetchMoonrakerCaps, fetchMoonrakerStatus,
-  moonrakerExcludeObject, moonrakerExcludeObjects, moonrakerUnexcludeObject, type ExcludeSonucu,
+  moonrakerSicaklik, moonrakerExcludeObject, moonrakerExcludeObjects, moonrakerUnexcludeObject, type ExcludeSonucu,
 } from "@/core/printers/moonraker";
-import { bambuControl, bambuSetSpeedLevel, BAMBU_SPEED_LEVELS } from "@/core/printers/bambu";
+import {
+  bambuControl, bambuHataTemizle, bambuIsik, bambuSetSpeedLevel, bambuSicaklik, getBambuStatus, BAMBU_SPEED_LEVELS,
+} from "@/core/printers/bambu";
+import { ISITMA_DK, isitmaKaydet } from "@/lib/on-isitma";
 import { bambuCanliIptal } from "@/lib/bambu-parts";
-import { validateSpeedChange, validatePauseLayer } from "@/core/printers/controls";
+import { NOZUL_ISI, TABLA_ISI, validateIsi, validateSpeedChange, validatePauseLayer } from "@/core/printers/controls";
 import { bumpMoonrakerStatus, bumpBambuStatus } from "@/core/printers/status-cache";
 import { tryAcquirePrintLock, releasePrintLock } from "@/core/printers/print-lock";
 
@@ -21,8 +24,12 @@ const Schema = z.object({
   action: z.enum([
     "pause", "resume", "cancel", "start",
     "speed", "light", "pauseAtLayer", "changeFilament",
-    "excludeObject", "unexcludeObject",
+    "excludeObject", "unexcludeObject", "temp", "clearError",
   ]),
+  /** temp: hedef sıcaklıklar (0 = kapat). `kafa` yalnız U1; verilmezse hepsi. */
+  nozul: z.number().optional(),
+  tabla: z.number().optional(),
+  kafa: z.number().int().min(0).max(3).optional(),
   /** Parça iptali: yazıcının bildirdiği HAM nesne adı (istemci uydurmaz, listeden gelir). */
   objectName: z.string().optional(),
   objectNames: z.array(z.string().min(1)).min(1).optional(),
@@ -57,6 +64,12 @@ export async function POST(req: NextRequest, { params }: { params: Promise<{ id:
 
     if (body.objectNames && (action !== "excludeObject" || body.objectName !== undefined)) {
       return NextResponse.json({ error: "Geçersiz parça seçimi." }, { status: 400 });
+    }
+    const isi = { nozul: body.nozul, tabla: body.tabla, kafa: body.kafa };
+    if (action === "temp") {
+      const kontrol = [validateIsi(isi.nozul, NOZUL_ISI, "Nozul"), validateIsi(isi.tabla, TABLA_ISI, "Tabla")].find((k) => !k.ok);
+      if (kontrol && !kontrol.ok) return NextResponse.json({ error: kontrol.error }, { status: 400 });
+      if (isi.nozul === undefined && isi.tabla === undefined) return NextResponse.json({ error: "Sıcaklık seçilmedi." }, { status: 400 });
     }
     if (cfg.type === "bambu" || cfg.brand === "bambu") {
       if (!cfg.accessCode || !cfg.serial) {
@@ -96,7 +109,25 @@ export async function POST(req: NextRequest, { params }: { params: Promise<{ id:
       if (action === "unexcludeObject") {
         return NextResponse.json({ error: "Bambu'da atlanan parça geri alınamaz." }, { status: 400 });
       }
-      if (action === "light" || action === "pauseAtLayer" || action === "changeFilament") {
+      if (action === "light") {
+        const simdi = await getBambuStatus(cfg.host, cfg.accessCode, cfg.serial);
+        const ac = typeof body.light === "boolean" ? body.light : !simdi.isik;
+        const light = await bambuIsik(cfg.host, cfg.accessCode, cfg.serial, ac);
+        bumpBambuStatus(cfg.host, cfg.serial);
+        return NextResponse.json({ ok: true, light });
+      }
+      if (action === "temp") {
+        await bambuSicaklik(cfg.host, cfg.accessCode, cfg.serial, isi);
+        isitmaKaydet(cfg.id, !!isi.nozul || !!isi.tabla);
+        bumpBambuStatus(cfg.host, cfg.serial);
+        return NextResponse.json({ ok: true });
+      }
+      if (action === "clearError") {
+        await bambuHataTemizle(cfg.host, cfg.accessCode, cfg.serial);
+        bumpBambuStatus(cfg.host, cfg.serial);
+        return NextResponse.json({ ok: true });
+      }
+      if (action === "pauseAtLayer" || action === "changeFilament") {
         return NextResponse.json(
           { error: `${cfg.name} bu özelliği desteklemiyor — yazıcının kendi ekranından yapılabilir.` },
           { status: 400 },
@@ -129,6 +160,16 @@ export async function POST(req: NextRequest, { params }: { params: Promise<{ id:
         releasePrintLock(id);
         bumpMoonrakerStatus(cfg.host, cfg.port);
       }
+    }
+
+    if (action === "temp") {
+      await moonrakerSicaklik(cfg.host, cfg.port, isi, ISITMA_DK, cfg.brand);
+      isitmaKaydet(cfg.id, !!isi.nozul || !!isi.tabla);
+      bumpMoonrakerStatus(cfg.host, cfg.port);
+      return NextResponse.json({ ok: true });
+    }
+    if (action === "clearError") {
+      return NextResponse.json({ error: "Bu yazıcıda uyarı ekrandan kapatılır." }, { status: 400 });
     }
 
     if (action === "speed") {

@@ -58,7 +58,7 @@ describe("yapısal güvenceler", () => {
   it("relay kamera döngüsünü başlatıyor ve yeteneği bildiriyor", () => {
     const relay = oku("src/core/printers/relay.ts");
     expect(relay).toContain("startKameraAktarici(");
-    expect(relay).toMatch(/RELAY_CAPS = "[^"]*camera/);
+    expect(relay).toMatch(/RELAY_CAPS = ["`][^"`]*camera/);
   });
 
   it("şema: tablo ve kolon runtime-schema'da, sürüm artırıldı", () => {

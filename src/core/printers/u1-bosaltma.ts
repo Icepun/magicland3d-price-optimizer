@@ -37,11 +37,46 @@ export function bosaltmaIsisi(tur: string | null | undefined, nozulHacmi?: strin
   return (nozulHacmi === "high_flow" ? YUKSEK_AKIS : STANDART)[t] ?? null;
 }
 
+/**
+ * HIZLI ÇEKME (deneme) — yalnız PLA + 0,4 standart nozul. Yazıcının kendi çekmesi ucu düzgün kesmek için
+ * iki kez itip çekiyor ve son 5 mm'yi 12 saniyede alıyor (`E-5 F25`), ardından 5 sn soğutuyor: 34 sn.
+ * Burada tek itiş, daha kısa soğutma ve 220 °C var; ilmek kalmaması Berke'nin denemeleriyle doğrulanacak.
+ * Net geri çekme aynı (40 mm): filament aynı yerde durur, elle çekilir.
+ */
+const HIZLI_ISI = 220;
+const HIZLI_CEKME = [
+  "M83", "G1 E15 F900", "G1 E-35 F3000", "G1 E-5 F100", "G1 E-15 F1500", "M400",
+  "M104 S0", "M106 S255", "G4 P2000",
+  "INNER_CUTOFF_BASE_DISCARD", "INNER_ROUGHLY_CLEAN_NOZZLE_BASE_DISCARD ACTION=2", "INNER_DISCARD_FILAMENT_BASE_DISCARD", "M107", "M400",
+];
+export function hizliCekilebilir(k: BosaltilacakKafa): boolean {
+  return (k.tur ?? "").trim().toUpperCase() === "PLA" && k.nozulHacmi === "standard" && k.nozulCapi === 0.4;
+}
+/** Önce kafayı alıp ısıtan, sonra çeken komut (arada ilerleme gösterilir). */
+export function hizliBosaltmaKomutlari(sira: readonly BosaltilacakKafa[], i: number, evde: boolean): { isit: string; cek: string } {
+  const { kafa } = sira[i];
+  const isit = [`M104 S${HIZLI_ISI} T${kafa} A0`];
+  if (sira[i + 1] && hizliCekilebilir(sira[i + 1])) isit.push(`M104 S${HIZLI_ISI} T${sira[i + 1].kafa} A0`);
+  if (!evde) isit.push("G28 X Y");
+  isit.push(`T${kafa} A0`, "MOVE_TO_DISCARD_FILAMENT_POSITION", `M109 S${HIZLI_ISI}`);
+  return {
+    isit: isit.join("\n"),
+    // Kanal durumunu yazıcının kendi "iptal" adımı tazeler: kafa artık yüklü sayılmaz, sonraki baskı yükler.
+    cek: [...HIZLI_CEKME, `AUTO_FEEDING EXTRUDER=${kafa} UNLOAD=1 STAGE=cancel`].join("\n"),
+  };
+}
+
+/** Yükleme ısısı boşaltmayla aynı tablodan (yazıcıda `load_temp` = `unload_temp`, PLA 250). */
+export function yuklemeKomutu(kafa: number): string {
+  return `AUTO_FEEDING EXTRUDER=${kafa} LOAD=1`;
+}
+
 export interface BosaltilacakKafa {
   kafa: number;
   sicaklik: number | null;
   tur: string | null;
   nozulHacmi?: string | null;
+  nozulCapi?: number | null;
 }
 
 /** Sıcak kafa önce: baskı yeni bittiyse ısınma beklenmez. Fark yoksa numara sırası. */

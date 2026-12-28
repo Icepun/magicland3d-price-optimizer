@@ -15,8 +15,9 @@ import {
   Check, X, Search, Package, Link2, ArrowRight, AlertTriangle,
   Upload, FileBox, Weight, ChevronLeft, ChevronRight, FolderOpen, HardDrive,
   Lightbulb, Gauge, Rotate3d, Minus, Hourglass, Eye, RectangleHorizontal, Activity, Scissors, Camera,
-  ArrowUpFromLine, Tag,
+  ArrowUpFromLine, Tag, Repeat2, Hand, Snowflake,
 } from "lucide-react";
+import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
 import {
   Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter,
 } from "@/components/ui/dialog";
@@ -249,6 +250,8 @@ type ActionVars =
   | { id: string; action: "speed"; speedPercent?: number; speedLevel?: number }
   | { id: string; action: "light"; light: boolean | "toggle" }
   | { id: string; action: "pauseAtLayer"; layer: number | null }
+  | { id: string; action: "temp"; nozul: number; tabla: number }
+  | { id: string; action: "clearError" }
   | { id: string; action: "changeFilament" };
 
 type ActionKind = ActionVars["action"];
@@ -273,6 +276,8 @@ const SUCCESS_LABEL: Record<ActionKind, string> = {
   start: "Baskı başlatıldı",
   speed: "Hız değişti",
   light: "Işık değişti",
+  temp: "Sıcaklık ayarlandı",
+  clearError: "Uyarı kapatıldı",
   pauseAtLayer: "Katman duraklatması güncellendi",
   changeFilament: "Filament değişimi için duraklatılıyor",
 };
@@ -586,6 +591,9 @@ export default function PrintersPage() {
               />
             </span>
           </Button>
+          {!simulated && printers.length > 1 && (
+            <TopluMenu printers={printers} mesgul={(id) => pendingFor(pendingMap, id) != null} onCommand={(v) => action.mutate(v)} />
+          )}
           <Button variant="outline" size="sm" onClick={() => setCustomOpen(true)} className={UST_DUGME} disabled={simulated || printers.length === 0}>
             <Upload className="h-4 w-4" /> Özel Baskı
           </Button>
@@ -1298,7 +1306,7 @@ function PrinterCardInner({
   const kartQc = useQueryClient();
   // Pencereler KARTTA tutulur: eskiden düğmelerin içindeydi ve yazıcı tek bir yoklamada yanıt
   // vermeyince (kontrol bloğu sökülünce) açık kamera / filament / katman penceresi kapanıyordu.
-  const [pencere, setPencere] = useState<"kamera" | "bosalt" | "katman" | null>(null);
+  const [pencere, setPencere] = useState<"kamera" | "bosalt" | "makara" | "isi" | "katman" | null>(null);
   const baglantiTesti = useBaglantiTesti(printer.id);
   // "Parça seç" listesi: eskiden satır içi fonksiyondu → kart saniyede bir yeniden çizildikçe pencere
   // listeyi baştan istiyor, yavaş Wi-Fi'da yanıt hiç yerine ulaşmıyordu.
@@ -1361,6 +1369,31 @@ function PrinterCardInner({
         {printer.bosaltma && !offline && (
           <BosaltmaSeridi is={printer.bosaltma} accent={accent} printerId={printer.id} onAc={() => setPencere("bosalt")} />
         )}
+        {printer.makaraIsi && !offline && (
+          <MakaraSeridi is={printer.makaraIsi} accent={accent} printerId={printer.id} onAc={() => setPencere("makara")} />
+        )}
+        {/* İptal edilen Bambu baskısı makarayı geri çekmez; nozul sıcakken boşaltmak ısınmayı beklemez. */}
+        {printer.type === "bambu" && transport.canStart && printer.kafadaFilament && !printer.makaraIsi && iptalEdildi && printer.temps.nozzle >= 150 && (
+          <button type="button" onClick={() => setPencere("makara")}
+            className="flex w-full items-center gap-2 rounded-lg border border-primary/25 bg-primary/[0.05] px-3 py-1.5 text-left text-xs transition-all hover:border-primary/45 active:scale-[0.99] motion-safe:animate-in motion-safe:fade-in motion-safe:slide-in-from-top-1 duration-300">
+            <ArrowUpFromLine className="h-3.5 w-3.5 shrink-0" style={{ color: accent }} />
+            <span className="min-w-0 truncate">Filament kafada kaldı. Nozul sıcakken boşalt.</span>
+            <ChevronRight className="ml-auto h-3.5 w-3.5 shrink-0 text-muted-foreground" />
+          </button>
+        )}
+        {printer.bitince && !printer.bosaltma && !offline && (
+          <button
+            type="button"
+            onClick={() => setPencere("bosalt")}
+            className="flex w-full items-center gap-2 rounded-lg border border-primary/25 bg-primary/[0.05] px-3 py-1.5 text-left text-xs transition-all hover:border-primary/45 active:scale-[0.99] motion-safe:animate-in motion-safe:fade-in motion-safe:slide-in-from-top-1 duration-300"
+          >
+            <Repeat2 className="h-3.5 w-3.5 shrink-0" style={{ color: accent }} />
+            <span className="min-w-0 truncate">
+              Baskı bitince boşalacak: <span className="font-semibold tabular-nums">{printer.bitince.kafalar.map((k) => k + 1).join(", ")}. kafa</span>
+            </span>
+            <ChevronRight className="ml-auto h-3.5 w-3.5 shrink-0 text-muted-foreground" />
+          </button>
+        )}
 
         {/* Acil: baskı durdu / yazıcı hatası (nedeni hemen altındaki uyarı satırında) */}
         {isError && (
@@ -1401,7 +1434,7 @@ function PrinterCardInner({
               {(printer.parts?.pending?.length ?? 0) > 0 && (
                 <p className="mt-0.5 flex items-center gap-1 text-[11px] text-foreground/80 motion-safe:animate-in motion-safe:fade-in motion-safe:slide-in-from-top-1 duration-300">
                   <Clock className="h-3 w-3 shrink-0" style={{ color: "var(--status-paused)" }} />
-                  {printer.parts!.pending!.length} parça için iptal onayı bekleniyor
+                  {printer.parts!.pending!.length} parça atlanmak için sırada
                 </p>
               )}
             </div>
@@ -1663,11 +1696,26 @@ function PrinterCardInner({
                 />
               )}
 
+              {/* FİLAMENT (Bambu): kafayı boşalt ya da AMS'ten makara yükle. */}
+              {printer.type === "bambu" && transport.canStart && (
+                <FilamentBosaltButton disabled={busy} onAc={() => setPencere("makara")} />
+              )}
+              {transport.canStart && (
+                <Button size="sm" variant="outline" className={cn("h-7 gap-1 text-xs", KART_DUGME)} disabled={busy} onClick={() => setPencere("isi")} title="Önceden ısıt ya da soğut">
+                  <Flame className={cn("h-3.5 w-3.5 transition-colors", printer.isitmaBitis && "text-amber-500 motion-safe:animate-pulse")} /> {printer.isitmaBitis ? "Isınıyor" : "Isıt"}
+                </Button>
+              )}
+              {printer.hataTemizlenir && transport.canStart && (
+                <Button size="sm" variant="outline" className={cn("h-7 gap-1 text-xs", KART_DUGME)} disabled={busy} onClick={() => onCommand({ id: printer.id, action: "clearError" })} title="Yazıcının ekranındaki uyarıyı kapat">
+                  {pending === "clearError" ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <CheckCircle2 className="h-3.5 w-3.5" />} Uyarıyı kapat
+                </Button>
+              )}
+
               {/* KAMERA — yalnız gerçekten kamerası olan yazıcıda çizilir. */}
               <CameraButton printerId={printer.id} online={printer.online} onAc={() => setPencere("kamera")} />
 
-              {/* FİLAMENT BOŞALT — U1'de yazıcı başında beklemeden (yalnız boştayken). */}
-              {printer.brand === "snapmaker" && transport.canStart && (
+              {/* FİLAMENT — U1'de boşalt / renk değiştir. Baskı sürerken seçilen kafalar bitince boşalır. */}
+              {printer.brand === "snapmaker" && (transport.canStart || isPrinting || isPaused) && (
                 <FilamentBosaltButton disabled={busy} onAc={() => setPencere("bosalt")} />
               )}
 
@@ -1701,7 +1749,7 @@ function PrinterCardInner({
                   <Button
                     size="sm" variant="outline" className={cn("h-7 gap-1 text-xs", KART_DUGME)}
                     disabled={busy || !pd.acik}
-                    title={atlanmayan ? `${atlanmayan} parça için iptali kontrol et` : siradaki ? `${siradaki} parça için onay bekleniyor` : pd.ipucu}
+                    title={atlanmayan ? `${atlanmayan} parça atlanamadı` : siradaki ? `${siradaki} parça sırada` : pd.ipucu}
                     onClick={() => pd.acik && setPartPicker(true)}
                   >
                     <Scissors className="h-3.5 w-3.5" /> Parça seç
@@ -1759,7 +1807,20 @@ function PrinterCardInner({
         <CameraDialog printerId={printer.id} printerName={printer.name} onClose={() => setPencere(null)} />
       )}
       {pencere === "bosalt" && (
-        <FilamentBosaltDialog printerId={printer.id} printerName={printer.name} onClose={() => setPencere(null)} />
+        <FilamentBosaltDialog printerId={printer.id} printerName={printer.name} basiyor={isPrinting || isPaused} onClose={() => setPencere(null)} />
+      )}
+      {pencere === "makara" && (
+        <BambuMakaraDialog
+          printerId={printer.id} printerName={printer.name} kafadaki={printer.kafadakiMakara ?? null}
+          kafadaFilament={!!printer.kafadaFilament} onClose={() => setPencere(null)}
+        />
+      )}
+      {pencere === "isi" && (
+        <SicaklikDialog
+          printerName={printer.name} temps={printer.temps} meskul={pending === "temp"}
+          onUygula={(isi) => { onCommand({ id: printer.id, action: "temp", ...isi }); setPencere(null); }}
+          onClose={() => setPencere(null)}
+        />
       )}
       {pencere === "katman" && (
         <KatmanDuraklatPenceresi
@@ -2170,6 +2231,14 @@ const FilamentBosaltDialog = dynamic(
   () => import("@/components/printers/FilamentBosaltDialog").then((m) => m.FilamentBosaltDialog),
   { ssr: false },
 );
+const BambuMakaraDialog = dynamic(
+  () => import("@/components/printers/BambuMakaraDialog").then((m) => m.BambuMakaraDialog),
+  { ssr: false },
+);
+const SicaklikDialog = dynamic(
+  () => import("@/components/printers/SicaklikDialog").then((m) => m.SicaklikDialog),
+  { ssr: false },
+);
 const FilamentRenkDialog = dynamic(
   () => import("@/components/printers/FilamentRenkDialog").then((m) => m.FilamentRenkDialog),
   { ssr: false },
@@ -2181,10 +2250,77 @@ function FilamentBosaltButton({ disabled, onAc }: { disabled?: boolean; onAc: ()
       size="sm" variant="outline" className={cn("h-7 gap-1 text-xs", KART_DUGME)}
       disabled={disabled}
       onClick={onAc}
-      title="Kafalardaki filamenti geri çek"
+      title="Filament boşalt ya da renk değiştir"
     >
-      <ArrowUpFromLine className="h-3.5 w-3.5" /> Filament boşalt
+      <Repeat2 className="h-3.5 w-3.5" /> Filament
     </Button>
+  );
+}
+
+const MAKARA_ADIM: Record<NonNullable<PanelPrinter["makaraIsi"]>["adim"], string> = {
+  bekliyor: "başlıyor", isiniyor: "ısınıyor", kesiliyor: "kesiliyor", cekiliyor: "geri çekiliyor",
+  suruluyor: "sürülüyor", temizleniyor: "temizleniyor", konum: "hazırlanıyor",
+};
+/** Bambu boşalt/yükle işi — pencere kapalıyken. */
+function MakaraSeridi({ is, accent, printerId, onAc }: {
+  is: NonNullable<PanelPrinter["makaraIsi"]>; accent: string; printerId: string; onAc: () => void;
+}) {
+  const qc = useQueryClient();
+  const suruyor = is.durum === "suruyor";
+  const hata = is.durum === "hata";
+  return (
+    <div className={cn("flex items-center gap-2 rounded-lg border px-3 py-2 text-xs motion-safe:animate-in motion-safe:fade-in motion-safe:slide-in-from-top-1 duration-300",
+      hata ? "border-destructive/45 bg-destructive/10 text-destructive" : "border-primary/30 bg-primary/[0.06]")}>
+      {suruyor ? <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin" style={{ color: accent }} />
+        : hata ? <AlertTriangle className="h-3.5 w-3.5 shrink-0" /> : <Check className="h-3.5 w-3.5 shrink-0 text-emerald-500 motion-safe:animate-in motion-safe:zoom-in-50" />}
+      <button type="button" onClick={onAc} disabled={!suruyor} className="min-w-0 truncate text-left font-semibold enabled:hover:underline">
+        {suruyor ? `${is.hedef == null ? "Filament boşaltılıyor" : `${is.hedef + 1}. makara yükleniyor`} · ${MAKARA_ADIM[is.adim]}`
+          : hata ? is.mesaj : is.hedef == null ? "Filament boşaltıldı" : `${is.hedef + 1}. makara yüklendi`}
+      </button>
+      {!suruyor && (
+        <button type="button" aria-label="Kapat" title="Kapat"
+          onClick={() => void fetch(`/api/printers/${printerId}/makara`, { method: "DELETE" }).catch(() => {}).then(() => qc.invalidateQueries({ queryKey: ["printers"] }))}
+          className="ml-auto shrink-0 rounded p-0.5 text-muted-foreground transition-colors hover:bg-muted hover:text-foreground active:scale-90">
+          <X className="h-3.5 w-3.5" />
+        </button>
+      )}
+    </div>
+  );
+}
+
+/** Birkaç yazıcıya aynı anda komut. Yalnız komutun uyduğu yazıcılara gider; sayısı yanında yazar. */
+function TopluMenu({ printers, mesgul, onCommand }: {
+  printers: PanelPrinter[]; mesgul: (id: string) => boolean; onCommand: (v: ActionVars) => void;
+}) {
+  const uygun = (f: (p: PanelPrinter) => boolean) => printers.filter((p) => p.online && !mesgul(p.id) && f(p));
+  const basan = uygun((p) => p.status === "printing");
+  const duran = uygun((p) => p.status === "paused");
+  const bosta = uygun((p) => transportControls(p).canStart);
+  const acik = uygun((p) => p.light.readable && p.light.on === true);
+  const kapali = uygun((p) => p.light.readable && p.light.on === false);
+  const sicak = bosta.filter((p) => p.isitmaBitis || p.temps.bedTarget > 0 || p.temps.nozzleTarget > 0);
+  const satirlar: { ad: string; ikon: typeof Pause; liste: PanelPrinter[]; komut: (p: PanelPrinter) => ActionVars }[] = [
+    { ad: "Hepsini duraklat", ikon: Pause, liste: basan, komut: (p) => ({ id: p.id, action: "pause" }) },
+    { ad: "Hepsine devam et", ikon: Play, liste: duran, komut: (p) => ({ id: p.id, action: "resume" }) },
+    { ad: "Işıkları aç", ikon: Lightbulb, liste: kapali, komut: (p) => ({ id: p.id, action: "light", light: true }) },
+    { ad: "Işıkları kapat", ikon: Lightbulb, liste: acik, komut: (p) => ({ id: p.id, action: "light", light: false }) },
+    { ad: "Boştakileri PLA için ısıt", ikon: Flame, liste: bosta, komut: (p) => ({ id: p.id, action: "temp", tabla: 60, nozul: 150 }) },
+    { ad: "Isınanları soğut", ikon: Snowflake, liste: sicak, komut: (p) => ({ id: p.id, action: "temp", tabla: 0, nozul: 0 }) },
+  ];
+  return (
+    <DropdownMenu>
+      <DropdownMenuTrigger render={<Button variant="outline" size="sm" className={UST_DUGME} />}>
+        <Layers className="h-4 w-4" /> Toplu
+      </DropdownMenuTrigger>
+      <DropdownMenuContent align="end" className="w-60">
+        {satirlar.map((s) => (
+          <DropdownMenuItem key={s.ad} disabled={!s.liste.length} onClick={() => s.liste.forEach((p) => onCommand(s.komut(p)))}>
+            <s.ikon className="h-4 w-4" /> {s.ad}
+            <span className="ml-auto text-xs text-muted-foreground tabular-nums">{s.liste.length || ""}</span>
+          </DropdownMenuItem>
+        ))}
+      </DropdownMenuContent>
+    </DropdownMenu>
   );
 }
 
@@ -2193,10 +2329,16 @@ function BosaltmaSeridi({ is, accent, printerId, onAc }: {
   is: NonNullable<PanelPrinter["bosaltma"]>; accent: string; printerId: string; onAc: () => void;
 }) {
   const qc = useQueryClient();
-  const suruyor = is.durum === "suruyor";
+  const suruyor = is.durum === "suruyor" || is.durum === "bekliyor";
   const hata = is.durum === "hata";
-  const aktif = is.kafalar.find((k) => k.durum.asama === "isiniyor" || k.durum.asama === "cekiliyor");
-  const biten = is.kafalar.filter((k) => k.durum.asama === "bitti").length;
+  const aktif = is.kafalar.find((k) => ["isiniyor", "cekiliyor", "yukleniyor"].includes(k.durum.asama));
+  const elde = is.kafalar.filter((k) => k.durum.asama === "cikar" || k.durum.asama === "tak");
+  const biten = is.kafalar.filter((k) => k.durum.asama === "bitti" || k.durum.asama === "yuklendi").length;
+  const metin = is.durum === "bekliyor" && elde.length
+    ? `Yeni makarayı tak: ${elde.map((k) => k.kafa + 1).join(", ")}. kafa`
+    : suruyor ? `${aktif?.durum.asama === "yukleniyor" ? "Filament yükleniyor" : "Filament boşaltılıyor"}${aktif ? ` · ${aktif.kafa + 1}. kafa` : ""}`
+    : hata ? is.mesaj
+    : is.tur === "degistir" ? "Renk değişimi bitti" : biten ? "Filament boşaltıldı" : "Boşaltma durduruldu";
   const kapat = () => {
     void fetch(`/api/printers/${printerId}/filament`, { method: "DELETE" }).catch(() => {})
       .then(() => qc.invalidateQueries({ queryKey: ["printers"] }));
@@ -2209,7 +2351,8 @@ function BosaltmaSeridi({ is, accent, printerId, onAc }: {
       )}
     >
       <div className="flex items-center gap-2 text-xs">
-        {suruyor ? <ArrowUpFromLine className="h-3.5 w-3.5 shrink-0 motion-safe:animate-pulse" style={{ color: accent }} />
+        {is.durum === "bekliyor" ? <Hand className="h-3.5 w-3.5 shrink-0 motion-safe:animate-bounce" style={{ color: "var(--status-paused)" }} />
+          : suruyor ? <ArrowUpFromLine className="h-3.5 w-3.5 shrink-0 motion-safe:animate-pulse" style={{ color: accent }} />
           : hata ? <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-destructive" />
           : <Check className="h-3.5 w-3.5 shrink-0 text-emerald-500 motion-safe:animate-in motion-safe:zoom-in-50" />}
         <button
@@ -2218,8 +2361,7 @@ function BosaltmaSeridi({ is, accent, printerId, onAc }: {
           disabled={!suruyor}
           className={cn("min-w-0 truncate text-left font-semibold enabled:hover:underline", hata && "text-destructive")}
         >
-          {suruyor ? `Filament boşaltılıyor${aktif ? ` · ${aktif.kafa + 1}. kafa` : ""}`
-            : hata ? is.mesaj : biten ? "Filament boşaltıldı" : "Boşaltma durduruldu"}
+          {metin}
         </button>
         {suruyor ? <span className="ml-auto shrink-0 tabular-nums" style={{ color: accent }}>%{is.yuzde}</span> : (
           <button type="button" onClick={kapat} aria-label="Kapat" title="Kapat"
@@ -2956,6 +3098,8 @@ interface PrinterStorageResp {
   parts?: { key: string; label: string; bytes: number }[];
   /** Bambu: kullanıcının girdiği kart boyutu (GB); girilmediyse null. */
   capacityGb?: number | null;
+  /** Bambu: kartın boyutunu yazıcı bildirdi (kullanıcıya sorulmaz). */
+  kartOkundu?: boolean;
   /** Bambu: yazıcının kendi kamera kayıtları. */
   ipcam?: { count: number; bytes: number };
 }
@@ -2973,6 +3117,55 @@ function fmtKart(n: number): string {
   if (n >= 1e6) return `${Math.round(n / 1e6)} MB`;
   return `${Math.max(1, Math.round(n / 1e3))} KB`;
 }
+interface SilmeYaniti { deleted: number; kalan: string[]; blockedActive?: boolean; keptActive?: boolean }
+/** Yazıcıdan sil; yanıt satır satır gelir (dosyalar tek tek siliniyor), ilerleme `onIlerle`ye düşer. */
+async function yazicidanSil(
+  printerId: string, govde: { files: string[] } | { ipcam: "all" }, onIlerle: (biten: number, toplam: number) => void,
+): Promise<SilmeYaniti> {
+  const r = await fetch(`/api/printers/${printerId}/storage`, {
+    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(govde),
+  });
+  if (!r.ok || !r.body) {
+    const j = (await r.json().catch(() => ({}))) as { error?: string };
+    throw new Error(j.error || "Silinemedi");
+  }
+  const okuyucu = r.body.pipeThrough(new TextDecoderStream()).getReader();
+  let tampon = "";
+  let sonuc: SilmeYaniti | null = null;
+  for (;;) {
+    const { value, done } = await okuyucu.read();
+    if (done) break;
+    tampon += value;
+    const satirlar = tampon.split("\n");
+    tampon = satirlar.pop() ?? "";
+    for (const s of satirlar) {
+      if (!s.trim()) continue;
+      const o = JSON.parse(s) as { biten?: number; toplam?: number; error?: string } & Partial<SilmeYaniti> & { ok?: boolean };
+      if (o.error) throw new Error(o.error);
+      if (o.ok) sonuc = { ...o, deleted: o.deleted ?? 0, kalan: o.kalan ?? [] };
+      else if (o.toplam) onIlerle(o.biten ?? 0, o.toplam);
+    }
+  }
+  if (!sonuc) throw new Error("Bağlantı koptu. Listeyi yenileyip kalanları kontrol et.");
+  return sonuc;
+}
+
+/** Silme sürerken: kaçıncı dosyada, yüzde. */
+function SilmeCubugu({ biten, toplam }: { biten: number; toplam: number }) {
+  const yuzde = toplam ? Math.round((biten / toplam) * 100) : 0;
+  return (
+    <div role="status" className="space-y-1 motion-safe:animate-in motion-safe:fade-in motion-safe:slide-in-from-bottom-1 duration-300">
+      <div className="flex items-center justify-between text-[11px] tabular-nums">
+        <span className="text-muted-foreground">Siliniyor · {biten} / {toplam}</span>
+        <span className="font-semibold">%{yuzde}</span>
+      </div>
+      <div className="h-1.5 overflow-hidden rounded-full bg-muted">
+        <div className="h-full rounded-full bg-destructive transition-[width] duration-300 ease-out" style={{ width: `${yuzde}%` }} />
+      </div>
+    </div>
+  );
+}
+
 /** Yazıcıya göre doğru birim. */
 const depoBoyutu = (kind: PrinterStorageResp["kind"] | undefined, n: number) => (kind === "bambu" ? fmtKart(n) : fmtBytes(n));
 /** A1'e takılan yaygın kart boyutları — tek dokunuşla seçilir. */
@@ -3056,6 +3249,7 @@ function PrinterStorageDialog({ printerId, activeFile, onClose }: { printerId: s
   });
   const [sel, setSel] = useState<Set<string>>(new Set());
   const [busy, setBusy] = useState(false);
+  const [ilerleme, setIlerleme] = useState<{ biten: number; toplam: number } | null>(null);
   const files = q.data?.files ?? [];
   const activeNorm = normFileName(activeFile);
   const isActive = (name: string) => activeNorm !== "" && normFileName(name) === activeNorm;
@@ -3070,18 +3264,24 @@ function PrinterStorageDialog({ printerId, activeFile, onClose }: { printerId: s
     if (!sel.size || busy) return;
     setBusy(true);
     try {
-      const r = await fetch(`/api/printers/${printerId}/storage`, {
-        method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ files: [...sel] }),
-      });
-      const j = await r.json().catch(() => ({} as { deleted?: number; error?: string; blockedActive?: boolean }));
-      if (!r.ok) throw new Error(j?.error || "Silinemedi");
-      if (j.blockedActive) toast.warning(`${j.deleted ?? 0} dosya silindi · basılmakta olan dosya korundu`);
-      else toast.success(`${j.deleted ?? sel.size} dosya silindi`);
-      setSel(new Set());
-      qc.invalidateQueries({ queryKey: ["printer-storage", printerId] });
+      const istenen = [...sel];
+      setIlerleme({ biten: 0, toplam: istenen.length });
+      const j = await yazicidanSil(printerId, { files: istenen }, (biten, toplam) => setIlerleme({ biten, toplam }));
+      const kalan = new Set(j.kalan);
+      if (kalan.size) toast.warning(`${j.deleted} dosya silindi · ${kalan.size} dosya silinemedi`);
+      else if (j.blockedActive) toast.warning(`${j.deleted} dosya silindi · basılmakta olan dosya korundu`);
+      else toast.success(`${j.deleted} dosya silindi`);
+      // Silinenler listeden hemen kalkar; kartın yeniden okunması birkaç saniye sürüyor.
+      const silindi = new Set(istenen.filter((n) => !kalan.has(n)));
+      if (!j.blockedActive) {
+        qc.setQueryData<PrinterStorageResp>(["printer-storage", printerId], (d) => d && { ...d, files: d.files.filter((f) => !silindi.has(f.name)) });
+      }
+      setSel(kalan); // silinemeyenler seçili kalır
     } catch (e) {
       toast.error(e instanceof Error ? e.message : "Silinemedi");
     } finally {
+      void qc.invalidateQueries({ queryKey: ["printer-storage", printerId] });
+      setIlerleme(null);
       setBusy(false);
     }
   };
@@ -3146,7 +3346,7 @@ function PrinterStorageDialog({ printerId, activeFile, onClose }: { printerId: s
                   )}
                   title={active ? "Şu an basılıyor — silinemez" : f.name}
                 >
-                  <input type="checkbox" className="accent-red-500" checked={sel.has(f.name)} disabled={active} onChange={() => toggle(f.name)} />
+                  <input type="checkbox" className="accent-red-500" checked={sel.has(f.name)} disabled={active || busy} onChange={() => toggle(f.name)} />
                   <span className="flex-1 truncate font-mono text-[11px]">{f.name}</span>
                   {active && <span className="text-[9px] font-semibold text-primary shrink-0 inline-flex items-center gap-0.5"><Play className="h-2.5 w-2.5" />basılıyor</span>}
                   <span className="tabular-nums text-muted-foreground shrink-0">{fmtBytes(f.size)}</span>
@@ -3155,6 +3355,7 @@ function PrinterStorageDialog({ printerId, activeFile, onClose }: { printerId: s
             })}
           </div>
         )}
+        {ilerleme && <SilmeCubugu {...ilerleme} />}
         <DialogFooter>
           <Button variant="ghost" onClick={onClose} disabled={busy}>Kapat</Button>
           <Button variant="destructive" disabled={!sel.size || busy} onClick={removeSel}>
@@ -3170,7 +3371,7 @@ function PrinterStorageDialog({ printerId, activeFile, onClose }: { printerId: s
 /**
  * BAMBU KARTI — gerçek doluluk, kart boyutu ve kamera kayıtları.
  *
- * Yazıcı kart boyutunu hiçbir yoldan bildirmiyor; kullanıcı bir kez seçer. Doluluk kartın TAMAMI:
+ * Yazıcı kart boyutunu bildiriyorsa sorulmaz; bildirmiyorsa kullanıcı bir kez seçer. Doluluk kartın TAMAMI:
  * sahada 12,3 GB'ın 8,9 GB'ı yazıcının kendi kamera kayıtlarıydı ve eski gösterge onları hiç
  * saymıyordu (2,3 GB gösteriyordu).
  */
@@ -3196,16 +3397,14 @@ function BambuKartBolumu({ printerId, st }: { printerId: string; st: PrinterStor
     },
     onError: (e) => toast.error(e instanceof Error ? e.message : "Kaydedilemedi"),
   });
+  const [kayitIlerleme, setKayitIlerleme] = useState<{ biten: number; toplam: number } | null>(null);
   const kayitTemizle = useMutation({
-    mutationFn: () =>
-      fetchJson<{ deleted: number; keptActive?: boolean }>(`/api/printers/${printerId}/storage`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ ipcam: "all" }),
-      }),
+    mutationFn: () => yazicidanSil(printerId, { ipcam: "all" }, (biten, toplam) => setKayitIlerleme({ biten, toplam })),
+    onSettled: () => setKayitIlerleme(null),
     onSuccess: (r) => {
       setKayitOnay(false);
-      toast.success(
+      if (r.kalan.length) toast.warning(`${r.deleted} kayıt silindi · ${r.kalan.length} kayıt silinemedi`);
+      else toast.success(
         r.keptActive
           ? `${r.deleted} kayıt silindi · sürmekte olan baskının kaydı korundu`
           : `${r.deleted} kamera kaydı silindi`
@@ -3217,7 +3416,7 @@ function BambuKartBolumu({ printerId, st }: { printerId: string; st: PrinterStor
 
   const boyutSecici = (
     <div className="flex flex-wrap gap-1.5 animate-in fade-in slide-in-from-top-1 duration-200">
-      {KART_BOYUTLARI.map((gb) => (
+      {KART_BOYUTLARI.filter((gb) => gb * 1e9 >= used).map((gb) => (
         <button
           key={gb}
           disabled={kaydet.isPending}
@@ -3245,8 +3444,8 @@ function BambuKartBolumu({ printerId, st }: { printerId: string; st: PrinterStor
             />
           </div>
           <p className="text-[11px] text-muted-foreground tabular-nums flex items-center gap-1.5">
-            {fmtKart(used)} dolu · {fmtKart(st.free ?? 0)} boş · kart {st.capacityGb} GB
-            <button onClick={() => setBoyutSec((v) => !v)} className="ml-auto text-primary hover:underline">değiştir</button>
+            {fmtKart(used)} dolu · {fmtKart(st.free ?? 0)} boş · kart {st.kartOkundu ? fmtKart(st.total ?? 0) : `${st.capacityGb} GB`}
+            {!st.kartOkundu && <button onClick={() => setBoyutSec((v) => !v)} className="ml-auto text-primary hover:underline">değiştir</button>}
           </p>
           {boyutSec && boyutSecici}
         </div>
@@ -3303,6 +3502,7 @@ function BambuKartBolumu({ printerId, st }: { printerId: string; st: PrinterStor
           )}
         </div>
       )}
+      {kayitIlerleme && <SilmeCubugu {...kayitIlerleme} />}
     </div>
   );
 }

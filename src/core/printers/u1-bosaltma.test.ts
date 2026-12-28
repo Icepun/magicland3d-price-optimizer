@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { bosaltmaIsisi, bosaltmaKomutu, bosaltmaSirasi, type BosaltilacakKafa } from "./u1-bosaltma";
+import { bosaltmaIsisi, bosaltmaKomutu, bosaltmaSirasi, hizliBosaltmaKomutlari, hizliCekilebilir, type BosaltilacakKafa } from "./u1-bosaltma";
 import { bosaltmaYuzdesi, kafaYuzdesi } from "./bosaltma-durumu";
 
 const k = (kafa: number, tur: string | null = "PLA", sicaklik: number | null = 25): BosaltilacakKafa => ({ kafa, tur, sicaklik });
@@ -29,6 +29,26 @@ describe("U1 boşaltma planı", () => {
   it("türü bilinmeyen kafa yazıcının kendi akışıyla boşaltılır; komşusu ısıtılırken atlanır", () => {
     expect(bosaltmaKomutu([k(0, null), k(1)], 0)).toBe("AUTO_FEEDING_BATCH ACTION=DOING EXTRUDER=0 NEXT_EXTRUDER=1 UNLOAD=1");
     expect(bosaltmaKomutu([k(0), k(1, "???")], 0)).toBe("M104 S250 T0 A0\nAUTO_FEEDING EXTRUDER=0 UNLOAD=1");
+  });
+});
+
+describe("hızlı çekme (deneme)", () => {
+  const p = (kafa: number, ek: Partial<BosaltilacakKafa> = {}): BosaltilacakKafa => ({ ...k(kafa), nozulHacmi: "standard", nozulCapi: 0.4, ...ek });
+  it("yalnız PLA + 0,4 standart nozul", () => {
+    expect(hizliCekilebilir(p(0))).toBe(true);
+    expect(hizliCekilebilir(p(0, { tur: "PETG" }))).toBe(false);
+    expect(hizliCekilebilir(p(0, { nozulCapi: 0.6 }))).toBe(false);
+    expect(hizliCekilebilir(p(0, { nozulHacmi: "high_flow" }))).toBe(false);
+    expect(hizliCekilebilir(k(0))).toBe(false);
+  });
+  it("gerekirse eve gider, net 40 mm geri çeker (yazıcınınkiyle aynı) ve kafayı 'yüklü' bırakmaz", () => {
+    const c = hizliBosaltmaKomutlari([p(2), p(0)], 0, false);
+    expect(c.isit.split("\n")).toEqual(["M104 S220 T2 A0", "M104 S220 T0 A0", "G28 X Y", "T2 A0", "MOVE_TO_DISCARD_FILAMENT_POSITION", "M109 S220"]);
+    expect(hizliBosaltmaKomutlari([p(2)], 0, true).isit).not.toContain("G28");
+    const net = [...c.cek.matchAll(/^G1 E(-?[\d.]+)/gm)].reduce((t, m) => t + Number(m[1]), 0);
+    expect(net).toBe(-40);
+    expect(c.cek.split("\n").at(-1)).toBe("AUTO_FEEDING EXTRUDER=2 UNLOAD=1 STAGE=cancel");
+    expect(c.cek.indexOf("M104 S0")).toBeGreaterThan(0);
   });
 });
 

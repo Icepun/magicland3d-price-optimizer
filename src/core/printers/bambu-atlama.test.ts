@@ -52,6 +52,8 @@ vi.mock("mqtt", () => ({
   },
 }));
 
+import { kayipIptalAl } from "./bambu-iptal-kaydi";
+import { resetProcessSingleton } from "./process-singleton";
 import {
   ATLANMADI_UYARISI, bambuAyniBaski, bambuAtlamaDiziniGerekli, bambuAtlamaDiziniVer, bambuAtlamaGorunumu,
   bambuAtlanmayanBildirimleri, bambuBaslangictaAtla, bambuControl, bambuIptalTeyidi, bambuSkipObjects, bambuStartExisting, dropBambuConns, getBambuStatus,
@@ -389,6 +391,51 @@ describe("bambuSkipObjects + rapor akışı", () => {
     expect((await iste(key, ["101"])).status).toBe(200);
     expect((await iste(key, ["102"])).status).toBe(202);
     expect(skipKomutlari()).toEqual([[101, 102]]);
+  });
+
+  // Uygulama kapanıp açıldı: bağlantı ve bellek gider, yalnız diskteki kayıt kalır.
+  beforeEach(() => { resetProcessSingleton("bambu_iptal_kaydi"); kayipIptalAl(SERIAL); });
+  const yenidenAc = () => {
+    dropBambuConns(HOST, SERIAL);
+    resetProcessSingleton("bambu_iptal_kaydi");
+    h.clients.length = 0;
+  };
+
+  it("bekleyen iptal uygulama kapanıp açılınca kaybolmaz: aynı baskı basmaya geçince gider", async () => {
+    const key = await hazirla("PAUSE");
+    expect((await iste(key, ["101"])).status).toBe(202);
+    expect(skipKomutlari()).toEqual([]);
+    yenidenAc();
+    await setup({ gcode_state: "PAUSE", layer_num: 8, stg_cur: 0, gcode_start_time: 1_790_000_000, s_obj: [] });
+    expect(bambuAtlamaGorunumu(HOST, CODE, SERIAL).bekleyen).toEqual([101]);
+    push({ gcode_state: "RUNNING" });
+    await vi.advanceTimersByTimeAsync(4000);
+    push({ mc_percent: 41 });
+    expect(skipKomutlari()).toEqual([[101]]);
+    push({ s_obj: [101] });
+    yenidenAc();
+    await setup({ gcode_state: "RUNNING", layer_num: 9, stg_cur: 0, gcode_start_time: 1_790_000_000, s_obj: [101] });
+    expect(bambuAtlamaGorunumu(HOST, CODE, SERIAL).bekleyen).toEqual([]);
+    expect(kayipIptalAl(SERIAL)).toBeNull();
+  });
+
+  it("aynı dosyanın YENİ baskısına eski iptal taşınmaz; iptal ulaşmadan bittiyse bir kez söylenir", async () => {
+    const key = await hazirla("PAUSE");
+    await iste(key, ["101", "102"]);
+    yenidenAc();
+    await setup({ gcode_state: "RUNNING", layer_num: 3, stg_cur: 0, gcode_start_time: 1_790_009_999, s_obj: [] });
+    await vi.advanceTimersByTimeAsync(4000);
+    push({ mc_percent: 5 });
+    expect(skipKomutlari()).toEqual([]);
+    expect(kayipIptalAl(SERIAL)).toEqual({ is: expect.stringContaining("kutu"), adet: 2 });
+    expect(kayipIptalAl(SERIAL)).toBeNull();
+  });
+
+  it("kullanıcının durdurduğu baskıda bekleyen iptal için uyarı çıkmaz", async () => {
+    const key = await hazirla("PAUSE");
+    await iste(key, ["101"]);
+    push({ gcode_state: "FAILED" });
+    expect(kayipIptalAl(SERIAL)).toBeNull();
   });
 
   it("eksik kimlik, uydurma parça ve tüm grubu seçmek komut göndermez", async () => {

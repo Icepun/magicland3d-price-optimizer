@@ -13,6 +13,7 @@ import {
   type BambuStorageSummary,
 } from "@/core/printers/bambu";
 import { processSingleton } from "@/core/printers/process-singleton";
+import { EN_COK_SILME, type SilmeIlerlemesi } from "@/core/printers/silme-sonucu";
 
 export const dynamic = "force-dynamic";
 
@@ -27,7 +28,7 @@ function norm(s: string): string {
   return x.trim();
 }
 
-/** Kart boyutu (GB) — kullanıcı girer; yazıcı bunu hiçbir yoldan bildirmiyor. */
+/** Kart boyutu (GB) — yazıcı bildirmiyorsa kullanıcı girer. */
 const kapasiteAnahtari = (id: string) => `printerStorageCapacity:${id}`;
 
 async function kapasiteGb(id: string): Promise<number | null> {
@@ -70,7 +71,7 @@ function bambuBolumleri(veri: BambuStorageSummary) {
  * Yazıcının YEREL depolaması: dosya listesi + kullanım.
  *  - Moonraker (Elegoo/Snapmaker): gcodes kökü + gerçek disk_usage (toplam/boş).
  *  - Bambu: kartın TAMAMI klasör klasör (baskı dosyaları, kamera kayıtları, timelapse, yazıcı
- *    günlükleri). Kapasite yazıcıdan okunamıyor → kullanıcının girdiği kart boyutu.
+ *    günlükleri). Kapasite: yazıcı bildiriyorsa oradan, yoksa kullanıcının girdiği kart boyutu.
  */
 export async function GET(req: NextRequest, { params }: { params: Promise<{ id: string }> }) {
   try {
@@ -86,15 +87,19 @@ export async function GET(req: NextRequest, { params }: { params: Promise<{ id: 
       const taze = req.nextUrl.searchParams.get("fresh") === "1";
       const [veri, gb] = await Promise.all([bambuDokum(cfg.host, cfg.accessCode, taze), kapasiteGb(id)]);
       const used = veri.folders.reduce((s, f) => s + f.bytes, 0);
-      const total = gb ? Math.round(gb * 1e9) : null;
+      // Yazıcı kartın boyutunu bildiriyorsa o esastır; bildirmiyorsa kullanıcının girdiği boyut.
+      const kart = cfg.serial ? (await getBambuStatus(cfg.host, cfg.accessCode, cfg.serial).catch(() => null))?.kart ?? null : null;
+      const total = kart?.toplam ?? (gb ? Math.round(gb * 1e9) : null);
       return NextResponse.json({
         kind: "bambu",
         total,
-        free: total != null ? Math.max(0, total - used) : null,
-        used,
+        free: kart?.bos ?? (total != null ? Math.max(0, total - used) : null),
+        used: kart?.bos != null ? kart.toplam - kart.bos : used,
         files: veri.files,
         parts: bambuBolumleri(veri),
         capacityGb: gb,
+        /** Boyutu yazıcı bildirdi: kullanıcıya sorulmaz. */
+        kartOkundu: !!kart,
         ipcam: {
           count: veri.ipcamFiles.length,
           bytes: veri.ipcamFiles.reduce((s, f) => s + f.size, 0),
@@ -139,6 +144,9 @@ export async function PUT(req: NextRequest, { params }: { params: Promise<{ id: 
 /**
  * Seçilen dosyaları yazıcı depolamasından sil: body { files: string[] }.
  * Bambu'da kamera kayıtları: body { ipcam: "all" } — sürmekte olan baskının kaydı korunur.
+ *
+ * Yanıt NDJSON akışı: {biten, toplam} … son satır {ok, deleted, kalan, blockedActive|keptActive} ya da {error}.
+ * Yüzlerce dosya tek istekte silinir (yazıcı dosyaları tek tek siliyor, dakikayı bulabilir).
  */
 export async function POST(req: NextRequest, { params }: { params: Promise<{ id: string }> }) {
   try {
@@ -147,48 +155,67 @@ export async function POST(req: NextRequest, { params }: { params: Promise<{ id:
     const cfg = await prisma.printerConfig.findUnique({ where: { id } });
     if (!cfg) return NextResponse.json({ error: "Yazıcı bulunamadı" }, { status: 404 });
     const body = (await req.json().catch(() => ({}))) as { files?: unknown; ipcam?: unknown };
-
-    // ── Bambu kamera kayıtları (/ipcam) ──
-    if (body.ipcam === "all") {
-      if (cfg.type !== "bambu" || !cfg.accessCode) {
-        return NextResponse.json({ error: "Bu yazıcıda kamera kaydı yok." }, { status: 400 });
-      }
-      const veri = await bambuDokum(cfg.host, cfg.accessCode, true);
-      const s = await getBambuStatus(cfg.host, cfg.accessCode, cfg.serial ?? "").catch(() => null);
-      const basiyor = !!s && ["printing", "paused"].includes(mapBambuState(s.gcodeState));
-      // Baskı sürerken EN YENİ kayıt yazılıyor olabilir — ona dokunma.
-      const silinecek = (basiyor ? veri.ipcamFiles.slice(1) : veri.ipcamFiles).map((f) => f.name);
-      const deleted = await bambuDeleteIpcam(cfg.host, cfg.accessCode, silinecek);
-      dokumOnbellek.delete(cfg.host);
-      return NextResponse.json({ ok: true, deleted, keptActive: basiyor && veri.ipcamFiles.length > 0 });
-    }
-
+    const ipcam = body.ipcam === "all";
     const names = Array.isArray(body.files)
-      ? body.files.filter((x): x is string => typeof x === "string" && !!x.trim()).slice(0, 200)
+      ? body.files.filter((x): x is string => typeof x === "string" && !!x.trim())
       : [];
-    if (!names.length) return NextResponse.json({ error: "Silinecek dosya seçilmedi" }, { status: 400 });
+    if (ipcam && (cfg.type !== "bambu" || !cfg.accessCode)) {
+      return NextResponse.json({ error: "Bu yazıcıda kamera kaydı yok." }, { status: 400 });
+    }
+    if (!ipcam && !names.length) return NextResponse.json({ error: "Silinecek dosya seçilmedi" }, { status: 400 });
+    if (names.length > EN_COK_SILME) return NextResponse.json({ error: "Tek seferde bu kadar dosya silinemez." }, { status: 400 });
+    if (cfg.type === "bambu" && !cfg.accessCode) return NextResponse.json({ error: "Erişim kodu eksik" }, { status: 400 });
 
-    // GÜVENLİK: basılmakta olan dosya ASLA silinmez (UI atlansa/eski istemci olsa bile) — silmek
-    // baskıyı yarıda kesebilir. Aktif işi yazıcıdan sorup silme listesinden düş.
-    let deleted = 0;
-    let blockedActive = false;
-    if (cfg.type === "bambu") {
-      if (!cfg.accessCode) return NextResponse.json({ error: "Erişim kodu eksik" }, { status: 400 });
-      const s = await getBambuStatus(cfg.host, cfg.accessCode, cfg.serial ?? "").catch(() => null);
-      const st = s ? mapBambuState(s.gcodeState) : null;
-      const active = s && (st === "printing" || st === "paused") ? norm(s.filename ?? "") : "";
-      const safe = active ? names.filter((n) => norm(n) !== active) : names;
-      blockedActive = safe.length !== names.length;
-      deleted = safe.length ? await bambuDeleteFiles(cfg.host, cfg.accessCode, safe) : 0;
-      dokumOnbellek.delete(cfg.host);
-    } else {
+    const sil = async (ilerle: SilmeIlerlemesi): Promise<Record<string, unknown>> => {
+      if (cfg.type === "bambu") {
+        const kod = cfg.accessCode!;
+        const s = await getBambuStatus(cfg.host, kod, cfg.serial ?? "").catch(() => null);
+        const basiyor = !!s && ["printing", "paused"].includes(mapBambuState(s.gcodeState));
+        try {
+          if (ipcam) {
+            const veri = await bambuDokum(cfg.host, kod, true);
+            // Baskı sürerken EN YENİ kayıt yazılıyor olabilir — ona dokunma.
+            const r = await bambuDeleteIpcam(cfg.host, kod, (basiyor ? veri.ipcamFiles.slice(1) : veri.ipcamFiles).map((f) => f.name), ilerle);
+            return { deleted: r.silinen, kalan: r.kalan, keptActive: basiyor && veri.ipcamFiles.length > 0 };
+          }
+          // GÜVENLİK: basılmakta olan dosya ASLA silinmez (UI atlansa/eski istemci olsa bile).
+          const active = basiyor ? norm(s!.filename ?? "") : "";
+          const safe = active ? names.filter((n) => norm(n) !== active) : names;
+          const r = safe.length ? await bambuDeleteFiles(cfg.host, kod, safe, ilerle) : { silinen: 0, kalan: [] };
+          return { deleted: r.silinen, kalan: r.kalan, blockedActive: safe.length !== names.length };
+        } finally {
+          dokumOnbellek.delete(cfg.host);
+        }
+      }
       const s = await fetchMoonrakerStatus(cfg.host, cfg.port).catch(() => null);
       const active = s && (s.state === "printing" || s.state === "paused") ? norm(s.filename ?? "") : "";
       const safe = active ? names.filter((n) => norm(n) !== active) : names;
-      blockedActive = safe.length !== names.length;
-      deleted = safe.length ? await moonrakerDeleteFiles(cfg.host, cfg.port, safe) : 0;
-    }
-    return NextResponse.json({ ok: true, deleted, blockedActive });
+      const r = safe.length ? await moonrakerDeleteFiles(cfg.host, cfg.port, safe, ilerle) : { silinen: 0, kalan: [] };
+      return { deleted: r.silinen, kalan: r.kalan, blockedActive: safe.length !== names.length };
+    };
+
+    const enc = new TextEncoder();
+    const stream = new ReadableStream<Uint8Array>({
+      async start(controller) {
+        const send = (o: object) => {
+          try { controller.enqueue(enc.encode(JSON.stringify(o) + "\n")); } catch { /* istemci ayrıldı — silme sürer */ }
+        };
+        let son = 0;
+        try {
+          const sonuc = await sil((biten, toplam) => {
+            if (biten !== toplam && Date.now() - son < 150) return;
+            son = Date.now();
+            send({ biten, toplam });
+          });
+          send({ ok: true, ...sonuc });
+        } catch {
+          send({ error: "Yazıcıya ulaşılamadı. Dosyalar silinemedi." });
+        } finally {
+          try { controller.close(); } catch { /* zaten kapalı */ }
+        }
+      },
+    });
+    return new Response(stream, { headers: { "Content-Type": "application/x-ndjson; charset=utf-8", "Cache-Control": "no-cache, no-transform" } });
   } catch (error) {
     return jsonError(error);
   }

@@ -16,6 +16,9 @@
  * server Electron main'de tek instance → singleton kalıcı). Yazıcı sürekli
  * "report" push'lar; route sadece bellekteki son durumu okur.
  */
+import { amsDurumunuCoz, makaraIsisi, makaraKomutu, type MakaraAdimi } from "./bambu-makara";
+import { iptalKaydiAl, iptalKaydiYaz } from "./bambu-iptal-kaydi";
+import type { SilmeIlerlemesi, SilmeSonucu } from "./silme-sonucu";
 import mqtt, { type MqttClient } from "mqtt";
 import * as tls from "node:tls";
 import { gucNesli, komutNesliniDogrula } from "./guc-durumu";
@@ -66,6 +69,12 @@ export interface BambuStatus {
   speedLevel: number | null;
   /** AMS'te o an takılı slot (tray_now). 254/255 = harici makara. */
   activeTray: number | null;
+  /** Kafada filament var mı (AMS'ten ya da dış makaradan). Bilinmiyorsa null. */
+  kafadaFilament?: boolean | null;
+  /** Kartın boyutu ve boş alanı (bayt); yazıcı bildirmiyorsa null. */
+  kart?: { toplam: number; bos: number | null } | null;
+  /** Işık: açık/kapalı; yazıcı bildirmiyorsa null. */
+  isik?: boolean | null;
   /** Duraklatma/hata NEDENİ — sade Türkçe (yoksa null). */
   statusReason: string | null;
 }
@@ -140,6 +149,8 @@ interface Conn {
   serial: string;
   client: MqttClient;
   jobKey?: string;
+  /** Diskteki bekleyen iptaller bu bağlantıda okundu mu. */
+  iptalYuklendi?: boolean;
   yenidenBaglanti?: { jobKey: string; takip: AtlamaDurumu; katman: number };
   print: Record<string, any>;
   connected: boolean;
@@ -318,6 +329,9 @@ function ensureConn(host: string, accessCode: string, serial: string): Conn {
         conn.hasData = true;
         conn.lastMessageAt = Date.now();
         atlamaTuru(conn, host, serial);
+        // Baskı bitti ama sırada iptal kalmış (uygulama kapalıyken bitti ya da hiç basmaya geçmedi).
+        const durumu = String(conn.print.gcode_state ?? "").toUpperCase();
+        if (["FINISH", "FAILED", "IDLE"].includes(durumu)) iptalKaydiAl(serial, isAdi(conn.print), conn.print, false, atlananParcalar(conn.print));
       }
     } catch {
       /* JSON olmayan mesajları yok say */
@@ -468,6 +482,9 @@ export async function getBambuStatus(host: string, accessCode: string, serial: s
     warnings: atlamaUyarisiEkle(warnings, host, serial),
     speedLevel: typeof p.spd_lvl === "number" ? p.spd_lvl : null,
     activeTray: aktif,
+    kafadaFilament: p.ams?.tray_now == null ? null : Number(p.ams.tray_now) !== 255,
+    isik: bambuIsikDurumu(p),
+    kart: bambuKartBoyutu(p),
     statusReason: bambuStatusReason(gcodeState, printError, warnings, printErrorText),
   };
 }
@@ -788,11 +805,22 @@ function atlamaTuru(conn: Conn, host: string, serial: string): number[] | null {
   // istenen atlamanın beklemeden gidebilmesi için istekten ÖNCE de izlenmeli.
   const d = atlamaDurumuAl(host, serial);
   const gcodeState = typeof conn.print.gcode_state === "string" ? conn.print.gcode_state : null;
+  if (!conn.iptalYuklendi) {
+    conn.iptalYuklendi = true;
+    // Uygulama bu baskı sürerken yeniden açıldı: diskteki sıra kaldığı yerden devam eder.
+    const kayit = iptalKaydiAl(serial, isAdi(conn.print), conn.print, true, sObj);
+    if (kayit) {
+      if (kayit.tumIdler) d.tumIdler = kayit.tumIdler;
+      atlamaBeklet(d, isAdi(conn.print), kayit.ids, sObj);
+      if (kayit.tumIdler) d.tumIdler = kayit.tumIdler;
+    }
+  }
   const gonder = atlamaRaporuIsle(
     d,
     { is: isAdi(conn.print), durum: gcodeState, yazdiriyor: yazdiriyorMu(conn.print), satir: satirNo(conn.print), sObj },
     Date.now(),
   );
+  iptalKaydiYaz(serial, d.is, conn.print, [...d.bekleyen.keys()], d.tumIdler);
   if (!gonder || !conn.connected) return null;
   console.log(`[bambu] ${host}: parça atlaması gönderiliyor (${gonder.join(",")})`);
   const sira = skipKomutu(conn, serial, gonder, (err) => {
@@ -903,6 +931,7 @@ export async function bambuSkipObjects(
   if (!sirada.length) return { verified: true };
   // Gönderme kararı rapor işleyicisinde: yazıcı basıyorsa bu tur gider, değilse sırada bekler.
   const giden = atlamaTuru(conn, host, serial);
+  iptalKaydiYaz(serial, d.is, conn.print, [...d.bekleyen.keys()], d.tumIdler);
   if (!yazdiriyorMu(conn.print) || secim?.hemenDon) return { verified: false, bekliyor: true };
 
   if (!giden) publishPushall(conn, serial);
@@ -966,20 +995,8 @@ export async function bambuFilamentAyarla(
   if (tip != null && !BAMBU_FILAMENT_PROFILI[tip]) throw new Error("Bu malzeme türü seçilemiyor.");
   if (!renk && !tip) throw new Error("Değişiklik yok.");
 
-  const conn = ensureConn(host, accessCode, serial);
-  if (!conn.connected) throw new Error("Yazıcı bağlı değil — komut gönderilmedi.");
-  if (!conn.hasData || Date.now() - conn.lastMessageAt > BAMBU_FRESH_MS) {
-    publishPushall(conn, serial);
-    const bekle = Date.now() + 3000;
-    while (Date.now() < bekle && (!conn.hasData || Date.now() - conn.lastMessageAt > BAMBU_FRESH_MS)) {
-      await new Promise((r) => setTimeout(r, 200));
-    }
-    if (!conn.hasData || Date.now() - conn.lastMessageAt > BAMBU_FRESH_MS) {
-      throw new Error("Yazıcı şu an durumunu bildirmiyor — komut gönderilmedi.");
-    }
-  }
-  const durum = mapBambuState(typeof conn.print.gcode_state === "string" ? conn.print.gcode_state : null);
-  if (durum === "printing" || durum === "paused") throw new Error("Baskı sürerken değiştirilemez.");
+  const conn = await tazeBaglanti(host, accessCode, serial);
+  if (!bosta(conn)) throw new Error("Baskı sürerken değiştirilemez.");
 
   const { komut, yeniRenk, yeniTip } = bambuFilamentKomutu(conn.print, slot, { renk, tip });
   komutNesliniDogrula(conn.nesil);
@@ -1023,6 +1040,160 @@ export async function bambuFilamentAyarla(
   } finally {
     conn.client.off("message", dinle);
   }
+}
+
+/** Komut öncesi: bağlantı var ve elimizdeki rapor taze mi. Değilse tam rapor isteyip kısa süre bekler. */
+async function tazeBaglanti(host: string, accessCode: string, serial: string): Promise<Conn> {
+  const conn = ensureConn(host, accessCode, serial);
+  if (!conn.connected) throw new Error("Yazıcı bağlı değil. Komut gönderilmedi.");
+  const bayat = () => !conn.hasData || Date.now() - conn.lastMessageAt > BAMBU_FRESH_MS;
+  if (bayat()) {
+    publishPushall(conn, serial);
+    const son = Date.now() + 3000;
+    while (Date.now() < son && bayat()) await new Promise((r) => setTimeout(r, 200));
+    if (bayat()) throw new Error("Yazıcı şu an durumunu bildirmiyor. Komut gönderilmedi.");
+  }
+  komutNesliniDogrula(conn.nesil);
+  return conn;
+}
+
+/** QoS 0 ile BİR KEZ gönderir (hayalet komut koruması, bkz. bambuControl). */
+async function birKezGonder(conn: Conn, serial: string, govde: object): Promise<void> {
+  await new Promise<void>((resolve, reject) => {
+    conn.client.publish(`device/${serial}/request`, JSON.stringify(govde), { qos: 0 }, (err) =>
+      err ? reject(new Error("Komut yazıcıya iletilemedi.")) : resolve());
+  });
+}
+
+const bosta = (conn: Conn) => {
+  const durum = mapBambuState(typeof conn.print.gcode_state === "string" ? conn.print.gcode_state : null);
+  return durum !== "printing" && durum !== "paused";
+};
+
+/**
+ * KAFADAKİ FİLAMENTİ BOŞALT / MAKARA YÜKLE (bkz. bambu-makara.ts). Yazıcı işi kendisi yürütür: uygulama
+ * kapansa da biter. Sonuç `tray_now`'dan doğrulanır; komut kabul edilmiş ama iş başlamamışsa hata olur.
+ */
+export async function bambuMakaraDegistir(
+  host: string, accessCode: string, serial: string, hedefNo: number | null,
+  onOlay: (o: { adim: MakaraAdimi; sicaklik: number | null; hedefIsi: number | null }) => void,
+  opts: { yoklamaMs?: number; azamiMs?: number; baslamaMs?: number } = {},
+): Promise<void> {
+  const conn = await tazeBaglanti(host, accessCode, serial);
+  if (!bosta(conn)) throw new Error("Baskı sürerken yapılamaz.");
+  const yuvalar = amsYuvalariCoz(conn.print);
+  const kafadaki = () => {
+    const n = Number(conn.print?.ams?.tray_now);
+    return { bos: !Number.isFinite(n) || n === 255, dis: n === 254, slot: aktifYuva(n, yuvalar) };
+  };
+  const once = kafadaki();
+  const hedef = hedefNo == null ? null : yuvalar.find((s) => s.slot === hedefNo) ?? null;
+  if (hedefNo != null) {
+    if (!hedef) throw new Error("Makara bulunamadı.");
+    if (hedef.empty) throw new Error("Bu yuvada makara yok.");
+    if (once.slot === hedefNo) throw new Error("Bu makara zaten kafada.");
+  } else if (once.bos) throw new Error("Kafada filament yok.");
+
+  const aktif = once.slot != null ? yuvalar.find((s) => s.slot === once.slot) : undefined;
+  const isi = makaraIsisi(once.slot != null ? amsMakarasiBul(conn.print, once.slot)?.tray : null);
+  const hataOnce = Number(conn.print.print_error) || 0;
+  await birKezGonder(conn, serial, makaraKomutu(hedef, aktif ?? "dis", isi));
+  publishPushall(conn, serial);
+
+  const basla = Date.now();
+  let basladi = false;
+  let durdu = 0;
+  let adim: MakaraAdimi = "bekliyor";
+  for (;;) {
+    const p = conn.print;
+    const ams = amsDurumunuCoz(p.ams_status);
+    if (ams.degisiyor) { basladi = true; durdu = 0; }
+    const sayi = (v: unknown) => (typeof v === "number" ? Math.round(v) : null);
+    if (ams.adim) adim = ams.adim;
+    onOlay({ adim, sicaklik: sayi(p.nozzle_temper), hedefIsi: sayi(p.nozzle_target_temper) || null });
+    const hata = Number(p.print_error) || 0;
+    if (hata && hata !== hataOnce) {
+      throw new Error(bambuHataAciklamasi(hata, bambuModelOneki(serial)) ?? "Yazıcı işlemi tamamlayamadı. Ekranını kontrol et.");
+    }
+    const simdi = kafadaki();
+    if (!ams.degisiyor && (hedef ? simdi.slot === hedefNo : simdi.bos)) return;
+    const gecen = Date.now() - basla;
+    if (!basladi && gecen > (opts.baslamaMs ?? 25_000)) throw new Error("Yazıcı işlemi başlatmadı. Ekranını kontrol et.");
+    if (basladi && !ams.degisiyor) {
+      durdu ||= Date.now();
+      if (Date.now() - durdu > (opts.baslamaMs ?? 25_000)) throw new Error("İşlem yarıda kaldı. Yazıcının ekranını kontrol et.");
+    }
+    if (gecen > (opts.azamiMs ?? 8 * 60_000)) throw new Error("İşlem çok uzun sürdü. Yazıcının ekranını kontrol et.");
+    if (!conn.connected && Date.now() - conn.disconnectedAt > 60_000) throw new Error("Bağlantı koptu. Yazıcının ekranını kontrol et.");
+    await new Promise((r) => setTimeout(r, opts.yoklamaMs ?? 700));
+  }
+}
+
+/**
+ * Kartın gerçek boyutu ve boş alanı (bayt) — Bambu Studio'nun okuduğu alanlar
+ * (`device.cam.tl_external_total_kb` / `_free_kb`). Her model bildirmiyor → null.
+ */
+export function bambuKartBoyutu(print: Record<string, any> | undefined | null): { toplam: number; bos: number | null } | null {
+  const cam = print?.device?.cam;
+  const kb = (v: unknown) => { const n = Number(v); return v != null && v !== "" && Number.isFinite(n) && n >= 0 ? n * 1024 : null; };
+  const toplam = kb(cam?.tl_external_total_kb);
+  if (!toplam) return null;
+  const bos = kb(cam?.tl_external_free_kb);
+  return { toplam, bos: bos != null && bos <= toplam ? bos : null };
+}
+
+/** Raporun ışık durumu; yazıcı ışık bildirmiyorsa null (düğme çizilmez). */
+export function bambuIsikDurumu(print: Record<string, any> | undefined | null): boolean | null {
+  const l = Array.isArray(print?.lights_report) ? print.lights_report.find((x: any) => x?.node === "chamber_light") : null;
+  return l && typeof l.mode === "string" ? l.mode !== "off" : null;
+}
+
+/** Işığı aç/kapat ve rapordan doğrula. */
+export async function bambuIsik(host: string, accessCode: string, serial: string, ac: boolean): Promise<boolean> {
+  const conn = await tazeBaglanti(host, accessCode, serial);
+  if (bambuIsikDurumu(conn.print) == null) throw new Error("Bu yazıcının ışığı uygulamadan yönetilemiyor.");
+  await birKezGonder(conn, serial, { system: {
+    sequence_id: "0", command: "ledctrl", led_node: "chamber_light", led_mode: ac ? "on" : "off",
+    led_on_time: 500, led_off_time: 500, loop_times: 0, interval_time: 0,
+  } });
+  publishPushall(conn, serial);
+  const son = Date.now() + 6000;
+  while (Date.now() < son) {
+    if (bambuIsikDurumu(conn.print) === ac) return ac;
+    await new Promise((r) => setTimeout(r, 300));
+  }
+  throw new Error("Işık komutu gönderildi ama yazıcı uygulamadı.");
+}
+
+/** Ekranda kalan hata uyarısını kapat (yazıcının "Tamam"ı). Süren baskıyı etkilemez. */
+export async function bambuHataTemizle(host: string, accessCode: string, serial: string): Promise<void> {
+  const conn = await tazeBaglanti(host, accessCode, serial);
+  await birKezGonder(conn, serial, { print: {
+    sequence_id: "0", command: "clean_print_error", subtask_id: String(conn.print.subtask_id ?? "0"), print_error: Number(conn.print.print_error) || 0,
+  } });
+  publishPushall(conn, serial);
+}
+
+/** Nozul ve/veya tabla hedef sıcaklığı — yalnız yazıcı boştayken. */
+export async function bambuSicaklik(
+  host: string, accessCode: string, serial: string, isi: { nozul?: number; tabla?: number },
+): Promise<void> {
+  const conn = await tazeBaglanti(host, accessCode, serial);
+  if (!bosta(conn)) throw new Error("Baskı sürerken sıcaklık buradan değiştirilemez.");
+  const satirlar = [
+    ...(isi.tabla != null ? [`M140 S${isi.tabla}`] : []),
+    ...(isi.nozul != null ? [`M104 S${isi.nozul}`] : []),
+  ];
+  if (!satirlar.length) return;
+  await birKezGonder(conn, serial, { print: { sequence_id: "0", command: "gcode_line", param: satirlar.join("\n") + "\n" } });
+  publishPushall(conn, serial);
+  const son = Date.now() + 8000;
+  while (Date.now() < son) {
+    const p = conn.print;
+    if ((isi.tabla == null || Number(p.bed_target_temper) === isi.tabla) && (isi.nozul == null || Number(p.nozzle_target_temper) === isi.nozul)) return;
+    await new Promise((r) => setTimeout(r, 300));
+  }
+  throw new Error("Sıcaklık komutu gönderildi ama yazıcı uygulamadı.");
 }
 
 /**
@@ -1645,7 +1816,7 @@ async function bambuFtpQuery<T>(
   host: string,
   accessCode: string,
   run: (io: {
-    cmd: (line: string, label?: string) => Promise<{ code: number; text: string }>;
+    cmd: (line: string | Buffer) => Promise<{ code: number; text: string }>;
     nextReply: (timeoutMs?: number) => Promise<{ code: number; text: string }>;
     openData: () => Promise<tls.TLSSocket>;
     readDataToEnd: (d: tls.TLSSocket, timeoutMs?: number) => Promise<string>;
@@ -1689,9 +1860,9 @@ async function bambuFtpQuery<T>(
       ctrlUyandir = dene;
     });
 
-  const cmd = async (line: string): Promise<{ code: number; text: string }> => {
+  const cmd = async (line: string | Buffer): Promise<{ code: number; text: string }> => {
     if (!ctrl) throw new Error("kontrol soketi yok");
-    ctrl.write(line + "\r\n");
+    ctrl.write(typeof line === "string" ? line + "\r\n" : Buffer.concat([line, Buffer.from("\r\n")])); // metin UTF-8 gider
     return nextReply();
   };
 
@@ -1773,20 +1944,63 @@ const BAMBU_FILES_DIR = "cache";
 
 const LS_LINE = /^([-dl])[\w.+-]{9,}\s+\d+\s+\S+\s+\S+\s+(\d+)\s+(\w{3}\s+\d+\s+[\d:]{4,5})\s+(.+?)\r?$/;
 
-/** Yazıcı depolamasından dosya sil (yalnız kontrol kanalı — DELE). Önce /cache, olmazsa kök
- *  denenir (dosya iki yerden birinde). Silinen sayısını döndürür. */
-export async function bambuDeleteFiles(host: string, accessCode: string, names: string[]): Promise<number> {
-  if (!names.length) return 0;
-  return bambuFtpQuery(host, accessCode, async ({ cmd }) => {
-    let ok = 0;
-    for (const n of names) {
-      if (!n || n.includes("/") || n.includes("\\") || n.startsWith(".")) continue; // yalnız düz dosya adları
-      let r = await cmd(`DELE ${BAMBU_FILES_DIR}/${n}`); // önce /cache
-      if (r.code >= 400) r = await cmd(`DELE ${n}`);     // yoksa kök
-      if (r.code < 400) ok++;
+/**
+ * FTP metni bayt bayt (latin1) okunur, ad ise UTF-8'dir. Çevrilmezse "bıçaksız" → "bÄ±Ã§aksÄ±z" görünüyor
+ * ve silme komutu yazıcının tanımadığı bir adla gidiyordu (28 Ara 2026: A1'de 11 dosya hiç silinemiyordu).
+ * Geçerli UTF-8 değilse olduğu gibi kalır.
+ */
+export function ftpAdiCoz(ham: string): string {
+  try {
+    return new TextDecoder("utf-8", { fatal: true }).decode(Buffer.from(ham, "latin1"));
+  } catch {
+    return ham;
+  }
+}
+
+const duzAd = (n: string) => !!n && n !== "." && n !== ".." && !/[\\/\r\n]/.test(n);
+
+/**
+ * Dosyaları tek oturumda sil (yalnız kontrol kanalı). `yollar`: denenecek yerler. Oturum ortada koparsa
+ * kalanlar için bir kez daha bağlanılır; o ana dek silinenler sayılır.
+ */
+async function ftpSil(
+  host: string, accessCode: string, names: string[], yollar: (ad: string) => string[], onIlerle?: SilmeIlerlemesi,
+): Promise<SilmeSonucu> {
+  const adlar = [...new Set(names)];
+  const kalan: string[] = adlar.filter((n) => !duzAd(n));
+  const sira = adlar.filter(duzAd);
+  let i = 0;
+  let silinen = 0;
+  let sonHata: unknown = null;
+  for (let oturum = 0; oturum < 3 && i < sira.length; oturum++) {
+    if (oturum) await new Promise((r) => setTimeout(r, 700));
+    try {
+      await bambuFtpQuery(host, accessCode, async ({ cmd }) => {
+        for (; i < sira.length; i++) {
+          let oldu = false;
+          for (const yol of yollar(sira[i])) {
+            // Önce UTF-8; olmazsa ham baytlar (adı UTF-8 olmayan dosya ya da eski pencereden gelen bozuk ad).
+            const ham = Buffer.from(yol, "latin1");
+            oldu = (await cmd(`DELE ${yol}`)).code < 400 ||
+              (/[^\x00-\x7f]/.test(yol) && !/[^\x00-\xff]/.test(yol) && (await cmd(Buffer.concat([Buffer.from("DELE "), ham]))).code < 400);
+            if (oldu) break;
+          }
+          if (oldu) silinen++;
+          else kalan.push(sira[i]);
+          onIlerle?.(i + 1, sira.length);
+        }
+      });
+    } catch (e) {
+      sonHata = e;
     }
-    return ok;
-  });
+  }
+  if (sonHata && i === 0) throw sonHata; // hiç başlanamadı: yazıcıya ulaşılamıyor
+  return { silinen, kalan: [...kalan, ...sira.slice(i)] };
+}
+
+/** Baskı dosyalarını sil. Önce /cache, olmazsa kök denenir (dosya iki yerden birinde). */
+export function bambuDeleteFiles(host: string, accessCode: string, names: string[], onIlerle?: SilmeIlerlemesi): Promise<SilmeSonucu> {
+  return ftpSil(host, accessCode, names, (n) => [`${BAMBU_FILES_DIR}/${n}`, n], onIlerle);
 }
 
 // ── Depolama dökümü ──────────────────────────────────────────────────────────────────────────
@@ -1837,8 +2051,8 @@ export function lsTarihi(metin: string, simdi: Date = new Date()): number | null
  * SORUN (ölçüldü 23 Eyl 2026): depolama göstergesi yalnız /cache + kökü sayıyordu: 2,3 GB. Kartta
  * gerçekte 12,3 GB vardı; farkın 8,9 GB'ı yazıcının her baskıyı kaydettiği kamera videoları
  * (/ipcam), gerisi yazıcı günlükleri (/logger 750 MB, /recorder 400 MB) ve timelapse'ti.
- * Kart KAPASİTESİ ise yazıcıdan hiçbir yoldan okunamıyor (FTP'de boş alan komutlarının hepsi
- * 502, MQTT raporunda yalnız "kart takılı") — kullanıcı bir kez girer.
+ * Kart KAPASİTESİ FTP'den okunamıyor (boş alan komutlarının hepsi 502). Bazı modeller/yazılımlar MQTT
+ * raporunda bildiriyor (bambuKartBoyutu); bildirmeyende kullanıcı bir kez girer.
  */
 export async function bambuStorageSummary(host: string, accessCode: string): Promise<BambuStorageSummary> {
   return bambuFtpQuery(host, accessCode, async ({ cmd, nextReply, openData, readDataToEnd }) => {
@@ -1855,8 +2069,9 @@ export async function bambuStorageSummary(host: string, accessCode: string): Pro
       for (const line of text.split("\n")) {
         const m = LS_LINE.exec(line);
         if (!m) continue;
-        const ad = m[4].trim();
+        const ad = ftpAdiCoz(m[4].trim());
         if (!ad || ad === "." || ad === "..") continue;
+        m[4] = ad;
         out.push(m);
       }
       return out;
@@ -1879,7 +2094,7 @@ export async function bambuStorageSummary(host: string, accessCode: string): Pro
       const boyut = Number(m[2]) || 0;
       kokBayt += boyut;
       kokAdet++;
-      dosyalar.set(ad, { name: ad, size: boyut, modified: lsTarihi(m[3]) });
+      if (!ad.startsWith(".")) dosyalar.set(ad, { name: ad, size: boyut, modified: lsTarihi(m[3]) });
     }
     klasorler.push({ name: "/", bytes: kokBayt, count: kokAdet });
 
@@ -1897,7 +2112,7 @@ export async function bambuStorageSummary(host: string, accessCode: string): Pro
           bayt += boyut;
           adet++;
           // /cache'teki ad kökteki aynı adı ezer (baskı dosyasının asıl yeri /cache).
-          if (dir === BAMBU_FILES_DIR) dosyalar.set(ad, { name: ad, size: boyut, modified: lsTarihi(m[3]) });
+          if (dir === BAMBU_FILES_DIR && !ad.startsWith(".")) dosyalar.set(ad, { name: ad, size: boyut, modified: lsTarihi(m[3]) });
           if (dir === "ipcam") ipcam.push({ name: ad, size: boyut, modified: lsTarihi(m[3]) });
         }
         klasorler.push({ name: dir, bytes: bayt, count: adet });
@@ -1913,18 +2128,9 @@ export async function bambuStorageSummary(host: string, accessCode: string): Pro
   });
 }
 
-/** Kamera kayıtlarını sil (/ipcam). Yalnız düz dosya adları kabul edilir. Silinen sayısı döner. */
-export async function bambuDeleteIpcam(host: string, accessCode: string, names: string[]): Promise<number> {
-  if (!names.length) return 0;
-  return bambuFtpQuery(host, accessCode, async ({ cmd }) => {
-    let ok = 0;
-    for (const n of names) {
-      if (!n || n.includes("/") || n.includes("\\") || n.startsWith(".")) continue;
-      const r = await cmd(`DELE ipcam/${n}`);
-      if (r.code < 400) ok++;
-    }
-    return ok;
-  });
+/** Kamera kayıtlarını sil (/ipcam). */
+export function bambuDeleteIpcam(host: string, accessCode: string, names: string[], onIlerle?: SilmeIlerlemesi): Promise<SilmeSonucu> {
+  return ftpSil(host, accessCode, names, (n) => [`ipcam/${n}`], onIlerle);
 }
 
 /**
