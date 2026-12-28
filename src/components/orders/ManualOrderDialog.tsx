@@ -166,6 +166,7 @@ export interface ManualOrderDraft {
   statusKind: ManualOrderStatusKind;
   currency: "TRY";
   saleTotal: number;
+  saleHasVat?: boolean;
   note?: string | null;
   mode: ManualOrderMode;
   includeProductCost: boolean;
@@ -278,6 +279,8 @@ interface FormState {
   customerName: string;
   statusKind: ManualOrderStatusKind;
   saleTotal: string;
+  /** Satışın KDV'si var mı — yeni siparişte kapalı gelir. */
+  saleHasVat: boolean;
   note: string;
   mode: ManualOrderMode;
   includeProductCost: boolean;
@@ -411,6 +414,7 @@ function emptyForm(): FormState {
     customerName: "",
     statusKind: "processing",
     saleTotal: "",
+    saleHasVat: false,
     note: "",
     mode: "catalog",
     includeProductCost: true,
@@ -559,6 +563,7 @@ function stateFromDraft(
     customerName: draft.customerName ?? "",
     statusKind: draft.statusKind ?? "processing",
     saleTotal: String(draft.saleTotal ?? ""),
+    saleHasVat: draft.saleHasVat ?? true, // eski kayıt: satış KDV'li hesaplanmıştı
     note: draft.note ?? "",
     mode: draft.mode ?? "catalog",
     includeProductCost: draft.includeProductCost ?? true,
@@ -1016,6 +1021,7 @@ export function ManualOrderDialog({
       calculateManualOrder({
         saleTotal,
         vatRate: calculationVatRate,
+        saleHasVat: form.saleHasVat,
         mode: form.mode,
         items: resolvedItems,
         includeProductCost: form.includeProductCost,
@@ -1048,6 +1054,7 @@ export function ManualOrderDialog({
       form.includePackaging,
       form.includeProductCost,
       form.mode,
+      form.saleHasVat,
       calculationVatRate,
       resolvedItems,
       saleTotal,
@@ -1151,6 +1158,7 @@ export function ManualOrderDialog({
         statusKind: form.statusKind,
         currency: "TRY",
         saleTotal,
+        saleHasVat: form.saleHasVat,
         note: form.note.trim() || null,
         mode: form.mode,
         includeProductCost: form.includeProductCost,
@@ -1551,7 +1559,7 @@ export function ManualOrderDialog({
                           required
                           invalid={saleTotalMissing}
                           htmlFor="manual-sale-total"
-                          hint="Müşteriden aldığın KDV dahil toplam."
+                          hint="Müşteriden aldığın toplam tutar."
                         >
                           <div className="relative">
                             <Input
@@ -1576,6 +1584,20 @@ export function ManualOrderDialog({
                             </span>
                           </div>
                         </Field>
+                      </div>
+                      <div className="sm:col-span-2">
+                        <ToggleCard
+                          title="KDV dahil"
+                          description={
+                            form.saleHasVat
+                              ? "Satışın KDV’si kârdan düşülür."
+                              : "Satıştan KDV düşülmez, KDV iadesi yine eklenir."
+                          }
+                          checked={form.saleHasVat}
+                          onCheckedChange={(checked) =>
+                            updateForm("saleHasVat", checked)
+                          }
+                        />
                       </div>
                     </div>
                   </section>
@@ -2145,6 +2167,7 @@ export function ManualOrderDialog({
                   <ProfitBreakdown
                     breakdown={breakdown}
                     vatRate={calculationVatRate}
+                    saleHasVat={form.saleHasVat}
                   />
                 </div>
               </div>
@@ -2663,9 +2686,11 @@ function InlineWarning({ children }: { children: React.ReactNode }) {
 function ProfitBreakdown({
   breakdown,
   vatRate,
+  saleHasVat,
 }: {
   breakdown: ManualOrderBreakdown;
   vatRate: number;
+  saleHasVat: boolean;
 }) {
   const netProfitColor =
     breakdown.netProfit == null
@@ -2681,21 +2706,25 @@ function ProfitBreakdown({
           <h2 className="text-sm font-semibold">Canlı Net Kâr</h2>
         </div>
         <p className="mt-1 text-[10px] text-muted-foreground">
-          Satış ve giderler KDV dahil · KDV oranı %{vatRate}
+          {saleHasVat ? "Satış ve giderler KDV dahil" : "Satış KDV’siz, giderler KDV dahil"} · KDV oranı %{vatRate}
         </p>
       </div>
       <div className="space-y-2.5 p-4 text-xs">
         <BreakdownRow
-          label="KDV dahil satış"
+          label={saleHasVat ? "KDV dahil satış" : "Satış"}
           value={breakdown.grossRevenue}
           strong
         />
-        <BreakdownRow
-          label="KDV hariç gelir"
-          value={breakdown.netRevenue}
-          strong
-        />
-        <BreakdownRow label="Hesaplanan KDV" value={breakdown.outputVat} muted />
+        {saleHasVat && (
+          <div className="space-y-2.5 motion-safe:animate-in motion-safe:fade-in motion-safe:slide-in-from-top-1 duration-300">
+            <BreakdownRow
+              label="KDV hariç gelir"
+              value={breakdown.netRevenue}
+              strong
+            />
+            <BreakdownRow label="Hesaplanan KDV" value={breakdown.outputVat} muted />
+          </div>
+        )}
         <div className="my-2 border-t" />
         <BreakdownRow label="Ürün maliyeti" value={-breakdown.productCost} />
         <BreakdownRow label="Paketleme" value={-breakdown.packagingCost} />
@@ -2717,7 +2746,7 @@ function ProfitBreakdown({
           value={-breakdown.customExpensesCost}
         />
         <BreakdownRow
-          label="İndirilecek KDV"
+          label="KDV iadesi"
           value={breakdown.inputVatCredit}
           positive
         />
@@ -2740,7 +2769,7 @@ function ProfitBreakdown({
         </p>
         {breakdown.netProfit != null && breakdown.profitMargin != null && (
           <p className="mt-1 text-xs text-muted-foreground">
-            KDV hariç gelirin {formatPercent(breakdown.profitMargin)}’i
+            {saleHasVat ? "KDV hariç gelirin" : "Satışın"} {formatPercent(breakdown.profitMargin)}’i
           </p>
         )}
         {breakdown.cargoRuleMissing && (

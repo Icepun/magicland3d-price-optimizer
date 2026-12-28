@@ -137,6 +137,8 @@ const ManualOrderCalculationInputSchema = z
   .object({
     saleTotal: money,
     vatRate: z.number().finite().min(0).max(100),
+    // Eski kayıtlarda yok → satış KDV'li sayılır.
+    saleHasVat: z.boolean().optional(),
     mode: z.enum(["catalog", "freeform"]),
     items: z.array(ManualOrderStoredItemSchema).min(1).max(250),
     includeProductCost: z.boolean(),
@@ -198,6 +200,8 @@ export const ManualOrderInputSchema = z
       .default("processing"),
     currency: z.literal("TRY").default("TRY"),
     saleTotal: money,
+    /** Satışın KDV'si var mı. Verilmezse: yeni siparişte yok, düzenlemede kayıttaki değer. */
+    saleHasVat: z.boolean().optional(),
     note: optionalText(1_000),
     mode: z.enum(["catalog", "freeform"]),
     includeProductCost: z.boolean(),
@@ -498,6 +502,7 @@ function financialSignature(
   mode: "catalog" | "freeform",
   parts: {
     saleTotal: number;
+    saleHasVat: boolean;
     includeProductCost: boolean;
     includePackaging: boolean;
     commission: unknown;
@@ -510,6 +515,7 @@ function financialSignature(
   return JSON.stringify({
     mode,
     saleTotal: parts.saleTotal,
+    saleHasVat: parts.saleHasVat,
     includeProductCost: parts.includeProductCost,
     includePackaging: parts.includePackaging,
     commission: parts.commission,
@@ -558,6 +564,7 @@ function freeformItemSignature(item: {
 function inputFinancialSignature(input: ManualOrderInput): string {
   return financialSignature(input.mode, {
     saleTotal: input.saleTotal,
+    saleHasVat: input.saleHasVat === true,
     includeProductCost: input.includeProductCost,
     includePackaging: input.includePackaging,
     commission: input.commission,
@@ -583,6 +590,7 @@ function storedFinancialSignature(order: ManualOrderRecordShape): string {
   const draft = parseManualOrderBreakdown(order.breakdownJson).draft;
   return financialSignature(draft.mode, {
     saleTotal: draft.saleTotal,
+    saleHasVat: draft.saleHasVat !== false,
     includeProductCost: draft.includeProductCost,
     includePackaging: draft.includePackaging,
     commission: draft.commission,
@@ -888,6 +896,7 @@ async function resolveManualOrderInput(
   const calculationInput: ManualOrderCalculationInput = {
     saleTotal: input.saleTotal,
     vatRate,
+    saleHasVat: input.saleHasVat === true,
     mode: input.mode,
     items: resolvedItems,
     includeProductCost: input.includeProductCost,
@@ -949,13 +958,17 @@ export async function createManualOrder(input: ManualOrderInput) {
   });
 }
 
-export async function updateManualOrder(id: string, input: ManualOrderInput) {
+export async function updateManualOrder(id: string, gelen: ManualOrderInput) {
   const existing = await remotePrisma.manualOrder.findUnique({ where: { id } });
   if (!existing) {
     throw Object.assign(new Error("Manuel sipariş bulunamadı."), {
       code: "P2025",
     });
   }
+  const input: ManualOrderInput = {
+    ...gelen,
+    saleHasVat: gelen.saleHasVat ?? parseManualOrderBreakdown(existing.breakdownJson).draft.saleHasVat !== false,
+  };
   const common = {
     ...(optionalValue(input.orderNumber)
       ? { orderNumber: optionalValue(input.orderNumber)! }
@@ -1015,6 +1028,7 @@ export function manualOrderDetailResponse(order: ManualOrderRecordShape) {
     statusKind: order.statusKind as ManualOrderStatusKind,
     currency: order.currency,
     saleTotal: kurusToTl(order.revenueKurus),
+    saleHasVat: breakdownEnvelope.draft.saleHasVat !== false,
     note: order.note,
     mode,
     includeProductCost: breakdownEnvelope.draft.includeProductCost,

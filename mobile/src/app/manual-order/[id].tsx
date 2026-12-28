@@ -330,6 +330,8 @@ function ManualOrderForm({
   const [timeValue, setTimeValue] = useState(initialDate.time);
   const [statusKind, setStatusKind] = useState<ManualOrderStatusKind>(existing?.statusKind ?? "processing");
   const [saleTotal, setSaleTotal] = useState(existing ? numberText(existing.draft.saleTotal) : "");
+  // Yeni siparişte kapalı; eski kayıtta alan yoksa satış KDV'li hesaplanmıştı.
+  const [saleHasVat, setSaleHasVat] = useState(existing ? existing.draft.saleHasVat !== false : false);
   const [includeProductCost, setIncludeProductCost] = useState(existing?.draft.includeProductCost ?? true);
   const [includePackaging, setIncludePackaging] = useState(existing?.draft.includePackaging ?? true);
   const [commissionAmount, setCommissionAmount] = useState(numberText(existing?.draft.commission.amount));
@@ -426,6 +428,7 @@ function ManualOrderForm({
     const base: ManualOrderDraft = {
       saleTotal: Math.max(0, parseTrNumber(saleTotal) ?? 0),
       vatRate: existing?.draft.vatRate ?? ayarKdv,
+      saleHasVat,
       mode,
       items: resolvedItems,
       includeProductCost,
@@ -454,6 +457,7 @@ function ManualOrderForm({
     mode,
     normalizedCustomExpenses,
     resolvedItems,
+    saleHasVat,
     saleTotal,
     selectedExpenses,
     ayarKdv,
@@ -621,9 +625,15 @@ function ManualOrderForm({
       </Section>
 
       <Section title="GENEL BİLGİ" index={1}>
-        <Field label="Satış tutarı · KDV dahil (₺)">
+        <Field label="Satış tutarı (₺)">
           <TextField value={saleTotal} onChange={setSaleTotal} placeholder="0,00" numeric />
         </Field>
+        <ToggleRow
+          title="KDV dahil"
+          note={saleHasVat ? "Satışın KDV’si kârdan düşülür." : "Satıştan KDV düşülmez, KDV iadesi yine eklenir."}
+          value={saleHasVat}
+          onChange={setSaleHasVat}
+        />
         <View style={styles.twoCol}>
           <View style={{ flex: 1 }}>
             <Field label="Tarih">
@@ -811,15 +821,15 @@ function ManualOrderForm({
       </Section>
 
       <Section title="CANLI NET KÂR" index={7} glass>
-        <BreakdownRow label="Brüt satış" value={breakdown.grossRevenue} />
-        <BreakdownRow label={`Net satış · KDV %${draft.vatRate}`} value={breakdown.netRevenue} />
+        <BreakdownRow label={saleHasVat ? "Brüt satış" : "Satış"} value={breakdown.grossRevenue} />
+        {saleHasVat ? <BreakdownRow label={`Net satış · KDV %${draft.vatRate}`} value={breakdown.netRevenue} /> : null}
         <BreakdownRow label="Ürün maliyeti" value={-breakdown.productCost} muted />
         <BreakdownRow label="Paketleme" value={-breakdown.packagingCost} muted />
         <BreakdownRow label="Komisyon" value={-breakdown.commissionCost} muted />
         <BreakdownRow label={mode === "freeform" ? "Kargo · desiye göre" : "Kargo"} value={-breakdown.cargoCost} muted />
         <BreakdownRow label="Seçili gider kuralları" value={-breakdown.expenseRulesCost} muted />
         <BreakdownRow label="Özel giderler" value={-breakdown.customExpensesCost} muted />
-        <BreakdownRow label="İndirilecek KDV" value={breakdown.inputVatCredit} positive />
+        <BreakdownRow label="KDV iadesi" value={breakdown.inputVatCredit} positive />
         <View style={styles.divider} />
         <View style={styles.rowBetween}>
           <View>

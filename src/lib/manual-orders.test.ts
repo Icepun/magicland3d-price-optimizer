@@ -68,6 +68,7 @@ function catalogInput(
     statusKind: "processing",
     currency: "TRY",
     saleTotal: 1_200,
+    saleHasVat: true,
     note: null,
     mode: "catalog",
     includeProductCost: true,
@@ -297,6 +298,42 @@ describe("manual order persistence", () => {
  * CUSTOM SİPARİŞ — serbest kalem katalog maliyet motoruna bağlandı ve kargo desiden çıkıyor.
  * Bu test uçtan uca çalışır: gerçek şema, gerçek ayarlar, gerçek kargo baremi.
  */
+describe("satışın KDV'si", () => {
+  const faturaliKomisyon = { amount: 120, hasVatInvoice: true };
+
+  it("yeni siparişte seçilmezse KDV düşülmez, giderin KDV iadesi yine gelir", async () => {
+    const kdvli = await manualOrders.createManualOrder(catalogInput({ commission: faturaliKomisyon }));
+    const kdvsiz = await manualOrders.createManualOrder(catalogInput({ commission: faturaliKomisyon, saleHasVat: undefined }));
+    expect(kdvsiz.netRevenueKurus).toBe(120_000);
+    expect(kdvli.netRevenueKurus).toBe(100_000);
+    expect(kdvsiz.inputVatCreditKurus).toBe(kdvli.inputVatCreditKurus);
+    expect(kdvsiz.inputVatCreditKurus).toBe(2_000);
+    expect(kdvsiz.profitKurus! - kdvli.profitKurus!).toBe(20_000);
+    expect(manualOrders.manualOrderDetailResponse(kdvsiz).draft.saleHasVat).toBe(false);
+  });
+
+  it("yalnız KDV anahtarı değişince kâr yeniden hesaplanır", async () => {
+    const siparis = await manualOrders.createManualOrder(catalogInput({ saleHasVat: false }));
+    const acik = await manualOrders.updateManualOrder(siparis.id, catalogInput({ saleHasVat: true }));
+    expect(siparis.profitKurus! - acik.profitKurus!).toBe(20_000);
+    const kapali = await manualOrders.updateManualOrder(siparis.id, catalogInput({ saleHasVat: false }));
+    expect(kapali.profitKurus).toBe(siparis.profitKurus);
+  });
+
+  it("eski kayıt (alan yok) KDV'li okunur; bilgi düzenlemesi rakamını değiştirmez", async () => {
+    const yeni = await manualOrders.createManualOrder(catalogInput({ orderNumber: "M-ESKI" }));
+    const zarf = JSON.parse(yeni.breakdownJson);
+    delete zarf.draft.saleHasVat;
+    const eski = await db.manualOrder.update({ where: { id: yeni.id }, data: { breakdownJson: JSON.stringify(zarf) } });
+    expect(manualOrders.manualOrderDetailResponse(eski).draft.saleHasVat).toBe(true);
+    for (const saleHasVat of [true, undefined]) {
+      const sonra = await manualOrders.updateManualOrder(eski.id, catalogInput({ orderNumber: null, note: "not", saleHasVat }));
+      expect(sonra.profitKurus).toBe(yeni.profitKurus);
+      expect(sonra.breakdownJson).toBe(eski.breakdownJson);
+    }
+  });
+});
+
 describe("custom sipariş — üretim girdileri ve desiden kargo", () => {
   beforeAll(async () => {
     // Saatlik oranlar: elektrik dahil 10₺, aşınma 5₺, işçilik 35₺ → saatlik toplam 50₺.

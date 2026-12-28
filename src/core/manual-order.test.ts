@@ -39,6 +39,15 @@ function base(
 }
 
 describe("manual order calculation", () => {
+  it("satışın KDV'si yoksa satıştan KDV ayrılmaz; giderlerin KDV iadesi aynı kalır", () => {
+    const kdvli = calculateManualOrder(base({ saleHasVat: true }));
+    const kdvsiz = calculateManualOrder(base({ saleHasVat: false }));
+    expect(kdvsiz).toMatchObject({ grossRevenue: 1_200, netRevenue: 1_200, outputVat: 0, totalCost: kdvli.totalCost });
+    expect(kdvsiz.inputVatCredit).toBe(kdvli.inputVatCredit);
+    expect(kdvsiz.netProfit).toBeCloseTo(kdvli.netProfit! + 200, 8);
+    expect(calculateManualOrder(base())).toEqual(kdvli); // alan yoksa eski davranış
+  });
+
   it("ürün, paketleme kapsamı ve seçili dış gider KDV'sini hesaplar", () => {
     const result = calculateManualOrder(base());
     expect(result).toMatchObject({

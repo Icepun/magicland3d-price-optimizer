@@ -73,6 +73,12 @@ export interface ManualOrderCustomExpense {
 export interface ManualOrderCalculationInput {
   saleTotal: number;
   vatRate: number;
+  /**
+   * Satışın KDV'si var mı? `false` → satış tutarından KDV ayrılmaz (hesaplanan KDV 0); giderlerin
+   * indirilecek KDV'si `vatRate` ile AYNEN kalır. Berke'nin kararı (28 Ara 2026): yeni manuel siparişte
+   * varsayılan KAPALI. Alan yoksa KDV'li sayılır — eski kayıtların rakamı değişmez.
+   */
+  saleHasVat?: boolean;
   mode: ManualOrderMode;
   items: ManualOrderResolvedItem[];
   includeProductCost: boolean;
@@ -143,7 +149,7 @@ function selectedExpenseAmount(
 /**
  * Manuel siparişin kalıcı finans anlık görüntüsünü hesaplar.
  *
- * - Satış ve tüm dış giderler KDV dahil tutardır.
+ * - Satış ve tüm dış giderler KDV dahil tutardır (`saleHasVat: false` ise satışta KDV yoktur).
  * - Ürün filament payı ile paketleme, mevcut sipariş kâr motoruyla aynı şekilde
  *   indirilecek KDV üretir.
  * - Manuel komisyon/kargo/kural/özel gider yalnız `hasVatInvoice` seçildiyse
@@ -156,7 +162,8 @@ export function calculateManualOrder(
 ): ManualOrderBreakdown {
   const grossRevenue = nonNegative(input.saleTotal);
   const vatRate = nonNegative(input.vatRate);
-  const vatMultiplier = 1 + vatRate / 100;
+  // Yalnız SATIŞIN KDV'si kapanır; giderlerin indirilecek KDV'si aşağıda `vatFactor` ile kalır.
+  const vatMultiplier = 1 + (input.saleHasVat === false ? 0 : vatRate) / 100;
   const vatFactor = vatRate > 0 ? vatRate / (100 + vatRate) : 0;
   const netRevenue = grossRevenue / vatMultiplier;
   const outputVat = grossRevenue - netRevenue;
