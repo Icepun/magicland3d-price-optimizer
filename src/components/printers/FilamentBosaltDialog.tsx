@@ -92,6 +92,21 @@ export function FilamentBosaltDialog({ printerId, printerName, basiyor, onClose 
     onSuccess: (d) => { if (d.is) qc.setQueryData(isAnahtari, d); },
   });
 
+  // Makara çıkmadıysa: sonucu kapat, yalnız çıkmayan kafa yazıcının kendi (yavaş) yöntemiyle yeniden çekilsin.
+  const [yeniden, setYeniden] = useState(false);
+  const yenidenCek = useMutation({
+    mutationFn: () => istek(printerId, "DELETE"),
+    onSuccess: () => {
+      qc.setQueryData(isAnahtari, { is: null, bitince: null });
+      setIzledi(false);
+      setTur("bosalt");
+      setHizli(false);
+      setSecili([]);
+      setYeniden(true);
+      yenile();
+    },
+  });
+
   const bitti = !!is && !suruyor;
   useEffect(() => {
     if (!bitti || !izledi) return;
@@ -113,13 +128,13 @@ export function FilamentBosaltDialog({ printerId, printerName, basiyor, onClose 
     onClose();
   };
   const slotu = (k: number) => slots.find((s) => s.slot === k);
-  const hizliOlur = !basiyor && secili.length > 0 && secili.some((k) => slotu(k)?.type === "PLA");
+  const hizliOlur = !basiyor && !yeniden && secili.length > 0 && secili.some((k) => slotu(k)?.type === "PLA");
   const planKaldir = basiyor && !!plan && !secili.length;
   const bekleyen = is?.kafalar.filter((k) => k.durum.asama === "bekliyor").length ?? 0;
   const biten = is?.kafalar.filter((k) => (is.tur === "degistir" ? k.durum.asama === "yuklendi" : k.durum.asama === "bitti")).length ?? 0;
   const hata = adim === "hata" ? is?.mesaj : baslat.error?.message;
   const altBaslik = adim === "sec"
-    ? basiyor ? "Baskı bitince yapılacak. Rengi değişecek kafaları seç." : "Kafaları seç."
+    ? basiyor ? "Baskı bitince yapılacak. Rengi değişecek kafaları seç." : yeniden ? "Çıkmayan kafayı seç." : "Kafaları seç."
     : adim !== "calisiyor" ? ""
     : is?.durum === "bekliyor" ? "Makaraları değiştir, takınca kendiliğinden yüklenir."
     : "Pencereyi kapatabilirsin, işlem sürer.";
@@ -284,6 +299,11 @@ export function FilamentBosaltDialog({ printerId, printerName, basiyor, onClose 
                 <Button size="sm" variant="ghost" className="mr-auto" disabled={durdur.isPending} onClick={() => durdur.mutate()}>Beklemeyi bitir</Button>
               ) : adim === "calisiyor" && bekleyen > 0 && !is?.durduruluyor && (
                 <Button size="sm" variant="ghost" className="mr-auto" disabled={durdur.isPending} onClick={() => durdur.mutate()}>Kalanları iptal et</Button>
+              )}
+              {adim === "tamam" && is?.tur === "bosalt" && biten > 0 && !basiyor && (
+                <Button size="sm" variant="ghost" className="mr-auto" disabled={yenidenCek.isPending} onClick={() => yenidenCek.mutate()}>
+                  {yenidenCek.isPending && <Loader2 className="h-3.5 w-3.5 mr-1 animate-spin" />}Çıkmayan var
+                </Button>
               )}
               <Button size="sm" variant={adim === "calisiyor" ? "outline" : "default"} onClick={kapat}>
                 {adim === "calisiyor" ? "Arka planda devam etsin" : "Kapat"}

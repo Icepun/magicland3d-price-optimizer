@@ -40,12 +40,23 @@ export function bosaltmaIsisi(tur: string | null | undefined, nozulHacmi?: strin
 /**
  * HIZLI ÇEKME (deneme) — yalnız PLA + 0,4 standart nozul. Yazıcının kendi çekmesi ucu düzgün kesmek için
  * iki kez itip çekiyor ve son 5 mm'yi 12 saniyede alıyor (`E-5 F25`), ardından 5 sn soğutuyor: 34 sn.
- * Burada tek itiş, daha kısa soğutma ve 220 °C var; ilmek kalmaması Berke'nin denemeleriyle doğrulanacak.
- * Net geri çekme aynı (40 mm): filament aynı yerde durur, elle çekilir.
+ * Burada tek itiş, daha kısa soğutma ve 220 °C var.
+ *
+ * Filament UCU nozülden 70 mm uzaklaşmalı: yazıcının bütün çekmelerinde böyle, ancak o zaman dişliden
+ * kurtulup elle çıkıyor. İtilen kısım nozülden dışarı aktığı için hesaba KATILMAZ. İlk sürüm itiş-çekiş
+ * farkını (40 mm) eşitlemişti, uç 55 mm'de kalıyordu. (28 Ara'da U1 Üst'ün 2. kafası çıkmadı; 3 ve 4 aynı
+ * hareketle çıktığı için tek neden bu olmayabilir → her boşaltmada yürüyen mm günlüğe yazılıyor.)
  */
+export const UC_MESAFESI = 70;
+/** Hareketlerden sonra filament ucunun nozüle uzaklığı (mm). */
+export function ucMesafesi(komut: string): number {
+  let uc = 0;
+  for (const m of komut.matchAll(/^G1 E(-?[\d.]+)/gm)) uc = Math.min(0, uc + Number(m[1]));
+  return -uc;
+}
 const HIZLI_ISI = 220;
 const HIZLI_CEKME = [
-  "M83", "G1 E15 F900", "G1 E-35 F3000", "G1 E-5 F100", "G1 E-15 F1500", "M400",
+  "M83", "G1 E15 F900", "G1 E-35 F3000", "G1 E-5 F100", "G1 E-30 F1500", "M400",
   "M104 S0", "M106 S255", "G4 P2000",
   "INNER_CUTOFF_BASE_DISCARD", "INNER_ROUGHLY_CLEAN_NOZZLE_BASE_DISCARD ACTION=2", "INNER_DISCARD_FILAMENT_BASE_DISCARD", "M107", "M400",
 ];

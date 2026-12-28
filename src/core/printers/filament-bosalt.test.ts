@@ -41,6 +41,9 @@ let turler: string[];
 let sicakliklar: Record<number, number>;
 /** Yazıcı doğrudan komutu tanımıyor (hemen reddeder). */
 let dogrudanYok: boolean;
+/** Besleyicideki filament sayacı; `takili` kafanın filamenti komuta rağmen yürümez. */
+let sayac: number;
+let takili: number | null;
 
 beforeEach(() => {
   clearMoonrakerPort();
@@ -52,6 +55,8 @@ beforeEach(() => {
   turler = ["PLA", "PLA", "PLA", "PLA"];
   sicakliklar = {};
   dogrudanYok = false;
+  sayac = 75_652;
+  takili = null;
   kanallar = { 0: "load_finish", 1: "load_finish", 2: "load_finish", 3: "load_finish" };
   const json = (body: unknown, ok = true) =>
     ({ ok, status: ok ? 200 : 400, json: async () => body, text: async () => JSON.stringify(body) }) as unknown as Response;
@@ -97,9 +102,16 @@ beforeEach(() => {
           return json({ error: { message: "[feed] fail" } }, false);
         }
         kanallar[kafa] = "unload_finish";
+        if (kafa !== takili) sayac += 66;
       }
       if (dusecek && script.includes(dusecek)) return json({ error: { message: "[feed] fail" } }, false);
       return json({ result: "ok" });
+    }
+    if (u.pathname === "/server/gcode_store") {
+      return json({ result: { gcode_store: [
+        { message: `// rpm: 0\n// cnt: ${sayac}\n// rpm2: 0\n// cnt2: ${sayac + 5}`, type: "response" },
+        { message: "B:45.4 /0.0 T1:78.2 /250.0", type: "response" },
+      ] } });
     }
     return json({ result: {} });
   }));
@@ -175,6 +187,23 @@ describe("U1 filament boşaltma", () => {
     // Ayrı adres: durum yazıcı başına birkaç saniye önbellekte tutuluyor (önceki testin "boşta"sı).
     await expect(bosalt("10.0.0.99", 7125, [0], () => {})).rejects.toThrow(/meşgul/);
     expect(scriptler).toEqual([]);
+  });
+
+  it("filamentin gerçekten kaç mm yürüdüğü ölçülür: yazıcı 'bitti' dese de takılı kalan 0 çıkar", async () => {
+    takili = 1;
+    const olcumler: unknown[] = [];
+    await bosalt("10.0.0.7", 7125, [1, 2], () => {}, () => false, { olcum: (o) => olcumler.push(o) });
+    expect(olcumler).toEqual([{ kafa: 1, hizli: false, mm: 0 }, { kafa: 2, hizli: false, mm: 173 }]);
+    expect(scriptler).toContain("FEED_WHEEL_TACH MODULE=left CHANNEL=0");
+    expect(scriptler).toContain("FEED_WHEEL_TACH MODULE=right CHANNEL=0");
+  });
+
+  it("sayaç okunamazsa boşaltma yine tamamlanır", async () => {
+    dusecek = "FEED_WHEEL_TACH";
+    const olcumler: { mm: number | null }[] = [];
+    await bosalt("10.0.0.7", 7125, [1], () => {}, () => false, { olcum: (o) => olcumler.push(o) });
+    expect(olcumler.map((o) => o.mm)).toEqual([null]);
+    expect(scriptler.at(-1)).toBe("AUTO_FEEDING_BATCH ACTION=STOP");
   });
 
   it("kafa seçilmediyse başlamaz", async () => {
