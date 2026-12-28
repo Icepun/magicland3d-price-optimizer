@@ -21,7 +21,7 @@ import { ensureRuntimeSchema } from "@/lib/runtime-schema";
 import { getObjectBytesWithProgress, getR2Config } from "@/lib/r2";
 import {
   moonrakerControl, moonrakerUploadAndPrint, moonrakerExcludeObject, moonrakerAtlamaGorunumu, type ExcludeSonucu,
-  moonrakerFileSize, moonrakerStartExisting,
+  moonrakerFileSize, moonrakerStartExisting, fetchMoonrakerSlots,
   type MoonrakerMeta, type MoonrakerState,
 } from "./moonraker";
 import { bambuAtlanmayanBildirimleri, bambuControl, bambuDurumMesaji, bambuIptalTeyidi, mapBambuState, BAMBU_SPEED_LEVELS } from "./bambu";
@@ -48,6 +48,11 @@ import { runStorageJanitor } from "@/lib/storage-janitor";
 import { pushToAllDevices } from "@/lib/push-notify";
 import { okunmamisBildirimBellegi } from "@/lib/okunmamis-bildirimler";
 import { baskiAktarimiBaslat, yarimKalanAktarimlariBildir } from "@/lib/print-transfer";
+import { yarimKalanBosaltmalariTopla } from "@/lib/filament-bosaltma-isi";
+import { kafaEslesmesiOku } from "@/lib/kafa-eslesmesi";
+import { printDialogColors } from "@/lib/print-dialog-model";
+import { guvenliKafaEslemesi } from "./slot-assignment";
+import { isU1 } from "./u1-gcode";
 import { buildSignedUploadName } from "@/lib/print-file-signature";
 import { yuklenenBoyutOku, yuklenenBoyutYaz } from "@/lib/yuklenen-boyut";
 import { verifyPrintFile } from "@/lib/print-download";
@@ -495,6 +500,17 @@ async function executeCommand(c: Cfg, cmd: { action: string; modelFileId: string
     const aktarimBitti = baskiAktarimiBaslat({ printerId: c.id, printerName: c.name, label: mf.originalName, fileId: mf.id, trace });
     let eslesmeAdi = mf.originalName;
     try {
+      // Telefonda renk ekranı yok: kafalar bilgisayardaki son seçimden ya da açık renk uyumundan
+      // bulunur. Bulunamazsa yanlış filamentle basmaktansa başlatılmaz.
+      let kafalar: number[] | undefined;
+      if (isU1(c)) {
+        const [{ colors }, slots, hafiza] = await Promise.all([
+          printDialogColors(mf), fetchMoonrakerSlots(c.host, c.port), kafaEslesmesiOku(c.id, mf),
+        ]);
+        if (!slots.length) throw new Error("Kafalardaki filamentler okunamadı. Biraz sonra tekrar dene.");
+        kafalar = guvenliKafaEslemesi(colors, slots, hafiza) ?? undefined;
+        if (!kafalar) throw new Error("Renkler takılı filamentlerle uyuşmuyor. Kafaları seçmek için bilgisayardan başlat.");
+      }
       // YAZICIDA HAZIR MI? (masaüstüyle aynı kimlik: imzalı ad + birebir boyut) → indirme/yükleme yok.
       let hazir = false;
       if (mf.contentMd5 && mf.sizeBytes > 0) {
@@ -506,7 +522,7 @@ async function executeCommand(c: Cfg, cmd: { action: string; modelFileId: string
           komutNesliniDogrula(nesil);
           trace.reuse = true;
           trace.enter("baslatma");
-          await moonrakerStartExisting(c.host, c.port, upName, c.brand ?? undefined, undefined, undefined, trace);
+          await moonrakerStartExisting(c.host, c.port, upName, c.brand ?? undefined, undefined, kafalar, trace);
           eslesmeAdi = upName.replace(/\.[^.]+$/, "");
           hazir = true;
         }
@@ -529,7 +545,7 @@ async function executeCommand(c: Cfg, cmd: { action: string; modelFileId: string
         komutNesliniDogrula(nesil);
         const upName = buildSignedUploadName(mf.originalName, md5);
         // Snapmaker'ın kendi başlatma komutunun seçilebilmesi için marka korunur.
-        const yukleme = await moonrakerUploadAndPrint(c.host, c.port, buf, upName, { brand: c.brand, trace });
+        const yukleme = await moonrakerUploadAndPrint(c.host, c.port, buf, upName, { brand: c.brand, trace, headMapping: kafalar });
         eslesmeAdi = upName.replace(/\.[^.]+$/, "");
         if (yukleme.yaziciBoyutu != null && yukleme.yaziciBoyutu !== buf.length) {
           void yuklenenBoyutYaz(upName, yukleme.yaziciBoyutu);
@@ -688,6 +704,7 @@ async function tick(): Promise<void> {
     if (!yarimKontrolKutu.v) {
       yarimKontrolKutu.v = true;
       void yarimKalanAktarimlariBildir().catch(() => {});
+      void yarimKalanBosaltmalariTopla().catch(() => {});
     }
     // İlk-tick yan işleri (caps yazımı + depo hademesi) 3. tick'e (~t+25sn) ertelendi:
     // açılışın ilk saniyelerinde bulut yazması/R2 listelemesi ilk ekran sorgularıyla yarışmasın.

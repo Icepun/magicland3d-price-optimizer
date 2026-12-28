@@ -66,6 +66,12 @@ export function stripContentSignature(fn: string): string {
   return fn.replace(SIGNATURE_RE, "");
 }
 
+/** Baskı için hazırlanan kopyanın eki ("-secili-1a2b3c4d", "-secim", "-temiz") — gösterilmez, eşleştirmeye girmez. */
+const KOPYA_EKI = /(?:-(?:secili-[0-9a-f]{8}|secim|temiz))+$/i;
+export function stripCopySuffix(name: string): string {
+  return name.replace(KOPYA_EKI, "") || name;
+}
+
 /**
  * Yükleme adını üret: içerik kimliğini SON uzantıdan hemen önce, "-<10 hex>" biçiminde gömer.
  *   "Gövde.gcode"       + 8d28f87e04… → "Gövde-8d28f87e04.gcode"
@@ -92,6 +98,7 @@ export function normalizeModelFileName(fn: string): string {
   let x = fileBaseName(fn);
   x = x.replace(SIGNATURE_RE, "");                      // içerik imzası
   x = x.replace(EXT_CHAIN, "");                         // uzantı(lar) (.gcode.3mf dahil)
+  x = stripCopySuffix(x);                               // hazırlanan kopyanın eki
   x = x.replace(/_plate_\d+$/i, "");                    // dilimleyici plaka eki
   x = x.replace(/[çÇğĞıİöÖşŞüÜ]/g, (c) => TR_TO_ASCII[c] ?? c);
   return x.toLowerCase().replace(/[^a-z0-9]+/g, "");

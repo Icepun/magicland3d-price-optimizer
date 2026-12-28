@@ -2015,6 +2015,8 @@ export function buildBambuStartPayload(
 ): Record<string, unknown> {
   // AMS kullanılıyorsa eşleme ayrıntılı da gider (A2L'nin 16 numaralı AMS Lite'ı onsuz başlamıyor).
   const eslem = opts.useAms && opts.amsMapping ? bambuAmsEslemesi(opts.amsMapping, yuvalar) : null;
+  // 32 bit işaretli sınırın altında ve sıfırdan farklı olmalı (yazıcı büyüğünü kırpıyor, 0'ı reddediyor).
+  const isNo = String(Date.now() % 2_147_483_647 || 1);
   return isGcode
     ? { print: { sequence_id: "0", command: "gcode_file", param: `/${remoteName}` } }
     : {
@@ -2023,7 +2025,9 @@ export function buildBambuStartPayload(
           command: "project_file",
           // GERÇEK plate gcode yolu (Studio gibi) — sabit plate_1 değil; yanlışsa A1 reddeder.
           param: opts.plateParam || "Metadata/plate_1.gcode",
-          project_id: "0", profile_id: "0", task_id: "0", subtask_id: "0",
+          // Her gönderimde YENİ iş numarası (Studio gibi). Sabit "0"da yazıcı yeni işi bir öncekinin
+          // devamı sanabiliyor: bitmiş/durdurulmuş baskıdan sonra gönderilen iş hazırlıkta kalıyordu.
+          project_id: isNo, profile_id: "0", task_id: isNo, subtask_id: isNo,
           subtask_name: stem,
           file: "",
           url: `ftp:///${remoteName}`,

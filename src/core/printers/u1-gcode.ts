@@ -2,6 +2,7 @@ import { setImmediate as yieldLoop } from "node:timers/promises";
 import { excludeTanimlariniOku, type ExcludeTanim } from "./exclude-object";
 import { parseGcodeEstimatedTimeSec } from "./gcode-header";
 import { U1Clock, U1Progress } from "./u1-timing";
+import { isitmayiOneCek, onIsitmaPenceresi } from "./u1-dosya-yaz";
 
 export class GcodeError extends Error {}
 export const MAX_GCODE = 256 * 1024 * 1024;
@@ -360,9 +361,17 @@ export async function optimizeU1Gcode(source: Buffer, skip: string[], signal?: A
 // Seçim, soğutma, geçişler ve M73 kaydı her çağrıda sıfırdan hesaplanır.
 export async function indexU1Gcode(source: Buffer, signal?: AbortSignal) {
   const index = await indexFile(source, signal);
+  let pencere: number | null | undefined;
   return {
     blockCount: index.blocks.length,
-    select: (skip: string[], request?: AbortSignal) => writeSelection(index, skip, request),
+    select: async (skip: string[], request?: AbortSignal) => {
+      const secim = await writeSelection(index, skip, request);
+      // Çıkarılan parçayla birlikte ön ısıtmanın süresi de gidiyor; ısıtmayı öne al.
+      if (pencere === undefined) pencere = await onIsitmaPenceresi(source, request);
+      const { bytes } = await isitmayiOneCek(secim.bytes, pencere, request);
+      check(bytes.length <= MAX_GCODE, "Hazırlanan dosya 256 MB sınırını aştı.");
+      return { ...secim, bytes };
+    },
   };
 }
 

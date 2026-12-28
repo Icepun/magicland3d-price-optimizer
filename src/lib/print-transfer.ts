@@ -80,7 +80,11 @@ export function kisaSebep(mesaj: string): string {
 /** "Baskı başlamadı" — kalıcı bildirim + telefona push (tür: baskı sorunu). */
 export async function baskiBaslamadiBildir(printerName: string, label: string, sebep: string, belirsiz = false): Promise<void> {
   const title = belirsiz ? "Baskı başlangıcını kontrol et ⚠️" : "Baskı başlamadı ⚠️";
-  const body = `${printerName} — ${label} · ${kisaSebep(sebep)}`;
+  await yaziciSorunuBildir(title, `${printerName} — ${label} · ${kisaSebep(sebep)}`);
+}
+
+/** Yazıcı başında olmayan kullanıcıya: zil + işletim sistemi bildirimi + telefon. */
+export async function yaziciSorunuBildir(title: string, body: string): Promise<void> {
   try {
     await prisma.$executeRawUnsafe(
       `INSERT OR IGNORE INTO "Notification" ("id","type","severity","title","body","href","createdAt") VALUES (?,?,?,?,?,?,?)`,
@@ -94,6 +98,24 @@ export async function baskiBaslamadiBildir(printerName: string, label: string, s
     );
   } catch { /* tablo yoksa push yine gider */ }
   await pushToAllDevices(title, body, { tur: "baski-sorun" }).catch(() => {});
+}
+
+/**
+ * Yazıcıda bizim yürüttüğümüz bir iş başladı (dosya gönderimi, filament boşaltma). Sürerken
+ * bilgisayar uyumaz, güncelleme kurulmaz, "Çık" önce sorar. Dönen fonksiyon bir kez etkilidir.
+ */
+export function yaziciIsiBaslat(): () => void {
+  kuresel.__MLHUB_BASKI_AKTARIMI__ = (kuresel.__MLHUB_BASKI_AKTARIMI__ ?? 0) + 1;
+  try { kuresel.__MLHUB_UYKU_ENGELI__?.(true); } catch { /* kanca yoksa (geliştirme) geç */ }
+  let bitti = false;
+  return () => {
+    if (bitti) return;
+    bitti = true;
+    kuresel.__MLHUB_BASKI_AKTARIMI__ = Math.max(0, (kuresel.__MLHUB_BASKI_AKTARIMI__ ?? 1) - 1);
+    if (kuresel.__MLHUB_BASKI_AKTARIMI__ === 0) {
+      try { kuresel.__MLHUB_UYKU_ENGELI__?.(false); } catch { /* geç */ }
+    }
+  };
 }
 
 export type AktarimSonucu = { ok: true } | { ok: false; sebep: string; belirsiz?: boolean };
@@ -111,8 +133,7 @@ export function baskiAktarimiBaslat(bilgi: {
 }): (sonuc: AktarimSonucu) => Promise<void> {
   const basla = Date.now();
   baskiGunlugu({ olay: "basladi", yazici: bilgi.printerName, dosya: bilgi.label, fileId: bilgi.fileId });
-  kuresel.__MLHUB_BASKI_AKTARIMI__ = (kuresel.__MLHUB_BASKI_AKTARIMI__ ?? 0) + 1;
-  try { kuresel.__MLHUB_UYKU_ENGELI__?.(true); } catch { /* kanca yoksa (geliştirme) geç */ }
+  const isiBitir = yaziciIsiBaslat();
   const yarim = yarimOku();
   yarim[bilgi.printerId] = { pid: process.pid, printerName: bilgi.printerName, label: bilgi.label, startedAt: basla };
   yarimYaz(yarim);
@@ -121,10 +142,7 @@ export function baskiAktarimiBaslat(bilgi: {
   return async (sonuc) => {
     if (bitti) return;
     bitti = true;
-    kuresel.__MLHUB_BASKI_AKTARIMI__ = Math.max(0, (kuresel.__MLHUB_BASKI_AKTARIMI__ ?? 1) - 1);
-    if (kuresel.__MLHUB_BASKI_AKTARIMI__ === 0) {
-      try { kuresel.__MLHUB_UYKU_ENGELI__?.(false); } catch { /* geç */ }
-    }
+    isiBitir();
     const kalan = yarimOku();
     delete kalan[bilgi.printerId];
     yarimYaz(kalan);

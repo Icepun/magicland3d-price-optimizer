@@ -15,7 +15,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import {
   moonrakerControl, moonrakerChangeFilament, moonrakerSetSpeed,
-  moonrakerSetPauseAtLayer, clearMoonrakerCaps, pickLightTarget, allLightTargets, fetchMoonrakerCaps,
+  moonrakerSetPauseAtLayer, clearMoonrakerCaps, siradakiKomut, u1KafalariDogrula, pickLightTarget, allLightTargets, fetchMoonrakerCaps,
 } from "./moonraker";
 
 /** Sahte Moonraker: URL kalıbına göre yanıt üretir, çağrıları kaydeder. */
@@ -125,6 +125,31 @@ describe("duraklat/devam/iptal — komut ÖNCESİ durum doğrulama sayılmaz", (
     if (online) await expect(sonuc).resolves.toMatchObject({ verified: true });
     else await expect(sonuc).rejects.toThrow("sonucu doğrulanamadı");
     expect(post).toBe(1);
+  });
+
+  it("yazıcı ısınırken komut sırada bekler: hata değil 'sırada' döner, yanıt gelince kalkar", async () => {
+    vi.useFakeTimers();
+    try {
+      fake.state = "printing";
+      let yanitla!: () => void;
+      vi.stubGlobal("fetch", vi.fn(async (url: string) => {
+        if (String(url).includes("/printer/print/pause")) {
+          await new Promise<void>((r) => { yanitla = r; });
+          fake.state = "paused";
+          return jsonRes({ result: "ok" });
+        }
+        return jsonRes(statusPayload());
+      }));
+      const sonuc = moonrakerControl("10.0.0.41", 7125, "pause");
+      await vi.advanceTimersByTimeAsync(9_100);
+      await expect(sonuc).resolves.toEqual({ verified: false, state: "printing", sirada: true });
+      expect(siradakiKomut("10.0.0.41")).toBe("pause");
+      yanitla();
+      await vi.advanceTimersByTimeAsync(10);
+      expect(siradakiKomut("10.0.0.41")).toBeUndefined();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("basan yazıcıda 'duraklat' gerçek geçişle doğrulanır", async () => {
@@ -277,5 +302,30 @@ describe("keşif: ışık hedefleri caps'e TAM yazılır", () => {
     const caps = await fetchMoonrakerCaps("10.0.0.8", 80);
     expect(caps.lightKind).toBe("toggle");
     expect(caps.lightTargets).toEqual(["MODLELIGHT_SWITCH", "FLASHLIGHT_SWITCH"]);
+  });
+});
+
+/** Boş ya da belirsiz kafayla başlayan baskı ancak o renge gelince duruyordu. */
+describe("U1: başlamadan kafa kontrolü", () => {
+  const yuva = (exist: boolean[] | null) => vi.stubGlobal("fetch", vi.fn(async () => (exist
+    ? jsonRes({ result: { status: { print_task_config: {
+      filament_exist: exist, filament_color_rgba: ["161616FF", "6F4C2FFF", "FEE5A5FF", "E0E0E0FF"], filament_type: ["PLA", "PLA", "PLA", "PLA"],
+    } } } }) : jsonRes({}, 500))));
+
+  it("yalnız KULLANILAN renklerin kafasına bakılır", async () => {
+    yuva([true, false, true, true]);
+    await expect(u1KafalariDogrula("10.0.0.5", 7125, { filament_weight: [3, 0, 2] })).resolves.toBeUndefined();
+    await expect(u1KafalariDogrula("10.0.0.5", 7125, { filament_weight: [3, 1] })).rejects.toThrow("2. kafada filament yok");
+    await expect(u1KafalariDogrula("10.0.0.5", 7125, { filament_weight: [3, 1] }, { 0: 0, 1: 3 })).resolves.toBeUndefined();
+  });
+  it("yazıcıda olmayan kafa reddedilir", async () => {
+    yuva([true, true, true, true]);
+    await expect(u1KafalariDogrula("10.0.0.5", 7125, { filament_weight: [0, 0, 0, 0, 4] })).rejects.toThrow(/kafası belli değil/);
+    await expect(u1KafalariDogrula("10.0.0.5", 7125, { filament_weight: [0, 0, 0, 0, 4] }, { 4: 1 })).resolves.toBeUndefined();
+  });
+  it("gramaj ya da kafalar okunamazsa engel sayılmaz", async () => {
+    yuva(null);
+    await expect(u1KafalariDogrula("10.0.0.5", 7125, { filament_weight: [1] })).resolves.toBeUndefined();
+    await expect(u1KafalariDogrula("10.0.0.5", 7125, {})).resolves.toBeUndefined();
   });
 });

@@ -22,6 +22,8 @@
  */
 
 const NL = 0x0a;
+/** Kopyaya bizim eklediğimiz ısıtma satırının işareti (bkz. u1-dosya-yaz). */
+export const TELAFI_IMI = "mlhub-telafi";
 /** Zaman çizelgesine en az bu sıklıkta (tahmini saniye) nokta düşülür. */
 const ADIM_SN = 0.5;
 /** İptal yüzünden kaybolan ön ısıtma süresi bundan azsa hiçbir şey yapılmaz (tahmini saniye). */
@@ -240,6 +242,9 @@ export class IsitmaPlanlayici {
     const t = w.T;
     const kafa = t == null ? this.aktifKafa : Math.round(t);
     const yorum = satir.indexOf(";") >= 0 ? satir.slice(satir.indexOf(";")) : "";
+    // Bizim kopyaya eklediğimiz telafi satırı: plan dilimleyicinin ÖZGÜN ön ısıtmasından çıkar,
+    // yoksa baskı sürerken iptal edilen başka bir parça için hesap iki kez öne çekilirdi.
+    if (yorum.includes(TELAFI_IMI)) return;
     if (m104[1] === "4") {
       const onIsitma = /preheat/i.test(yorum);
       const k = this.nokta(p);

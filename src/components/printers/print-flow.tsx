@@ -79,7 +79,11 @@ export type PrintProg = {
   /** Bağlantı koptu, aktarım yeniden deneniyor (deneme no / toplam). */
   yeniden?: { n: number; toplam: number } | null;
 };
-export type PrintPrefs = { timelapse: boolean; bedLeveling: boolean; flowCali: boolean };
+export type PrintPrefs = {
+  timelapse: boolean; bedLeveling: boolean; flowCali: boolean;
+  /** Yalnız bu baskı için: U1'in boş tabla kontrolü atlanır. */
+  tablaTemiz?: boolean;
+};
 /** Başlatma penceresinin baskıya geçirdiği seçenekler (tüm girişler aynı tipi kullanır). */
 export type BaskiSecenekleri = {
   amsMapping?: number[];
@@ -375,6 +379,9 @@ function SlotForm({
   const needsSlots = !isBambu || (!amsYok && useAms);
   const changed = needsSlots && active.some(row => row.changed);
   const emptyAms = isBambu && needsSlots && active.some(row => row.slot < 0);
+  // Boş kafaya atanan renk: baskı başlar ama o renge gelince durur → başlamadan söyle.
+  const bosKafalar = isSnapmaker && !unverified && slots.length
+    ? [...new Set(activeHeads)].filter(h => slots.find(s => s.slot === h)?.empty).map(h => h + 1).sort((a, b) => a - b) : [];
   const assignReady = !isLoading && !slotsQ.isFetching && !changed && !emptyAms;
   const setCount = (n: number) => setManualCount(Math.max(1, Math.min(4, n)));
   const missingTool = activeTools?.some((tool) => !fileColors.some((c) => c.index === tool));
@@ -394,7 +401,7 @@ function SlotForm({
     atlanacakParcalar.some(name => !dosyaParcalari.some(part => part.name === name)));
   const selectionBlocked = invalidParts || (optimize && (!preview || !!missingTool || !atlanacakParcalar.length));
 
-  const blocked = printing || selectionBlocked || !assignReady || dupHeads || invalidHeads ||
+  const blocked = printing || selectionBlocked || !assignReady || dupHeads || invalidHeads || bosKafalar.length > 0 ||
     !!amsHatasi || (rawGcodeBambu && printColors.length > 1);
   const start = () => {
     if (blocked) return;
@@ -546,7 +553,7 @@ function SlotForm({
                           <button
                             key={s.slot}
                             aria-pressed={sel}
-                            disabled={printing || (isBambu && !!s.empty && !unverified)}
+                            disabled={printing || ((isBambu || !!isSnapmaker) && !!s.empty && !unverified)}
                             onClick={() => setManual(prev => ({ ...prev, [c.index]: slotChoice(s) }))}
                             title={`${isBambu ? "Makara" : "Kafa"} ${s.slot + 1}${s.type ? ` · ${s.type}` : ""}`}
                             className={cn("flex items-center gap-1 rounded-md border px-2 py-1 text-[11px] transition-colors disabled:opacity-50", sel ? "border-primary bg-primary/10 ring-1 ring-primary/30" : "border-border hover:bg-muted")}
@@ -645,6 +652,7 @@ function SlotForm({
                   { k: "bedLeveling" as const, label: "Otomatik tabla terazileme" },
                   { k: "flowCali" as const, label: "Akış kalibrasyonu" },
                   { k: "timelapse" as const, label: "Hızlandırılmış video kaydı" },
+                  ...(isSnapmaker ? [{ k: "tablaTemiz" as const, label: "Tabla boş, kontrolü atla (yaklaşık 1 dk kazandırır)" }] : []),
                 ]).map((o) => (
                   <button key={o.k} onClick={() => setPrefs((p) => ({ ...p, [o.k]: !p[o.k] }))} className="flex items-center gap-2 text-xs text-muted-foreground hover:text-foreground w-full">
                     <span className={cn("h-4 w-4 rounded border flex items-center justify-center shrink-0", prefs[o.k] ? "bg-primary border-primary" : "border-border")}>
@@ -683,6 +691,12 @@ function SlotForm({
           <p role="alert" className="text-[11px] text-destructive">{manualAms
             ? "Güncel AMS bilgisi alınamadı. Her renk için makara numarasını elle seç."
             : "AMS’te dolu makara görünmüyor. Yüklü makaraları kontrol et."}</p>
+        )}
+        {bosKafalar.length > 0 && !waitingForSlots && !dupHeads && (
+          <p role="alert" className="text-[11px] text-destructive flex items-start gap-1.5 motion-safe:animate-in motion-safe:fade-in duration-300">
+            <AlertTriangle className="h-3.5 w-3.5 mt-px shrink-0" />
+            {bosKafalar.join(" ve ")}. kafada filament yok. Filament tak ya da başka kafa seç.
+          </p>
         )}
         {dupHeads && (
           <p className="text-[11px] text-destructive flex items-start gap-1.5">

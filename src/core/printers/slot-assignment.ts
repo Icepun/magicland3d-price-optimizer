@@ -56,3 +56,52 @@ export function assignSlots(
     return { slot: nearest ?? loaded[i % loaded.length].slot, changed: false };
   });
 }
+
+/** Bilgisayardan en son seçilen kafalar ve o sırada takılı filamentler. */
+export interface KafaHafizasi { map: number[]; kafalar: Record<number, string> }
+
+/** Bu mesafenin altındaki iki renk gözle aynı sayılır (siyah ↔ koyu gri, gri ↔ açık gri). */
+const YAKIN_RENK = 110;
+
+/**
+ * Kullanıcının renk ekranını görmediği başlatma (telefon): hangi renk hangi kafadan basılacak?
+ * 1) Bilgisayarda bu dosya için seçilen kafalar, filamentler değişmediyse. 2) Her renge açıkça uyan
+ * ayrı bir kafa varsa o. Aksi hâlde null: tahminle basmaktansa başlatma reddedilir.
+ */
+export function guvenliKafaEslemesi(
+  renkler: readonly { index: number; hex: string; type?: string }[],
+  slots: readonly PrinterSlot[],
+  hafiza: KafaHafizasi | null,
+): number[] | null {
+  if (!renkler.length) return null;
+  const imza = (s: PrinterSlot) => `${s.color.toUpperCase()}|${s.type.trim().toUpperCase()}`;
+  const kafa = (n: number | undefined) => slots.find((s) => s.slot === n && !s.empty);
+  const dizi = (hedef: (index: number) => number) => {
+    const map = Array.from({ length: Math.max(...renkler.map((r) => r.index)) + 1 }, () => -1);
+    for (const r of renkler) map[r.index] = hedef(r.index);
+    return map;
+  };
+  if (hafiza) {
+    const gecerli = renkler.every((r) => {
+      const s = kafa(hafiza.map[r.index]);
+      return !!s && hafiza.kafalar[s.slot] === imza(s);
+    });
+    if (gecerli) return dizi((i) => hafiza.map[i]);
+  }
+  const tur = (t?: string) => (t ?? "").trim().toUpperCase().split(/[\s-]/)[0];
+  const sec = (i: number, kullanilan: number[]): { toplam: number; secim: number[] } | null => {
+    if (i === renkler.length) return { toplam: 0, secim: [] };
+    let enIyi: { toplam: number; secim: number[] } | null = null;
+    for (const s of slots) {
+      if (s.empty || kullanilan.includes(s.slot)) continue;
+      if (tur(renkler[i].type) && tur(s.type) && tur(renkler[i].type) !== tur(s.type)) continue;
+      const d = colorDistance(renkler[i].hex, s.color);
+      if (d > YAKIN_RENK) continue;
+      const kalan = sec(i + 1, [...kullanilan, s.slot]);
+      if (kalan && (!enIyi || kalan.toplam + d < enIyi.toplam)) enIyi = { toplam: kalan.toplam + d, secim: [s.slot, ...kalan.secim] };
+    }
+    return enIyi;
+  };
+  const uyan = renkler.length <= slots.length ? sec(0, []) : null;
+  return uyan ? dizi((i) => uyan.secim[renkler.findIndex((r) => r.index === i)]) : null;
+}

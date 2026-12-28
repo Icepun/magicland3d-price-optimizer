@@ -101,6 +101,7 @@ const PartCancelDialog = dynamic(
 interface PrintersResponse {
   printers: PanelPrinter[];
   refreshing?: boolean;
+  vpnEngeli?: boolean;
   simulated: boolean;
   configured: boolean;
 }
@@ -256,6 +257,8 @@ interface ActionResult {
   ok?: boolean;
   /** Yazıcı yeni durumu ONAYLADI → iyimser gösterim güvenle korunur. */
   verified?: boolean;
+  /** Yazıcı komutu aldı, elindeki işi bitirince uygulayacak. */
+  bekliyor?: boolean;
   state?: string;
   light?: boolean | null;
   speedPercent?: number;
@@ -455,7 +458,11 @@ export default function PrintersPage() {
       if (patch) setIyimserYamalar((m) => ({ ...m, [v.id]: patch }));
       return {};
     },
-    onSuccess: (_res, v) => {
+    onSuccess: (res, v) => {
+      if (res?.bekliyor && (v.action === "pause" || v.action === "resume" || v.action === "cancel")) {
+        toast.info("Komut sıraya alındı", { description: "Yazıcı ısınmayı bitirince uygulanacak." });
+        return;
+      }
       toast.success(SUCCESS_LABEL[v.action]);
     },
     onError: (e) => {
@@ -662,6 +669,17 @@ export default function PrintersPage() {
             <p className="text-muted-foreground text-xs mt-0.5">
               <strong>Yönet</strong> → yazıcını ekle. Eklediğin anda canlı duruma geçer.
             </p>
+          </div>
+        </div>
+      )}
+
+      {data?.vpnEngeli && (
+        <div role="alert" className="flex items-start gap-3 rounded-2xl px-4 py-3 text-sm ring-1 motion-safe:animate-in motion-safe:fade-in motion-safe:slide-in-from-top-1 duration-300"
+          style={{ backgroundColor: "var(--status-paused-soft)", ["--tw-ring-color" as string]: "var(--status-paused-line)" }}>
+          <WifiOff className="mt-0.5 h-4 w-4 shrink-0 motion-safe:animate-pulse" style={{ color: "var(--status-paused)" }} />
+          <div>
+            <p className="font-medium">VPN açık, yazıcılara ulaşılamıyor.</p>
+            <p className="mt-0.5 text-xs text-muted-foreground">VPN’i kapatınca bağlantı kendiliğinden gelir. Süren baskılar etkilenmez.</p>
           </div>
         </div>
       )}
@@ -1251,9 +1269,9 @@ function PrinterCardInner({
   const transport = transportControls(printer);
   const speedView = resolveSpeedView(printer);
   const layerRange = pauseLayerRange(job);
-  const busy = pending != null;
+  const busy = pending != null || printer.siradaKomut != null;
   const badgeOverride = pendingBadgeLabel(
-    pending === "pause" || pending === "resume" || pending === "cancel" ? pending : null,
+    pending === "pause" || pending === "resume" || pending === "cancel" ? pending : printer.siradaKomut ?? null,
   );
   const toolColors = useMemo(() => slotToolColors(printer.slots, printer.toolMap), [printer.slots, printer.toolMap]);
 
@@ -1340,6 +1358,9 @@ function PrinterCardInner({
       <CardContent className="p-4 space-y-3.5">
         {/* ARKA PLAN BASKI ilerlemesi/hatası — modal kapansa da kullanıcı süreci burada görür */}
         {activePrint && <ActivePrintBanner ap={activePrint} accent={accent} printerId={printer.id} />}
+        {printer.bosaltma && !offline && (
+          <BosaltmaSeridi is={printer.bosaltma} accent={accent} printerId={printer.id} onAc={() => setPencere("bosalt")} />
+        )}
 
         {/* Acil: baskı durdu / yazıcı hatası (nedeni hemen altındaki uyarı satırında) */}
         {isError && (
@@ -2164,6 +2185,56 @@ function FilamentBosaltButton({ disabled, onAc }: { disabled?: boolean; onAc: ()
     >
       <ArrowUpFromLine className="h-3.5 w-3.5" /> Filament boşalt
     </Button>
+  );
+}
+
+/** Pencere kapalıyken filament boşaltmanın durumu; dokununca ayrıntı açılır. */
+function BosaltmaSeridi({ is, accent, printerId, onAc }: {
+  is: NonNullable<PanelPrinter["bosaltma"]>; accent: string; printerId: string; onAc: () => void;
+}) {
+  const qc = useQueryClient();
+  const suruyor = is.durum === "suruyor";
+  const hata = is.durum === "hata";
+  const aktif = is.kafalar.find((k) => k.durum.asama === "isiniyor" || k.durum.asama === "cekiliyor");
+  const biten = is.kafalar.filter((k) => k.durum.asama === "bitti").length;
+  const kapat = () => {
+    void fetch(`/api/printers/${printerId}/filament`, { method: "DELETE" }).catch(() => {})
+      .then(() => qc.invalidateQueries({ queryKey: ["printers"] }));
+  };
+  return (
+    <div
+      className={cn(
+        "rounded-lg border px-3 py-2 motion-safe:animate-in motion-safe:fade-in motion-safe:slide-in-from-top-1 duration-300",
+        hata ? "border-destructive/45 bg-destructive/10" : "border-primary/30 bg-primary/[0.06]",
+      )}
+    >
+      <div className="flex items-center gap-2 text-xs">
+        {suruyor ? <ArrowUpFromLine className="h-3.5 w-3.5 shrink-0 motion-safe:animate-pulse" style={{ color: accent }} />
+          : hata ? <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-destructive" />
+          : <Check className="h-3.5 w-3.5 shrink-0 text-emerald-500 motion-safe:animate-in motion-safe:zoom-in-50" />}
+        <button
+          type="button"
+          onClick={onAc}
+          disabled={!suruyor}
+          className={cn("min-w-0 truncate text-left font-semibold enabled:hover:underline", hata && "text-destructive")}
+        >
+          {suruyor ? `Filament boşaltılıyor${aktif ? ` · ${aktif.kafa + 1}. kafa` : ""}`
+            : hata ? is.mesaj : biten ? "Filament boşaltıldı" : "Boşaltma durduruldu"}
+        </button>
+        {suruyor ? <span className="ml-auto shrink-0 tabular-nums" style={{ color: accent }}>%{is.yuzde}</span> : (
+          <button type="button" onClick={kapat} aria-label="Kapat" title="Kapat"
+            className="ml-auto shrink-0 rounded p-0.5 text-muted-foreground transition-colors hover:bg-muted hover:text-foreground active:scale-90">
+            <X className="h-3.5 w-3.5" />
+          </button>
+        )}
+      </div>
+      {suruyor && (
+        <div className="mt-1.5 h-1.5 overflow-hidden rounded-full bg-muted">
+          <div className="h-full rounded-full transition-[width] duration-[5000ms] ease-linear motion-reduce:transition-none"
+            style={{ width: `${is.yuzde}%`, background: accent }} />
+        </div>
+      )}
+    </div>
   );
 }
 

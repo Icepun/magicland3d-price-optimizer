@@ -35,6 +35,7 @@ import { filamentDetectEtiketleri, type KanalEtiketi } from "./makara-etiketi";
 import http from "node:http";
 import crypto from "node:crypto";
 import { pickProgress, type ProgressSource } from "./eta";
+import { bosaltmaKomutu, bosaltmaSirasi, type BosaltilacakKafa } from "./u1-bosaltma";
 import {
   parseGcodeThumbnails, pickLargestThumbnail, thumbnailDataUrl,
   parseGcodeEstimatedTimeSec, parseGcodeFilamentColours, parseGcodeFilamentGrams,
@@ -718,10 +719,16 @@ export function moonrakerThumbUrl(host: string, port: number, filename: string, 
 
 /** Durum sorgusu kısa; kontrol komutu uzun (makro çalışması dahil). */
 const CONTROL_TIMEOUT_MS: Record<ControlAction, number> = {
-  pause: 30_000,
-  resume: 30_000,
-  cancel: 45_000,
+  pause: 180_000,
+  resume: 180_000,
+  cancel: 180_000,
 };
+/**
+ * Yanıt bu süre içinde gelmediyse komut yazıcıda SIRADA demektir: Klipper ısınmayı (M109) ya da bir
+ * makroyu bitirmeden sıradakine geçmez. Eskiden 42 sn sonra "yapılamadı" deniyordu, komut ise az
+ * sonra uygulanıyordu.
+ */
+const SIRADA_MS = 9_000;
 /** Komut sonrası durumun beklenen değere geçmesi için tanınan süre. */
 const VERIFY_WINDOW_MS: Record<ControlAction, number> = {
   pause: 12_000,
@@ -802,6 +809,14 @@ export interface ControlResult {
   verified: boolean;
   /** Doğrulama sonrası okunan durum (okunamadıysa null). */
   state: MoonrakerState | null;
+  /** Yazıcı komutu aldı ama elindeki işi (ısınma) bitirmeden uygulamıyor. */
+  sirada?: boolean;
+}
+
+/** Yazıcıda sırada bekleyen duraklat/devam/iptal (yanıt gelene kadar). Kart bunu gösterir. */
+const siradaKomutlar = processSingleton("mr_siradaKomut", () => new Map<string, ControlAction>());
+export function siradakiKomut(host: string): ControlAction | undefined {
+  return siradaKomutlar.get(host);
 }
 
 /**
@@ -823,7 +838,7 @@ export async function moonrakerControl(
 
   const belirsiz = `${ACTION_LABEL[action]} komutunun sonucu doğrulanamadı. Yazıcıyı kontrol et.`;
   let failure: string | null = null;
-  try {
+  const istek = (async () => { try {
     const res = await mreq(
       host, port,
       `/printer/print/${action}`,
@@ -841,6 +856,23 @@ export async function moonrakerControl(
   } catch (e) {
     console.warn(`[moonraker] ${action} istek hatası:`, e);
     failure = belirsiz;
+  } return true; })();
+
+  let zamanlayici: ReturnType<typeof setTimeout> | undefined;
+  const yanitGeldi = await Promise.race([
+    istek,
+    new Promise<false>((r) => { zamanlayici = setTimeout(() => r(false), SIRADA_MS); }),
+  ]);
+  clearTimeout(zamanlayici);
+  if (!yanitGeldi) {
+    const simdi = await fetchMoonrakerStatus(host, port);
+    if (simdi.online && EXPECTED_STATES[action].includes(simdi.state)) return { verified: true, state: simdi.state };
+    if (simdi.online && simdi.filename === before.filename) {
+      siradaKomutlar.set(host, action);
+      void istek.finally(() => { if (siradaKomutlar.get(host) === action) siradaKomutlar.delete(host); });
+      return { verified: false, state: simdi.state, sirada: true };
+    }
+    await istek;
   }
 
   // İstek başarısız OLDU ve yazıcı gerçekten ulaşılamıyorsa 12-20 saniye boşuna bekleme:
@@ -943,6 +975,7 @@ export async function moonrakerStartExisting(host: string, port: number, filenam
       headMapping.forEach((head, idx) => { if (typeof head === "number" && head >= 0) tm[idx] = head; });
       if (Object.keys(tm).length) toolMap = tm;
     }
+    await u1KafalariDogrula(host, port, meta, toolMap);
     komutNesliniDogrula(nesil);
     await yarimBosaltmayiKapat(host, port);
     await assertMoonrakerIdle(host, port);
@@ -1248,6 +1281,24 @@ export function buildSnapmakerMapTable(toolMap?: Record<number, number>): string
     else if (i <= 3) pairs.push(`[${i}, ${i}]`);
   }
   return pairs.join(", ");
+}
+
+/**
+ * Başlamadan son kontrol (U1): kullanılan her rengin var olan ve DOLU bir kafası olmalı. Boş kafayla
+ * başlayan baskı ancak o renge gelince duruyor, bazen saatler sonra. Kullanılan renkler dosyanın
+ * gramaj listesinden; liste ya da kafalar okunamazsa engel sayılmaz.
+ */
+export async function u1KafalariDogrula(
+  host: string, port: number, meta: Record<string, unknown>, toolMap?: Record<number, number>,
+): Promise<void> {
+  const gram = meta.filament_weight;
+  if (!Array.isArray(gram)) return;
+  const kafalar = gram.flatMap((g, i) => (Number(g) > 0 ? [toolMap?.[i] ?? i] : []));
+  if (!kafalar.length) return;
+  if (kafalar.some((k) => k > 3)) throw new Error("Bir rengin kafası belli değil. Renkleri seçerek yeniden başlat.");
+  const slots = await fetchMoonrakerSlots(host, port).catch(() => []);
+  const bos = [...new Set(kafalar)].filter((k) => slots.find((s) => s.slot === k)?.empty).map((k) => k + 1);
+  if (bos.length) throw new Error(`${bos.join(" ve ")}. kafada filament yok. Filament tak ya da başka kafa seç.`);
 }
 
 function buildSnapmakerStartScript(
@@ -1698,6 +1749,7 @@ export async function moonrakerUploadAndPrint(
     if (ft) (meta as any).filament_type = ft;
   }
   // toolMap geçilir → metadata dizileri (filament_type/nozzle_temp/…) fiziksel kafalara hizalanır.
+  await u1KafalariDogrula(host, port, meta, activeToolMap);
   komutNesliniDogrula(nesil);
   await yarimBosaltmayiKapat(host, port);
   await assertMoonrakerIdle(host, port);
@@ -3075,12 +3127,35 @@ async function kanalDurumu(
   };
 }
 
+/** Boşaltma planının girdisi: seçilen kafaların sıcaklığı, filament türü ve nozul hacmi. */
+async function kafaBilgileri(host: string, port: number, kafalar: number[]): Promise<BosaltilacakKafa[]> {
+  try {
+    const alanlar = kafalar.map((k) => `${kafaNesnesi(k)}=temperature,nozzle_volume_type`).join("&");
+    const res = await mreq(host, port, `/printer/objects/query?print_task_config=filament_type&${alanlar}`, undefined, 3000);
+    const st = res.ok ? unwrap(await res.json())?.status ?? {} : {};
+    const turler = st.print_task_config?.filament_type;
+    return kafalar.map((kafa) => {
+      const n = st[kafaNesnesi(kafa)];
+      return {
+        kafa,
+        sicaklik: typeof n?.temperature === "number" ? n.temperature : null,
+        tur: Array.isArray(turler) && typeof turler[kafa] === "string" ? turler[kafa] : null,
+        nozulHacmi: typeof n?.nozzle_volume_type === "string" ? n.nozzle_volume_type : null,
+      };
+    });
+  } catch {
+    // Okunamadı → tür bilinmiyor: her kafa yazıcının kendi akışıyla boşaltılır.
+    return kafalar.map((kafa) => ({ kafa, sicaklik: null, tur: null }));
+  }
+}
+
 /**
  * FİLAMENT BOŞALT (Snapmaker U1) — kullanıcının yazıcı başında beklemesine gerek kalmasın.
  *
- *   AUTO_FEEDING_BATCH ACTION=START
- *   her kafa için:  … ACTION=DOING EXTRUDER=n [NEXT_EXTRUDER=m] UNLOAD=1
- *   AUTO_FEEDING_BATCH ACTION=STOP   (ısıtıcıları kapatır — HATADA DA gönderilir)
+ *   AUTO_FEEDING_BATCH ACTION=START   (oturum: bu sırada baskı başlatılamaz)
+ *   her kafa için:  M104 … (bu kafa + sıradakiler) + AUTO_FEEDING EXTRUDER=n UNLOAD=1
+ *   AUTO_FEEDING_BATCH ACTION=STOP    (ısıtıcıları kapatır — HATADA DA gönderilir)
+ * Sıra ve ısıtma planı: u1-bosaltma.ts.
  *
  * ⚠️ TEK ADIM, BİLEREK (9 Kas 2026, sahada yaşandı). Yazıcı ekranı boşaltmayı iki adımda yapıyor
  * (`STAGE=prepare` → ısınınca `STAGE=doing`) ve kafa "çekmeye hazır" (`unload_heat_finish`)
@@ -3089,27 +3164,31 @@ async function kanalDurumu(
  * uyuşmazlığı" (525/70) verip ekranda "filament unload anomaly" uyarısı açıyordu ve akış ikinci
  * kafaya hiç geçmiyordu. STAGE verilmezse FEED_AUTO eve gitme + kafa alma + ısıtma + geri çekmeyi
  * tek seferde yapar (u1-klipper filament_feed.py) ve o ara durumu HİÇ kurmaz → ekran araya girmez.
- * `NEXT_EXTRUDER` sıradaki kafayı önceden ısıtır. İlerleme kanalın kendi durumundan okunur
- * (`unload_heating` → `unload_doing` → `unload_finish`).
+ * İlerleme kanalın kendi durumundan okunur (`unload_heating` → `unload_doing` → `unload_finish`).
  * Yazıcı yazılımı da yalnız boştayken (IDLE) kabul ediyor; baskı sürerken hiç denenmez.
+ *
+ * `durdur`: true dönerse sıradaki kafalara geçilmez (süren kafa yarıda kesilmez).
  */
 export async function moonrakerFilamentBosalt(
   host: string,
   port: number,
   kafalar: number[],
   onOlay: (o: BosaltmaOlayi) => void,
+  durdur: () => boolean = () => false,
 ): Promise<void> {
-  const liste = [...new Set(kafalar.filter((k) => Number.isInteger(k) && k >= 0 && k <= 3))].sort((a, b) => a - b);
-  if (!liste.length) throw new Error("Boşaltılacak kafa seçilmedi.");
+  const secilen = [...new Set(kafalar.filter((k) => Number.isInteger(k) && k >= 0 && k <= 3))].sort((a, b) => a - b);
+  if (!secilen.length) throw new Error("Boşaltılacak kafa seçilmedi.");
   await assertMoonrakerIdle(host, port);
 
   const HATA = "Filament boşaltılamadı — yazıcının ekranını kontrol et.";
-  await moonrakerGcodeScript(host, port, "AUTO_FEEDING_BATCH ACTION=START", { timeoutMs: 15_000, failMessage: HATA });
+  const sira = bosaltmaSirasi(await kafaBilgileri(host, port, secilen));
   let aktif: number | null = null;
   try {
-    for (let i = 0; i < liste.length; i++) {
-      const kafa = liste[i];
-      const sonraki = liste[i + 1];
+    // START zaman aşımına uğrasa da yazıcıda açılmış olabilir → STOP'un gideceği blokta.
+    await moonrakerGcodeScript(host, port, "AUTO_FEEDING_BATCH ACTION=START", { timeoutMs: 15_000, failMessage: HATA });
+    for (let i = 0; i < sira.length; i++) {
+      if (durdur()) break;
+      const { kafa } = sira[i];
       aktif = kafa;
       onOlay({ asama: "isiniyor", kafa, sicaklik: null, hedef: null });
 
@@ -3130,12 +3209,19 @@ export async function moonrakerFilamentBosalt(
           await new Promise((r) => setTimeout(r, 1000));
         }
       })();
+      const basla = Date.now();
       try {
-        await moonrakerGcodeScript(
-          host, port,
-          `AUTO_FEEDING_BATCH ACTION=DOING EXTRUDER=${kafa}${sonraki != null ? ` NEXT_EXTRUDER=${sonraki}` : ""} UNLOAD=1`,
-          { timeoutMs: 12 * 60_000, failMessage: HATA },
-        );
+        try {
+          await moonrakerGcodeScript(host, port, bosaltmaKomutu(sira, i), { timeoutMs: 12 * 60_000, failMessage: HATA });
+        } catch (e) {
+          // Yazıcı komutu hiç BAŞLAMADAN reddettiyse (yazılım sürümü farkı) kendi akışıyla bir kez dene.
+          const d = await kanalDurumu(host, port, kafa).catch(() => null);
+          if (Date.now() - basla > 4000 || !d || /^unload_/.test(d.kanal ?? "")) throw e;
+          await moonrakerGcodeScript(host, port, bosaltmaKomutu([{ ...sira[i], tur: null }], 0), { timeoutMs: 12 * 60_000, failMessage: HATA });
+        }
+        // "Tamam" yanıtı tek başına kanıt değil: kanal açıkça başarısız diyorsa hata say.
+        const sonDurum = await kanalDurumu(host, port, kafa).catch(() => null);
+        if (sonDurum?.kanal === "unload_fail") throw new Error(HATA);
       } catch (e) {
         // Komut hata döndü ama kafa yine de boşaldıysa (ör. başka bir istemci aynı adımı da
         // gönderdi) bu bir başarıdır — akış sonraki kafaya geçer.
@@ -3158,8 +3244,15 @@ export async function moonrakerFilamentBosalt(
     }
     throw e;
   } finally {
-    await moonrakerGcodeScript(host, port, "AUTO_FEEDING_BATCH ACTION=STOP", { timeoutMs: 30_000, failMessage: HATA })
-      .catch(() => {});
+    // Isıtıcıları kapatan komut: bağlantı o an koptuysa birkaç kez daha dene.
+    for (let i = 0; i < 3; i++) {
+      try {
+        await moonrakerGcodeScript(host, port, "AUTO_FEEDING_BATCH ACTION=STOP", { timeoutMs: 30_000, failMessage: HATA });
+        break;
+      } catch {
+        if (i < 2) await new Promise((r) => setTimeout(r, 4000));
+      }
+    }
   }
 }
 
@@ -3180,7 +3273,11 @@ export async function moonrakerBaslangictaAtla(
   host: string,
   port: number,
   adlar: string[],
-  opts: { filename?: string; azamiMs?: number; teyitMs?: number; onBekle?: () => void } = {},
+  opts: {
+    filename?: string; azamiMs?: number; teyitMs?: number; onBekle?: () => void;
+    /** İptaller dosyanın içinde: yazıcı kendisi uygular, komut yalnız uygulamadıysa gönderilir. */
+    dosyada?: boolean;
+  } = {},
 ): Promise<{ atlanan: string[]; bulunamayan: string[]; sirada: string[] }> {
   const istenen = adlar.map((a) => a.toUpperCase());
   const son = Date.now() + (opts.azamiMs ?? 120_000);
@@ -3208,6 +3305,15 @@ export async function moonrakerBaslangictaAtla(
   }
   if (!eslesen.length) return { atlanan: [], bulunamayan, sirada: [] };
   const hedef = eslesen.map((e) => e.yazim);
+  if (opts.dosyada) {
+    // Tanımlarla iptal satırları dosyada art arda; araya düşen okumada henüz görünmeyebilir.
+    for (let i = 0; i < 6 && !hedef.every((ad) => durum!.excluded.includes(ad)); i++) {
+      opts.onBekle?.();
+      await new Promise((r) => setTimeout(r, 1500));
+      const son = await excludeDurumu(host, port);
+      if (son && son.jobKey === durum.jobKey) durum = son;
+    }
+  }
   if (durum.objects.every(ad => durum.excluded.includes(ad) || hedef.includes(ad))) {
     return { atlanan: [], bulunamayan: adlar, sirada: [] };
   }

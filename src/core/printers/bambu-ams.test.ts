@@ -194,6 +194,15 @@ describe("AMS birimi ve baskı eşlemesi", () => {
     expect(dis.print).not.toHaveProperty("ams_mapping2");
   });
 
+  it("her gönderim yeni ve geçerli bir iş numarası taşır (0 ya da 32 bit üstü olamaz)", () => {
+    const { print } = buildBambuStartPayload("a.3mf", "a", false, "m", {}) as { print: Record<string, string> };
+    const n = Number(print.task_id);
+    expect(n).toBeGreaterThan(0);
+    expect(n).toBeLessThan(2 ** 31);
+    expect(print.project_id).toBe(print.task_id);
+    expect(print.subtask_id).toBe(print.task_id);
+  });
+
   it("şu anki makara: A2L'de tray_now birim içi (0-3), normal AMS'te birim×4+makara", () => {
     expect(aktifYuva(2, amsYuvalariCoz(A2L_LITE))).toBe(2);
     expect(aktifYuva(255, amsYuvalariCoz(A2L_LITE))).toBeNull();

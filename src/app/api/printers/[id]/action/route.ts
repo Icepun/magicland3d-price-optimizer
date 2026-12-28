@@ -224,7 +224,7 @@ export async function POST(req: NextRequest, { params }: { params: Promise<{ id:
     // yüzünden kullanıcıya ham İngilizce hata düşmüyor.
     const res = await moonrakerControl(cfg.host, cfg.port, action);
     bumpMoonrakerStatus(cfg.host, cfg.port);
-    return NextResponse.json({ ok: true, verified: res.verified, state: res.state });
+    return NextResponse.json({ ok: true, verified: res.verified, state: res.state, bekliyor: !!res.sirada }, { status: res.sirada ? 202 : 200 });
   } catch (error) {
     return jsonError(error);
   }

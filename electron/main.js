@@ -556,7 +556,7 @@ function setupAutoUpdater() {
       writeLog("quit-and-install ertelendi: baskı gönderimi sürüyor");
       setUpdateState({
         status: "downloaded",
-        message: "Yazıcıya baskı gönderiliyor — bitince güncelle",
+        message: "Yazıcıda işlem sürüyor. Bitince güncelle",
         percent: 100,
       });
       return updateState;
@@ -1312,7 +1312,24 @@ app.whenReady().then(async () => {
         { type: "separator" },
         {
           label: "Çık",
-          click: () => { quitRequested = true; gracefulShutdown("tray-quit"); },
+          click: async () => {
+            // Dosya gönderimi ya da filament boşaltma sürerken çıkmak işi yarıda bırakır.
+            if ((globalThis.__MLHUB_BASKI_AKTARIMI__ || 0) > 0) {
+              const { response } = await require("electron").dialog.showMessageBox({
+                type: "warning",
+                title: "Magicland 3D Hub",
+                message: "Yazıcıda işlem sürüyor",
+                detail: "Şimdi çıkarsan işlem yarıda kalır.",
+                buttons: ["Bekle", "Yine de çık"],
+                defaultId: 0,
+                cancelId: 0,
+                noLink: true,
+              }).catch(() => ({ response: 1 }));
+              if (response !== 1) return;
+            }
+            quitRequested = true;
+            gracefulShutdown("tray-quit");
+          },
         },
       ]));
       tray.on("click", restoreWindow);

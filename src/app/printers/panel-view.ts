@@ -12,6 +12,7 @@
 import type { PrinterControlCaps } from "@/core/printers/controls";
 import type { EtaSource, ProgressSource } from "@/core/printers/eta";
 import { uyariParcala } from "@/core/yazici-uyari";
+import type { BosaltmaGorunumu } from "@/core/printers/bosaltma-durumu";
 
 // ── API sözleşmesinin AYNADAKİ hâli ────────────────────────────────────────
 // Bu tipler `src/app/api/printers/route.ts` ile birebir aynı olmak ZORUNDA. Uyum
@@ -94,6 +95,8 @@ export interface PanelPrinter {
   parts?: { current: string | null; excluded: string[]; count: number; pending?: string[]; failed?: string[]; unconfirmed?: string[]; jobKey?: string };
   pauseAtLayer: number | null;
   defectWatch: { supported: boolean; enabled: boolean; spaghetti: boolean; cleanBed: boolean } | null;
+  siradaKomut?: "pause" | "resume" | "cancel";
+  bosaltma?: BosaltmaGorunumu;
   slots: PanelSlot[];
   job: PrinterJob | null;
 }

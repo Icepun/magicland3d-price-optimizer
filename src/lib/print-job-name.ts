@@ -11,7 +11,7 @@
  * ⚠️ Bu YALNIZ GÖSTERİM adıdır. Dosya kimliği (içerik imzası) ve eşleştirme anahtarı
  * (`fileMatchKey` / `normalizeModelFileName`) HAM addan üretilir ve buradan etkilenmez.
  */
-import { fileBaseName, stripContentSignature } from "./print-file-signature";
+import { fileBaseName, stripContentSignature, stripCopySuffix } from "./print-file-signature";
 
 /** Uzantı zinciri — ".gcode.3mf" gibi zincirler dahil, tek tek soyulur. */
 const EXT_ONE = /\.(gcode|gco|g|3mf|bgcode)$/i;
@@ -71,7 +71,7 @@ function stripExtensions(name: string): string {
   for (let i = 0; i < 6; i++) {
     const before = s;
     s = s.replace(EXT_ONE, "");
-    s = stripContentSignature(s);
+    s = stripCopySuffix(stripContentSignature(s));
     if (s === before) break;
   }
   return s;

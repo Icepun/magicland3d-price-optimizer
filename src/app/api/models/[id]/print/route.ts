@@ -8,8 +8,9 @@ import { ensureRuntimeSchema } from "@/lib/runtime-schema";
 import { jsonError } from "@/lib/api-error";
 import { getR2Config, getObjectBytesWithProgress, type R2Config } from "@/lib/r2";
 import { verifyPrintFile } from "@/lib/print-download";
-import { moonrakerUploadAndPrint, moonrakerStartExisting, moonrakerFileSize, moonrakerBaslangictaAtla } from "@/core/printers/moonraker";
+import { moonrakerUploadAndPrint, moonrakerStartExisting, moonrakerFileSize, moonrakerBaslangictaAtla, fetchMoonrakerSlots } from "@/core/printers/moonraker";
 import { yuklenenBoyutOku, yuklenenBoyutYaz } from "@/lib/yuklenen-boyut";
+import { kafaEslesmesiYaz } from "@/lib/kafa-eslesmesi";
 import { bambuUploadAndPrint, bambuStartExisting, bambuRemoteFileSize, getBambuStatus, getBambuAmsDurumu, bambuRaporBekle, bambuBaslangictaAtla, bambuBitisBeklemesiMs } from "@/core/printers/bambu";
 import { bambuBaslangicTeyidi, type BaslatmaOncesi } from "@/core/printers/bambu-baslatma";
 import { secilmeyenParcalariBosalt } from "@/core/printers/bambu-bosaltma";
@@ -24,6 +25,7 @@ import { PrintTrace, UnconfirmedPrintStart } from "@/core/printers/print-start";
 import { gorselKaydet, gorselVarMi } from "@/lib/model-gorseli";
 import { isU1, GcodeError } from "@/core/printers/u1-gcode";
 import { takePreparedParts } from "@/lib/prepared-parts";
+import { kopyaAdi, tablaKontrolunuAtla, u1KopyaHazirla } from "@/core/printers/u1-dosya-yaz";
 import { bambuModel } from "@/core/printers/bambu-selection";
 import { rememberBambuSelection } from "@/lib/bambu-parts";
 
@@ -95,6 +97,8 @@ export async function POST(req: NextRequest, { params }: { params: Promise<{ id:
           .filter((x): x is string => typeof x === "string" && x.length > 0 && x.length <= 300)
           .slice(0, 300)
       : [];
+    /** "Tablayı temizledim": yalnız bu baskıda boş tabla kontrolü atlanır (U1). */
+    const tablaTemiz = prefsRaw.tablaTemiz === true;
     const atlaIdleri = skipParts.map(Number).filter((n) => Number.isInteger(n) && n > 0);
 
     const mf = await prisma.productModelFile.findUnique({ where: { id } });
@@ -182,6 +186,10 @@ export async function POST(req: NextRequest, { params }: { params: Promise<{ id:
           let moonrakerFilename: string | undefined;
           // Bambu: baskı komutundan hemen önceki durum (durdurulmuş baskının bayat FAILED'ı red sayılmasın).
           let bambuOnceki: BaslatmaOncesi = { gcodeState: null, printError: null };
+          // U1: parça iptali ve "tablayı temizledim" gönderilecek KOPYAYA yazılır (u1-dosya-yaz).
+          const kopya = !prepared && isU1(printer) && (skipParts.length || tablaTemiz)
+            ? { atlanacak: skipParts, tablaTemiz } : null;
+          let atlamaDosyada = false;
           const bambuBaglantisi = { signal: req.signal, onReconnect: () => send({ stage: "reconnect" }) };
           send({ stage: "status" });
 
@@ -243,21 +251,23 @@ export async function POST(req: NextRequest, { params }: { params: Promise<{ id:
                 }
               }
             } else if (!isBambu) {
-              const size = await moonrakerFileSize(printer.host, printer.port, upName).catch(() => null);
-              const yuklenmis = size != null && size !== mf.sizeBytes ? await yuklenenBoyutOku(upName) : null;
-              if (size != null && (size === mf.sizeBytes || size === yuklenmis)) {
+              const ad = kopya ? kopyaAdi(mf.originalName, mf.contentMd5, kopya) : upName;
+              const size = await moonrakerFileSize(printer.host, printer.port, ad).catch(() => null);
+              const yuklenmis = size != null && (kopya || size !== mf.sizeBytes) ? await yuklenenBoyutOku(ad) : null;
+              if (size != null && ((!kopya && size === mf.sizeBytes) || size === yuklenmis)) {
                 trace.reuse = true;
                 trace.enter("baslatma");
                 send({ stage: "upload", pct: 100, cached: true });
-                await moonrakerStartExisting(printer.host, printer.port, upName, printer.brand ?? undefined, prefs, amsMapping, trace);
-                moonrakerFilename = upName;
-                matchFilename = upName.replace(/\.[^.]+$/, "");
+                await moonrakerStartExisting(printer.host, printer.port, ad, printer.brand ?? undefined, prefs, amsMapping, trace);
+                moonrakerFilename = ad;
+                matchFilename = ad.replace(/\.[^.]+$/, "");
+                atlamaDosyada = !!kopya?.atlanacak.length;
                 reused = true;
               }
             }
           }
 
-          const uploadMoonraker = async (buf: Buffer, upName: string) => {
+          const uploadMoonraker = async (buf: Buffer, upName: string, kopyaMi = false) => {
             const upload = await moonrakerUploadAndPrint(printer.host, printer.port, buf, upName, {
               headMapping: amsMapping, prefs, brand: printer.brand, trace,
               onPack: (pct) => send({ stage: "pack", pct }),
@@ -266,9 +276,9 @@ export async function POST(req: NextRequest, { params }: { params: Promise<{ id:
             });
             moonrakerFilename = upName;
             matchFilename = upName.replace(/\.[^.]+$/, "");
-            if (!prepared && upload.yaziciBoyutu != null && upload.yaziciBoyutu !== buf.length) {
-              void yuklenenBoyutYaz(upName, upload.yaziciBoyutu);
-            }
+            // Kopyanın boyutu kayıttaki dosyadan farklı; tekrar basarken yazıcıdakini tanımak için sakla.
+            const boyut = upload.yaziciBoyutu ?? buf.length;
+            if (!prepared && (kopyaMi || boyut !== buf.length)) void yuklenenBoyutYaz(upName, boyut);
           };
           const bambuTekrar = (retry: number, of: number) => send({ stage: "upload", pct: 0, retry, of });
           if (prepared?.bambu) {
@@ -300,9 +310,10 @@ export async function POST(req: NextRequest, { params }: { params: Promise<{ id:
             bambuOnceki = upload.onceki;
           } else if (prepared) {
             // Seçime özel G-code özgün dosyanın imzasını, renklerini ve önizlemesini değiştirmez.
-            const name = matchFilename + "-secim.gcode";
+            const temiz = tablaTemiz ? tablaKontrolunuAtla(prepared.bytes) : null;
+            const name = matchFilename + (temiz ? "-secim-temiz.gcode" : "-secim.gcode");
             send({ stage: "upload", pct: 0 });
-            await uploadMoonraker(prepared.bytes, buildSignedUploadName(name, prepared.md5));
+            await uploadMoonraker(temiz ?? prepared.bytes, buildSignedUploadName(name, prepared.md5));
           } else if (!reused) {
             // ── 1) DOSYA — R2: gerçek % ile indir; yerel: async oku
             trace.enter("indirme");
@@ -409,19 +420,22 @@ export async function POST(req: NextRequest, { params }: { params: Promise<{ id:
               }
               // SEÇİLMEYEN PARÇALAR: atlama komutu ancak ilk katman başlayınca uygulanıyor; o ana kadar
               // basılmasınlar diye dosyada filamentleri kaldırılır. Olmazsa özgün dosya gider.
-              // Ad ÖZGÜN kalır (U1'deki gibi): adın içerik imzası basılan işi modele eşliyor, değişirse
-              // kartta önizleme ve "Parça seç" kaybolur. Sonraki normal baskı yazıcıdaki bu kopyayı
-              // boyutundan tanıyıp kullanmaz (yukarıdaki "yazıcıda hazır" denetimi) — boyut tesadüfen
-              // aynı çıkarsa kopya hiç kullanılmaz.
+              // Kopyanın adı AYRI olur ama sonunda özgün içeriğin imzası kalır: kart modeli onunla
+              // bulur, yazıcıdaki tam dosya da eksik parçalı kopyayla ezilmez (ekrandan yeniden
+              // basınca parçalar eksik çıkıyordu).
               let gidecek = buf;
+              let gidenAd = upName;
               if (atlaIdleri.length) {
                 send({ stage: "pack", pct: null });
                 const bos = await secilmeyenParcalariBosalt(buf, plate.plateParam || "Metadata/plate_1.gcode", atlaIdleri)
                   .catch(() => null);
-                if (bos && bos.veri.length !== buf.length) gidecek = bos.veri;
+                if (bos && bos.veri.length !== buf.length) {
+                  gidecek = bos.veri;
+                  gidenAd = kopyaAdi(mf.originalName, fileMd5, { atlanacak: skipParts, tablaTemiz: false });
+                }
                 send({ stage: "upload", pct: 0 });
               }
-              const r = await bambuUploadAndPrint(printer.host, printer.accessCode!, printer.serial!, gidecek, upName, {
+              const r = await bambuUploadAndPrint(printer.host, printer.accessCode!, printer.serial!, gidecek, gidenAd, {
                 ...bambuBaglantisi,
                 amsMapping: bambuMapping, useAms: useAmsEtkin, plateParam: plate.plateParam ?? undefined, prefs, trace,
                 // Atlanan parçalar dosyayı değiştirmişse gönderilecek baytlar ayrıca doğrulanır.
@@ -432,7 +446,14 @@ export async function POST(req: NextRequest, { params }: { params: Promise<{ id:
               bambuOnceki = r.onceki;
             } else {
               // Snapmaker: kafa seçimi native MAP_TABLE ile; Elegoo: atomik print=true. Gerçek % raporlanır.
-              await uploadMoonraker(buf, upName);
+              const hazir = kopya ? await u1KopyaHazirla(buf, kopya) : null;
+              const { atlanacak = [], tablaTemiz: temiz = false } = hazir?.yapilan ?? {};
+              if (hazir && (atlanacak.length || temiz)) {
+                atlamaDosyada = atlanacak.length > 0;
+                await uploadMoonraker(hazir.bytes, kopyaAdi(mf.originalName, fileMd5, hazir.yapilan), true);
+              } else {
+                await uploadMoonraker(buf, upName);
+              }
             }
 
             // Önizleme backfill: dosya bu baskı için ZATEN açıldıysa ve kayıtta görsel yoksa çıkar.
@@ -475,6 +496,12 @@ export async function POST(req: NextRequest, { params }: { params: Promise<{ id:
             update: { productId: mf.productId },
           }).then(() => invalidatePrintFileMatches()).catch(() => { /* eşleştirme kaydı kritik değil */ });
 
+          // Seçilen kafalar saklanır: telefondan "tekrar bas" aynı filamentleri kullansın.
+          if (!isBambu && !prepared && amsMapping?.length && isU1(printer)) {
+            void fetchMoonrakerSlots(printer.host, printer.port)
+              .then((slots) => kafaEslesmesiYaz(printer.id, mf, amsMapping, slots)).catch(() => {});
+          }
+
           // BAŞLANGIÇTA PARÇA ATLA — yazıcıdan her parçanın teyidini ayrı bekle.
           // Başarısızlık baskıyı DURDURMAZ: baskı sürüyor, kullanıcı karttan elle iptal edebilir.
           if (!prepared && skipParts.length) {
@@ -493,6 +520,7 @@ export async function POST(req: NextRequest, { params }: { params: Promise<{ id:
                 if (!moonrakerFilename) throw new Error("Başlatılan dosya doğrulanamadı.");
                 const r = await moonrakerBaslangictaAtla(printer.host, printer.port, skipParts, {
                   filename: moonrakerFilename,
+                  dosyada: atlamaDosyada,
                   onBekle: () => send({ stage: "parts" }),
                 });
                 if (r.bulunamayan.length || r.sirada.length) {

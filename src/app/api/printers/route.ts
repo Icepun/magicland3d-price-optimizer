@@ -5,7 +5,7 @@ import { asamaOlcer } from "@/lib/server-perf-log";
 import { prisma } from "@/lib/prisma";
 import { ensureRuntimeSchema } from "@/lib/runtime-schema";
 import { aktarimSuruyor } from "@/core/printers/transfer-state";
-import { emptyMoonrakerExtras, moonrakerAtlamaGorunumu, moonrakerThumbUrl, type MoonrakerState } from "@/core/printers/moonraker";
+import { emptyMoonrakerExtras, moonrakerAtlamaGorunumu, moonrakerThumbUrl, siradakiKomut, type MoonrakerState } from "@/core/printers/moonraker";
 import { mapBambuState, bambuAtlamaGorunumu, bambuDurumMesaji, BAMBU_SPEED_LEVELS, type BambuWarning } from "@/core/printers/bambu";
 import { bambuAtlamaDenetiminiHazirla } from "@/lib/bambu-parts";
 import { fileMatchKey, deepFileMatchKey } from "@/core/printers/file-match";
@@ -14,6 +14,9 @@ import { bambuKalanSure, moonrakerKalanSure } from "@/core/printers/eta-memory";
 import { SPEED_PRESETS_PCT, type PrinterControlCaps } from "@/core/printers/controls";
 import { katmanTahmini } from "@/core/printer-detail";
 import { printJobDisplayName } from "@/lib/print-job-name";
+import { vpnAcikMi } from "@/core/printers/vpn-durumu";
+import { bosaltmaGorunumu } from "@/lib/filament-bosaltma-isi";
+import type { BosaltmaGorunumu } from "@/core/printers/bosaltma-durumu";
 // Canlı yoklama yerine PAYLAŞILAN önbellek: relay ile tek yoklayıcı, çevrimdışı yazıcıya üstel
 // backoff + arka planda tazeleme → çevrimdışı yazıcı 5sn'lik paneli HİÇ geciktirmez.
 import {
@@ -130,6 +133,10 @@ export interface PanelPrinter {
   /** Spagetti / kirli tabla gözetimi (yalnız destekleyen yazıcıda). */
   defectWatch: { supported: boolean; enabled: boolean; spaghetti: boolean; cleanBed: boolean } | null;
   /** Yüklü filamentler — renk + tip + doluluk (MADDE 12). */
+  /** Yazıcının elindeki işi bitirince uygulayacağı komut. */
+  siradaKomut?: "pause" | "resume" | "cancel";
+  /** Süren ya da az önce biten filament boşaltma (yalnız U1). */
+  bosaltma?: BosaltmaGorunumu;
   slots: { slot: number; color: string; type: string; empty: boolean; etiket?: { uid: string; durum: "tanimli" | "yeni" } }[];
   job: PrinterJob | null;
 }
@@ -633,6 +640,8 @@ export async function GET(req: NextRequest) {
         connection: "ok",
         raporYasiSn: panelRaporYasiSn(c),
         status,
+        bosaltma: bosaltmaGorunumu(c.id),
+        siradaKomut: siradakiKomut(c.host),
         // Duraklatma/hata NEDENİ (örn. "Filament runout") kartta görünsün.
         statusMessage: status === "error" || status === "paused" ? st.message : null,
         // MADDE 14 + 22: duraklatma nedeni ve firmware uyarıları (spagetti / kirli tabla dahil)
@@ -684,5 +693,7 @@ export async function GET(req: NextRequest) {
 
   olcer.damga("yazicilar");
   olcer.bitir(`yazici=${configs.length} fresh=${fresh ? 1 : 0}`);
-  return NextResponse.json({ printers, simulated: false, configured: true, refreshing });
+  // Hepsi birden ulaşılamazsa ve VPN açıksa neden odur; tek tek yazıcı aratma.
+  const vpnEngeli = printers.length > 0 && printers.every((p) => p.connection === "offline") && vpnAcikMi();
+  return NextResponse.json({ printers, simulated: false, configured: true, refreshing, vpnEngeli });
 }
