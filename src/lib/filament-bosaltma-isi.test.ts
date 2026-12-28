@@ -11,6 +11,7 @@ const h = vi.hoisted(() => ({
   dir: "", pushlar: [] as unknown[][],
   bosalt: vi.fn(), kapat: vi.fn(), yukle: vi.fn(), kanallar: vi.fn(), ayarla: vi.fn(),
 }));
+vi.mock("@/lib/storage", () => ({ getUserDataDir: () => h.dir })); // günlük de geçici klasöre yazılsın
 vi.mock("@/lib/prisma", () => ({ prisma: { $executeRawUnsafe: vi.fn(async () => 1) } }));
 vi.mock("@/lib/push-notify", () => ({ pushToAllDevices: vi.fn(async (...a: unknown[]) => { h.pushlar.push(a); }) }));
 vi.mock("@/core/printers/status-cache", () => ({ bumpMoonrakerStatus: vi.fn() }));
