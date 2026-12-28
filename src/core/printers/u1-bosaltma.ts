@@ -47,8 +47,12 @@ export function bosaltmaIsisi(tur: string | null | undefined, nozulHacmi?: strin
  * Çekiş ölçülür; filament yeterince yürümediyse kafa hemen yazıcının kendi yöntemiyle yeniden çekilir.
  */
 export const UC_MESAFESI = 70;
-/** Çekişte besleyici sayacı en az bu kadar yürümeli: takılan 27 mm'de kalmıştı, tam çekiş 70 − hortum boşluğu. */
-export const EN_AZ_CEKIS_MM = 45;
+/**
+ * Çekişte besleyici sayacı en az bu kadar yürümeli. Ölçüldü (28 Ara 2026, iki U1): çıkan kafalar 42, 45, 47 mm;
+ * takılanlar itiş hariç ~27 mm. 70 mm'lik çekiş sayaçta kısa görünür çünkü yön değişince ~25 mm'yi hortum boşluğu yer.
+ * Eşik 45'ken 42 mm gelen kafalar boşuna yeniden çekiliyordu. Sayaç adımı 2,6 mm.
+ */
+export const EN_AZ_CEKIS_MM = 40;
 /** Hareketlerden sonra filament ucunun nozüle uzaklığı (mm). */
 export function ucMesafesi(komut: string): number {
   let uc = 0;

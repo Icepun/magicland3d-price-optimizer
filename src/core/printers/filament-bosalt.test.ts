@@ -44,6 +44,8 @@ let dogrudanYok: boolean;
 /** Besleyicideki filament sayacı; `takili` kafanın filamenti komuta rağmen yürümez. */
 let sayac: number;
 let takili: number | null;
+/** Takılı kafanın hızlı çekişte yürüdüğü sayım (1 sayım = 2,6 mm). */
+let takiliSayim: number;
 /** Yazıcının yanıt geçmişi (Moonraker `gcode_store`). */
 let gecmis: { message: string; time: number }[];
 let saat: number;
@@ -60,6 +62,7 @@ beforeEach(() => {
   dogrudanYok = false;
   sayac = 75_652;
   takili = null;
+  takiliSayim = 10;
   gecmis = [{ message: "// rpm: 0\n// cnt: 1\n// rpm2: 0\n// cnt2: 1", time: 5 }]; // eski ölçüm karışmamalı
   saat = 10;
   kanallar = { 0: "load_finish", 1: "load_finish", 2: "load_finish", 3: "load_finish" };
@@ -102,7 +105,7 @@ beforeEach(() => {
         const cekilen = Number(/MODULE=(\w+) CHANNEL=(\d)/.exec(script)?.slice(1).join("") === "left0" ? 1 : 2);
         sayac += 11; // itiş
         sayacYaz();
-        sayac += cekilen === takili ? 10 : 25;
+        sayac += cekilen === takili ? takiliSayim : 16;
         sayacYaz();
         return json({ result: "ok" });
       }
@@ -218,7 +221,7 @@ describe("U1 filament boşaltma", () => {
       const olcumler: unknown[] = [];
       const olaylar: BosaltmaOlayi[] = [];
       await bosalt("10.0.0.7", 7125, [1, 2], (o) => olaylar.push(o), () => false, { hizli: true, olcum: (o) => olcumler.push(o) });
-      expect(olcumler).toEqual([{ kafa: 1, hizli: true, mm: 65, takildi: false }, { kafa: 2, hizli: true, mm: 65, takildi: false }]);
+      expect(olcumler).toEqual([{ kafa: 1, hizli: true, mm: 42, takildi: false }, { kafa: 2, hizli: true, mm: 42, takildi: false }]);
       expect(scriptler.filter((s) => /AUTO_FEEDING EXTRUDER=\d UNLOAD=1$/m.test(s))).toEqual([]);
       expect(scriptler.filter((s) => s.endsWith("STAGE=cancel"))).toHaveLength(2);
       expect(olaylar.filter((o) => o.asama === "bitti").map((o) => o.kafa)).toEqual([1, 2]);
@@ -230,11 +233,21 @@ describe("U1 filament boşaltma", () => {
       const olcumler: { kafa: number; hizli: boolean; mm: number | null }[] = [];
       const olaylar: BosaltmaOlayi[] = [];
       await bosalt("10.0.0.7", 7125, [1, 2], (o) => olaylar.push(o), () => false, { hizli: true, olcum: (o) => olcumler.push(o) });
-      expect(olcumler.map((o) => [o.kafa, o.hizli, o.mm])).toEqual([[1, true, 26], [1, false, 0], [2, true, 65]]);
+      expect(olcumler.map((o) => [o.kafa, o.hizli, o.mm])).toEqual([[1, true, 26], [1, false, 0], [2, true, 42]]);
       expect(olaylar).toContainEqual({ asama: "cekiliyor", kafa: 1, yeniden: true });
       // Takılan kafa soğutulmadan yeniden çekilir (arada yalnız sayaç okunur).
       const i = scriptler.findIndex((s) => s.includes("G1 E-35 F3300"));
       expect(scriptler.slice(i + 1, i + 3).join("\n")).toMatch(/AUTO_FEEDING EXTRUDER=1 UNLOAD=1/);
+    });
+
+    it("sınırın altında kalan (37 mm) yeniden çekilir, sahada çıkan mesafe (42 mm) çekilmez", async () => {
+      sicak();
+      takili = 1;
+      takiliSayim = 14;
+      const olcumler: { kafa: number; hizli: boolean; mm: number | null }[] = [];
+      await bosalt("10.0.0.7", 7125, [1, 2], () => {}, () => false, { hizli: true, olcum: (o) => olcumler.push(o) });
+      expect(olcumler.filter((o) => o.hizli).map((o) => o.mm)).toEqual([37, 42]);
+      expect(olcumler.filter((o) => !o.hizli).map((o) => o.kafa)).toEqual([1]);
     });
 
     it("ölçülemeyen ya da reddedilen hızlı çekiş başarı sayılmaz", async () => {
