@@ -958,6 +958,21 @@ export async function createManualOrder(input: ManualOrderInput) {
   });
 }
 
+/** Kayıtlı hesabı, yalnız satışın KDV'si değişmiş hâliyle yeniden kurar (yeni fiyat okunmaz). */
+function kdvyiDegistir(
+  existing: ManualOrderRecordShape,
+  draft: ReturnType<typeof parseManualOrderBreakdown>["draft"],
+  saleHasVat: boolean
+): Awaited<ReturnType<typeof resolveManualOrderInput>> {
+  const yeniDraft = { ...draft, saleHasVat };
+  const breakdown = calculateManualOrder(yeniDraft);
+  return {
+    itemsEnvelope: parseManualOrderItems(existing.itemsJson),
+    breakdownEnvelope: { version: 1, draft: yeniDraft, breakdown },
+    breakdown,
+  };
+}
+
 export async function updateManualOrder(id: string, gelen: ManualOrderInput) {
   const existing = await remotePrisma.manualOrder.findUnique({ where: { id } });
   if (!existing) {
@@ -965,10 +980,9 @@ export async function updateManualOrder(id: string, gelen: ManualOrderInput) {
       code: "P2025",
     });
   }
-  const input: ManualOrderInput = {
-    ...gelen,
-    saleHasVat: gelen.saleHasVat ?? parseManualOrderBreakdown(existing.breakdownJson).draft.saleHasVat !== false,
-  };
+  const kayitliDraft = parseManualOrderBreakdown(existing.breakdownJson).draft;
+  const kayitliKdv = kayitliDraft.saleHasVat !== false;
+  const input: ManualOrderInput = { ...gelen, saleHasVat: gelen.saleHasVat ?? kayitliKdv };
   const common = {
     ...(optionalValue(input.orderNumber)
       ? { orderNumber: optionalValue(input.orderNumber)! }
@@ -986,7 +1000,13 @@ export async function updateManualOrder(id: string, gelen: ManualOrderInput) {
     });
   }
 
-  const resolved = await resolveManualOrderInput(input, existing);
+  // Yalnız KDV anahtarı değiştiyse maliyet, kargo ve KDV iadesi kayıttaki gibi kalır: serbest kalem
+  // bugünkü filament/kargo fiyatıyla yeniden çözülürse eski siparişin maliyeti de sessizce değişirdi.
+  const yalnizKdv =
+    inputFinancialSignature({ ...input, saleHasVat: kayitliKdv }) === storedFinancialSignature(existing);
+  const resolved = yalnizKdv
+    ? kdvyiDegistir(existing, kayitliDraft, input.saleHasVat === true)
+    : await resolveManualOrderInput(input, existing);
   return remotePrisma.manualOrder.update({
     where: { id },
     data: {

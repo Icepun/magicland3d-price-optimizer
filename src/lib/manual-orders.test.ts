@@ -584,6 +584,34 @@ describe("custom siparişte donmuş finans korunur", () => {
     expect(guncel.totalCostKurus).toBe(ilkMaliyet);
   });
 
+  it("yalnız KDV anahtarı değişince filament ve kargo zammı eski siparişe yansımaz", async () => {
+    const girdi = (saleHasVat: boolean) => manualOrders.ManualOrderInputSchema.parse({
+      orderedAt: "2026-08-11T10:00:00.000Z", statusKind: "delivered", saleTotal: 600, saleHasVat, mode: "freeform",
+      includeProductCost: true, includePackaging: false,
+      commission: { amount: 0, hasVatInvoice: false }, cargo: { amount: 0, hasVatInvoice: false },
+      items: [{ id: "kdv-1", name: "Özel figür", quantity: 1, unitCost: null, desi: 2,
+        production: { filamentTypeId: "pla-siyah", filamentWeight: 50, printTimeHours: 2, wasteRate: 0 } }],
+    });
+    const once = await manualOrders.createManualOrder(girdi(true));
+    const filament = await db.filamentType.findUniqueOrThrow({ where: { id: "pla-siyah" } });
+    const kargo = await db.cargoRule.findMany({ select: { id: true, cargoCost: true } });
+    await db.filamentType.update({ where: { id: "pla-siyah" }, data: { costPerGram: 99 } });
+    await db.cargoRule.updateMany({ data: { cargoCost: 999 } });
+    try {
+      const sonra = await manualOrders.updateManualOrder(once.id, girdi(false));
+      expect(sonra.totalCostKurus).toBe(once.totalCostKurus);
+      expect(sonra.inputVatCreditKurus).toBe(once.inputVatCreditKurus);
+      expect(JSON.parse(sonra.itemsJson)).toEqual(JSON.parse(once.itemsJson));
+      expect(sonra.netRevenueKurus).toBe(60_000);
+      expect(sonra.profitKurus! - once.profitKurus!).toBe(10_000);
+      const geri = await manualOrders.updateManualOrder(once.id, girdi(true));
+      expect(geri.profitKurus).toBe(once.profitKurus);
+    } finally {
+      await db.filamentType.update({ where: { id: "pla-siyah" }, data: { costPerGram: filament.costPerGram } });
+      for (const k of kargo) await db.cargoRule.update({ where: { id: k.id }, data: { cargoCost: k.cargoCost } });
+    }
+  });
+
   it("finansal girdi gerçekten değişince yeniden hesaplanır", async () => {
     const temel = {
       orderedAt: "2026-08-11T10:00:00.000Z",
