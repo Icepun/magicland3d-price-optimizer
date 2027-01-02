@@ -1,6 +1,7 @@
 import { findCommissionRule, calculateCommission } from "./commission-calculator";
 import { categoryMatches } from "./category";
 import { baremDesisi, findCargoRule } from "./cargo-calculator";
+import { giderKurallariTarihli } from "./hizmet-bedeli";
 import { kargoTahmini } from "./kargo-tarife";
 import type {
   SimulationInput,
@@ -204,7 +205,12 @@ export function simulatePrice(input: SimulationInput): SimulationResult {
     fixed: kuralSabitGideri,
     variable: kuralDegiskenGideri,
     applied: appliedExpenseRules,
-  } = calculateExpenses(expenseRules, effectiveSalePrice, categoryName, orderTotal);
+  } = calculateExpenses(
+    giderKurallariTarihli(expenseRules, simulationDate),
+    effectiveSalePrice,
+    categoryName,
+    orderTotal
+  );
   // Sabit bedel pazaryerine özel bilgiyle verildiyse kuralın yerine geçer (0 = bu ilanda kesilmiyor).
   const fixedExpenses =
     typeof input.fixedExpenseOverride === "number" && Number.isFinite(input.fixedExpenseOverride)

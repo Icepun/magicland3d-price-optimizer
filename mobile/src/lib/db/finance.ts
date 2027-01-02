@@ -5,6 +5,8 @@ import { FINANCE_CALCULATION_VERSION } from "@core/finance-version";
 import { gecerliSiparisOrani, gecerliSiparisOraniSifirDahil } from "@core/order-commission";
 import { dbEpochMs, toDbDate } from "@core/sqlite-date";
 import { TUM_PLATFORMLAR } from "@core/ad-cost";
+import { kargoBedeliDegisti } from "@core/hizmet-bedeli";
+import { kargoBaglamiOku } from "@core/siparis-kargo";
 import { gecerliGiderKdvOrani, giderNetKurus } from "@core/gider-kdv";
 
 const ISTANBUL_TZ = "Europe/Istanbul";
@@ -241,6 +243,8 @@ function isoOrNull(value: string | number | undefined): string | null {
  *      kârlar yukarıdaki dört koşulun hiçbirine girmediği için asla düzelmiyordu
  *      (bkz. core/finance-version.ts). Tek seferlik yeniden yazmayı bu madde açar.
  * Değiştirirken masaüstü karşılığını da güncelle; parite testi ikisini karşılaştırır.
+ * Kargo bedelini değiştiren bağlam farkı (firma, kargoya veriliş günü) metinden okunamadığı için
+ * SQL'de değil, aşağıda `kargoDegisti` ile belirlenir ve FORCE koşulunu açar.
  * İSTİSNA (bilinçli): masaüstündeki "mikro ihracat bilgisi değişti" maddesi burada YOK — telefon
  * `microExportCountry` kolonunu yazmıyor; o satırları masaüstünün ilk yenilemesi düzeltir.
  */
@@ -385,8 +389,20 @@ export async function syncOrderFinanceSnapshots(
   const now = new Date().toISOString();
   // Zorlama açıkken koşul genişler; kapalıyken ifade birebir eski haliyle kalır.
   const replaceSql = zorlaKarYaz ? `(${REPLACE_PROFIT_SQL}) OR (${FORCE_PROFIT_SQL})` : REPLACE_PROFIT_SQL;
+  /** Masaüstüyle AYNI kural: kargo bedeli sonradan belli olan bilgiyle değiştiyse kâr yenilenir. */
+  const kargoDegisti = (s: OrderFinanceSnapshotInput): boolean =>
+    kargoBedeliDegisti(
+      s.platform,
+      asDate(s.orderedAt),
+      kargoBaglamiOku(existing.get(`${s.platform}\u0000${s.externalOrderId}`)?.context),
+      kargoBaglamiOku(s.cargoContext)
+    );
   const toplamKomutu = (snapshot: OrderFinanceSnapshotInput) => {
-    const kosul = zorlaBu(snapshot) ? replaceSql : REPLACE_PROFIT_SQL;
+    const kosul = zorlaBu(snapshot)
+      ? replaceSql
+      : kargoDegisti(snapshot)
+        ? `(${REPLACE_PROFIT_SQL}) OR (${FORCE_PROFIT_SQL})`
+        : REPLACE_PROFIT_SQL;
     return {
       // DEĞİŞTİRME KOŞULU masaüstündeki shouldReplaceCapturedProfit ile BİREBİR olmalı
       // (src/lib/order-finance-snapshots.ts). Eskiden mobilde "platform kaynaklı kâr" maddesi

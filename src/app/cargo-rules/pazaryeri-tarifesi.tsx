@@ -65,10 +65,11 @@ function Tutar({ deger, kdvli, vurgu, ek = 0 }: { deger: number | undefined; kdv
   );
 }
 
+/** `{sinir}` yerine dönemin barem sınırı yazılır. */
 const ACIKLAMA: Record<KargoPlatformu, { barem: string; desi: string; kurallar: { ikon: typeof Zap; metin: string }[] }> = {
   trendyol: {
-    barem: "350 ₺ altı ve 10 desiye kadar siparişlerde sabit fiyat.",
-    desi: "350 ₺ ve üstü, 10 desi üstü siparişler ve iade kargosu.",
+    barem: "{sinir} ₺ altı ve 10 desiye kadar siparişlerde sabit fiyat.",
+    desi: "{sinir} ₺ ve üstü, 10 desi üstü siparişler ve iade kargosu.",
     kurallar: [
       { ikon: Zap, metin: "Hızlı teslimat etiketli ve zamanında kargolanan siparişe hızlı teslimat fiyatı uygulanır." },
       { ikon: Truck, metin: "Termini 1 gün olan ürünler hızlı teslimat etiketi alır." },
@@ -108,10 +109,17 @@ export function PazaryeriTarifesi({
   const [tumDesi, setTumDesi] = useState(false);
   // Sayfa açıkken sabit "şimdi" (render saf kalsın).
   const [simdi] = useState(() => new Date());
-  const donem = useMemo(
+  const gecerli = useMemo(
     () => tarifeDonemiBul(platform, simdi) ?? KARGO_TARIFELERI[platform][KARGO_TARIFELERI[platform].length - 1],
     [platform, simdi]
   );
+  // Duyurulmuş ama başlamamış tarifeler de önceden görülebilsin.
+  const donemler = useMemo(
+    () => [gecerli, ...KARGO_TARIFELERI[platform].filter((d) => d.baslangic > simdi)],
+    [gecerli, platform, simdi]
+  );
+  const [seciliId, setSeciliId] = useState(gecerli.id);
+  const donem = donemler.find((d) => d.id === seciliId) ?? gecerli;
   const firmalarB = baremFirmalari(donem);
   const firmalarD = desiFirmalari(donem);
   const avantajliVar = donem.barem.bantlar.some((b) => b.avantajli);
@@ -121,6 +129,7 @@ export function PazaryeriTarifesi({
   const gorunen = tumDesi ? desiler : desiler.slice(0, ILK_SATIR);
   const urunDesisi = maxDesi != null && maxDesi > 0 ? Math.max(1, Math.round(maxDesi)) : null;
   const aciklama = ACIKLAMA[platform];
+  const sinirli = (metin: string) => metin.replace("{sinir}", String(donem.barem.sinir));
 
   return (
     <div className="space-y-5">
@@ -141,11 +150,40 @@ export function PazaryeriTarifesi({
         </label>
       </div>
 
+      {donemler.length > 1 && (
+        <div role="tablist" aria-label="Tarife dönemi" className="flex flex-wrap gap-1.5">
+          {donemler.map((d) => (
+            <button
+              key={d.id}
+              type="button"
+              role="tab"
+              aria-selected={d.id === donem.id}
+              onClick={() => setSeciliId(d.id)}
+              className={cn(
+                "rounded-full border px-3 py-1 text-xs font-medium transition-colors active:scale-[0.98]",
+                d.id === donem.id
+                  ? "border-primary/40 bg-primary/15 text-primary"
+                  : "border-border/60 text-muted-foreground hover:bg-muted/40 hover:text-foreground"
+              )}
+            >
+              {d.id === gecerli.id ? "Şu an geçerli" : `${tarih.format(d.baslangic)} tarifesi`}
+            </button>
+          ))}
+          {donem.id !== gecerli.id && (
+            <span className="self-center pl-1 text-xs text-muted-foreground">
+              {donem.siparisBaslangic
+                ? "Bu tarihten itibaren verilen siparişlerde geçerli."
+                : "Bu tarihten itibaren kargoya verilen paketlerde geçerli."}
+            </span>
+          )}
+        </div>
+      )}
+
       {/* SABİT FİYAT (BAREM) */}
       <section className="space-y-2 animate-in fade-in slide-in-from-bottom-1 duration-500">
         <div>
           <h3 className="text-sm font-semibold">Sabit fiyat</h3>
-          <p className="text-xs text-muted-foreground">{aciklama.barem}</p>
+          <p className="text-xs text-muted-foreground">{sinirli(aciklama.barem)}</p>
         </div>
         <div className="overflow-x-auto rounded-lg border border-border/60">
           <table className="w-full text-xs">
@@ -228,7 +266,7 @@ export function PazaryeriTarifesi({
         <div className="flex flex-wrap items-end justify-between gap-2">
           <div>
             <h3 className="text-sm font-semibold">Desi fiyatları</h3>
-            <p className="text-xs text-muted-foreground">{aciklama.desi}</p>
+            <p className="text-xs text-muted-foreground">{sinirli(aciklama.desi)}</p>
           </div>
           {urunDesisi != null && (
             <span className="inline-flex items-center gap-1.5 text-[11px] text-muted-foreground">

@@ -11,11 +11,13 @@ import { gecerliSiparisOrani, gecerliSiparisOraniSifirDahil } from "./order-comm
 import { baremDesisi, filterRulesByPlatform, findCargoRule } from "./cargo-calculator";
 import { findCommissionRule } from "./commission-calculator";
 import { donemliAyarlar } from "./donemli-oran";
+import { giderKurallariTarihli } from "./hizmet-bedeli";
 import {
   fiyatDesisi,
   iadeKargoTahmini,
   kargoTahmini,
   kargoTahminiEtiketi,
+  kesintiTarihi,
   type KargoBaglami,
   type IadeKutusu,
   gecerliIadeKutusu,
@@ -302,7 +304,9 @@ export function computeOrderProfit(input: OrderProfitInput): OrderProfitResult {
 
   const platCargo = filterRulesByPlatform(cargoRules, platform);
   // SABİT gider satır hesabından ÇIKARILIR → aşağıda siparişe bir kez uygulanır.
-  const { perUnit, perOrder } = splitExpenseRulesByScope(filterRulesByPlatform(expenseRules, platform));
+  const { perUnit, perOrder } = splitExpenseRulesByScope(
+    giderKurallariTarihli(filterRulesByPlatform(expenseRules, platform), kesintiTarihi(kuralTarihi, input.kargo?.kargolanma))
+  );
 
   let profit = 0;
   let matchedLines = 0;
@@ -933,7 +937,12 @@ export function computeReturnLoss(input: OrderProfitInput, actual?: ReturnLossAc
   const donusDetay = iadeKargoTahmini(platform, tutar, desi, kuralTarihi, input.kargo);
   const donusTahmini = donusDetay ? resolveVatableCost(donusDetay.fiyat, false, vatRate).gross : gidisTahmini;
 
-  const { perOrder } = splitExpenseRulesByScope(filterRulesByPlatform(input.expenseRules, platform));
+  const { perOrder } = splitExpenseRulesByScope(
+    giderKurallariTarihli(
+      filterRulesByPlatform(input.expenseRules, platform),
+      kesintiTarihi(kuralTarihi, input.kargo?.kargolanma)
+    )
+  );
   const hizmetTahmini =
     typeof input.orderFee === "number" && Number.isFinite(input.orderFee)
       ? Math.max(0, input.orderFee)

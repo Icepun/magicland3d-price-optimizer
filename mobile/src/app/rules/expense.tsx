@@ -1,6 +1,7 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 
 import { RuleList } from "@/components/RuleList";
+import { giderKurallariTarihli } from "@core/hizmet-bedeli";
 import { getAllExpenseRules, setExpenseRuleActive, type ExpenseRuleFull } from "@/lib/db/rule-crud";
 
 const TYPE_LABEL: Record<string, string> = {
@@ -20,7 +21,8 @@ function platformLabel(p: string | null): string {
 
 function valueLabel(r: ExpenseRuleFull): string {
   if (r.type === "percentage") return `%${(r.value * 100).toFixed(2)}`;
-  return `₺${r.value.toFixed(2)}`;
+  // Trendyol hizmet bedeli tarihe göre değişir; bugün uygulanan tutar gösterilir.
+  return `₺${giderKurallariTarihli([r], new Date())[0].value.toFixed(2)}`;
 }
 
 /** Sipariş gider kuralları — üç kural ekranıyla aynı liste bileşeni (RuleList). */

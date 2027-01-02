@@ -19,6 +19,11 @@
  *     images.hepsiburada.net/cst/assets/solutioncenterui/downloads/cargo.pdf (5 Ekim 2026).
  *   • 350 TL ve üstü ya da 10 desi üstü → firmanın desi listesi (panelden okundu; faturalarla birebir:
  *     81,95 / 100,20 / 107,20 / 114,10 / 133,41 / 142,32 / 150,64 / 164,18 / 173,42 / 182,20 / 206,03 / 213,82).
+ *   • 4 Ocak 2027 zammı (satıcı maili + "Güncel Kargo Fiyatları" PDF'i, 30 Ara 2026): fiyatlar 4 Ocak'tan
+ *     itibaren TAŞIMA DURUMUNA geçen pakette, yeni barem sınırları (250 / 400 TL) 1 Şubat'tan itibaren
+ *     OLUŞTURULAN siparişte. Yalnız kullanılan iki firma işlendi (Trendyol Express, DHL — Berke'nin
+ *     kararı, 2 Oca 2027); başka firma Trendyol Express fiyatıyla sayılır. Mail iadeyi de Tablo 1'den
+ *     yazıyor; faturalar hep desi listesinden geldiği için kural değiştirilmedi.
  *   • İADE kargosu baremden değil DESİ listesinden kesiliyor (11 iade faturası: ≤2 desi 81,95,
  *     4 desi 107,20; dönüşü Aras taşıyınca Aras fiyatı 109,90 / 173,09).
  *
@@ -85,6 +90,11 @@ export interface TarifeDonemi {
   baslangic: Date;
   /** Dönemin son anı (dahil); yoksa hâlâ geçerli. */
   bitis?: Date;
+  /**
+   * Dönem yalnız bu andan itibaren VERİLEN siparişlerde geçerli. Trendyol fiyatı kargoya veriliş
+   * gününe, barem sınırlarını siparişin oluşturulduğu güne göre değiştiriyor (4 Ocak / 1 Şubat 2027).
+   */
+  siparisBaslangic?: Date;
   /** Sipariş firması bilinmiyorsa ya da tabloda yoksa kullanılan firma. */
   varsayilanFirma: FirmaKodu;
   barem: {
@@ -121,6 +131,7 @@ const TRENDYOL_2026_08: TarifeDonemi = {
   platform: "trendyol",
   // CargoRule'daki mevcut Trendyol tarifesi de bu günden başlıyordu — öncesi oraya düşer.
   baslangic: istanbul(2026, 7, 31),
+  bitis: new Date(istanbul(2027, 1, 4).getTime() - 1),
   varsayilanFirma: "tex",
   barem: {
     sinir: 350,
@@ -179,6 +190,50 @@ const TRENDYOL_2026_08: TarifeDonemi = {
   },
   iade: "desi",
   kontrol: "23 Kasım 2026",
+};
+
+/** 4 Ocak 2027 zammı — eski barem sınırlarıyla (1 Şubat'tan önce verilen siparişler). */
+const TRENDYOL_2027_01: TarifeDonemi = {
+  id: "trendyol-2027-01",
+  platform: "trendyol",
+  baslangic: istanbul(2027, 1, 4),
+  varsayilanFirma: "tex",
+  barem: {
+    sinir: 350,
+    desiSiniri: 10,
+    kosul: "hizli",
+    bantlar: [
+      { ust: 199.99, avantajli: { dhl: 74.99, tex: 52.49 }, standart: { dhl: 118.74, tex: 99.58 } },
+      { ust: 349.99, avantajli: { dhl: 116.66, tex: 95.83 }, standart: { dhl: 126.24, tex: 107.08 } },
+    ],
+  },
+  desi: {
+    tex: [
+      111.57, 111.57, 111.57, 134.37, 146.49, 155.55, 167.33, 178.3, 190.24, 201.85, 219.47, 231.19, 240.57,
+      251.46, 261.54, 271.55, 285.88, 299.88, 312.47, 325.04, 335.62, 355.71, 370.18, 383.3, 395.73, 408.18,
+      421.88, 435.17, 448.04, 461.44, 473.79,
+    ],
+    dhl: [
+      129.99, 129.99, 129.99, 146.99, 164.99, 182.99, 197.99, 209.99, 222.99, 235.99, 248.99, 259.99, 272.99,
+      285.99, 298.99, 317.99, 343.99, 364.99, 389.99, 410.99, 434.99, 470.99, 498.99, 533.99, 568.99, 603.99,
+      639.99, 674.99, 709.99, 744.99, 779.99,
+    ],
+  },
+  iade: "desi",
+  kontrol: "2 Ocak 2027",
+};
+
+/** 1 Şubat 2027: aynı fiyatlar, barem sınırları 250 / 400 TL. */
+const TRENDYOL_2027_02: TarifeDonemi = {
+  ...TRENDYOL_2027_01,
+  id: "trendyol-2027-02",
+  baslangic: istanbul(2027, 2, 1),
+  siparisBaslangic: istanbul(2027, 2, 1),
+  barem: {
+    ...TRENDYOL_2027_01.barem,
+    sinir: 400,
+    bantlar: TRENDYOL_2027_01.barem.bantlar.map((bant, i) => ({ ...bant, ust: [249.99, 399.99][i] })),
+  },
 };
 
 const HEPSIBURADA_2026_08: TarifeDonemi = {
@@ -266,7 +321,7 @@ const N11_2026_11: TarifeDonemi = {
 
 /** Dönemler — eskiden yeniye. Yeni tarife: sona ekle, öncekine `bitis` ver. */
 export const KARGO_TARIFELERI: Record<KargoPlatformu, readonly TarifeDonemi[]> = {
-  trendyol: [TRENDYOL_2026_08],
+  trendyol: [TRENDYOL_2026_08, TRENDYOL_2027_01, TRENDYOL_2027_02],
   hepsiburada: [HEPSIBURADA_2026_08],
   n11: [N11_2026_11],
 };
@@ -300,6 +355,11 @@ export interface KargoBaglami {
   baremTutari?: number | null;
   /** n11: kargoyu kim öder (kargo şablonu). Alıcı ya da pazaryeri öderse satıcıya kargo kesilmez. */
   odeyen?: KargoOdeyen | null;
+  /**
+   * Trendyol: paketin kargoya verildiği an (gerçek UTC, ms) — tarife dönemi buna göre seçilir.
+   * null = henüz kargoya verilmedi (bugün verilecekmiş gibi fiyatlanır); boş = bilinmiyor (sipariş tarihi).
+   */
+  kargolanma?: number | null;
 }
 
 /** "alici" / "pazaryeri": kargo satıcıya kesilmedi (n11 şablonu alıcı ya da n11 öder). */
@@ -339,14 +399,27 @@ export function kargoFirmasiKodu(ad: string | null | undefined): FirmaKodu | nul
   return null;
 }
 
-/** Platformun o tarihte geçerli tarife dönemi; yoksa null (eski kurallar geçerli). */
-export function tarifeDonemiBul(platform: string, tarih: Date): TarifeDonemi | null {
+/**
+ * Pazaryeri bedelinin hangi günün fiyatıyla kesildiği: kargoya veriliş anı; henüz verilmediyse şimdi;
+ * bilinmiyorsa sipariş tarihi. Sipariş tarihinden önceye düşemez (bozuk damga).
+ */
+export function kesintiTarihi(siparisTarihi: Date, kargolanma?: number | null): Date {
+  const t = kargolanma === null ? Date.now() : kargolanma;
+  return typeof t === "number" && Number.isFinite(t) && t > siparisTarihi.getTime() ? new Date(t) : siparisTarihi;
+}
+
+/** Platformun o tarihte geçerli tarife dönemi; yoksa null (eski kurallar geçerli). `tarih`: sipariş tarihi. */
+export function tarifeDonemiBul(platform: string, tarih: Date, kargolanma?: number | null): TarifeDonemi | null {
   if (!PLATFORMLAR.has(platform)) return null;
-  const t = tarih.getTime();
-  if (!Number.isFinite(t)) return null;
+  const siparis = tarih.getTime();
+  if (!Number.isFinite(siparis)) return null;
+  const t = kesintiTarihi(tarih, kargolanma).getTime();
   const donemler = KARGO_TARIFELERI[platform as KargoPlatformu];
+  // İlk tarifeden önce verilen sipariş sonra yola çıksa da eski kurallarda kalır.
+  if (siparis < donemler[0].baslangic.getTime()) return null;
   for (let i = donemler.length - 1; i >= 0; i--) {
     const d = donemler[i];
+    if (d.siparisBaslangic && siparis < d.siparisBaslangic.getTime()) continue;
     if (t >= d.baslangic.getTime() && (!d.bitis || t <= d.bitis.getTime())) return d;
   }
   return null;
@@ -367,9 +440,14 @@ export function desiListesiFiyati(liste: readonly number[], desi: number): numbe
   return Math.round((liste[son] + (d - son) * adim) * 100) / 100;
 }
 
-/** Siparişin firması; tanınmazsa dönemin varsayılan firması. */
+/**
+ * Siparişin firması; tanınmazsa dönemin varsayılan firması. Trendyol bareminde her firma var: dönemde
+ * fiyatı işlenmemiş firma da (2027) varsayılanla sayılır, yoksa küçük sipariş desi listesine düşerdi.
+ */
 function firmaSec(donem: TarifeDonemi, ad: string | null | undefined): FirmaKodu {
-  return kargoFirmasiKodu(ad) ?? donem.varsayilanFirma;
+  const kod = kargoFirmasiKodu(ad);
+  if (!kod || (donem.barem.kosul === "hizli" && !donem.desi[kod])) return donem.varsayilanFirma;
+  return kod;
 }
 
 /** Firmanın desi listesi; listesi bilinmeyen firma varsayılan firmanın listesiyle fiyatlanır. */
@@ -396,7 +474,7 @@ export function kargoTahmini(
   tarih: Date,
   baglam?: KargoBaglami | null
 ): KargoTahmini | null {
-  const donem = tarifeDonemiBul(platform, tarih);
+  const donem = tarifeDonemiBul(platform, tarih, baglam?.kargolanma);
   if (!donem) return null;
   const firma = firmaSec(donem, baglam?.firma);
   const tutarHam = baglam?.baremTutari ?? siparisTutari;
@@ -444,7 +522,7 @@ export function iadeKargoTahmini(
   tarih: Date,
   baglam?: KargoBaglami | null
 ): KargoTahmini | null {
-  const donem = tarifeDonemiBul(platform, tarih);
+  const donem = tarifeDonemiBul(platform, tarih, baglam?.kargolanma);
   if (!donem) return null;
   if (donem.iade === "gidis") return kargoTahmini(platform, siparisTutari, desi, tarih, baglam);
   return desiTahmini(donem, firmaSec(donem, baglam?.firma), desi);

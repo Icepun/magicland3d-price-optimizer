@@ -1,4 +1,4 @@
-import { trendyolKargolanmaAni, type TrendyolKargoPaketi } from "./siparis-kargo";
+import { TRENDYOL_KARGO_BEKLIYOR, trendyolKargolanmaAni, type TrendyolKargoPaketi } from "./siparis-kargo";
 
 /**
  * TRENDYOL TERMİN GECİKME BEDELİ — geç kargolanan pakete kesilen ceza.
@@ -13,7 +13,8 @@ import { trendyolKargolanmaAni, type TrendyolKargoPaketi } from "./siparis-kargo
  * Bedel faturası haftalık (Çarşamba), siparişe bağlanmadan ("Tazmin bedelidir") gelir: tolerans
  * günü bir önceki Pazartesi–Pazar haftasına düşen paketlerin toplamı.
  *
- * Bugün Kargoda (aynı gün kargo) siparişlerinde 1 Ocak 2027'ye kadar gecikme bedeli kesilmiyor.
+ * Bugün Kargoda (aynı gün kargo) siparişlerinde 30 Haziran 2027 dahil gecikme bedeli kesilmiyor
+ * (ilk süre 1 Ocak 2027'ydi; satıcı mailiyle uzatıldı, 30 Ara 2026).
  */
 
 /** Barem: paketteki ürünlerin net satış bedeli → bedel (TL). Trendyol cezai şartları (27 Tem 2026). */
@@ -25,8 +26,8 @@ export const TY_GECIKME_BAREMI: readonly { ust: number; ceza: number }[] = [
   { ust: Number.POSITIVE_INFINITY, ceza: 300 },
 ];
 
-/** Bugün Kargoda muafiyetinin bittiği an (1 Ocak 2027 00:00, Türkiye). */
-const BUGUN_KARGODA_MUAFIYET_BITIS = Date.UTC(2026, 11, 31, 21, 0, 0);
+/** Bugün Kargoda muafiyetinin bittiği an (1 Temmuz 2027 00:00, Türkiye). */
+const BUGUN_KARGODA_MUAFIYET_BITIS = Date.UTC(2027, 5, 30, 21, 0, 0);
 const GUN_MS = 86_400_000;
 const TR_FARK_MS = 3 * 3_600_000;
 
@@ -55,7 +56,6 @@ export interface TyGecikme {
 export interface TyGecikmePaketi extends TrendyolKargoPaketi {
   totalPrice?: unknown;
   fastDeliveryType?: unknown;
-  status?: unknown;
 }
 
 const gunMetni = (ms: number) => new Date(ms).toISOString().slice(0, 10);
@@ -69,8 +69,6 @@ function sonrakiIsGunu(gun: string): string {
 
 /** İptal / tedarik edilemedi — gecikme değil, başka bir süreç. */
 const KAPSAM_DISI = /Cancelled|UnSupplied/i;
-/** Henüz kargoya verilmemiş paket durumları. */
-const HENUZ_KARGODA_DEGIL = /^(Created|Awaiting|Picking|Invoiced|ReadyToShip|Repack|UnPacked)$/i;
 
 /**
  * Paketin gecikme durumu. Söz tarihi yoksa ya da paket iptal/tedarik edilemediyse null.
@@ -88,7 +86,7 @@ export function trendyolGecikmesi(paket: TyGecikmePaketi, an: number): TyGecikme
   const kargolanma = trendyolKargolanmaAni(paket);
   const kargolanmadi = kargolanma == null;
   // Kargo kaydı olmayan ama yolda/teslim görünen paket: ne zaman kargolandığı bilinmiyor → yorum yok.
-  if (kargolanmadi && !HENUZ_KARGODA_DEGIL.test(String(paket.status ?? ""))) return null;
+  if (kargolanmadi && !TRENDYOL_KARGO_BEKLIYOR.test(String(paket.status ?? ""))) return null;
   const gecikti = kargolanmadi ? gunMetni(an + TR_FARK_MS) > tolerans : gunMetni(kargolanma) > tolerans;
   const muaf = paket.fastDeliveryType === "SameDayShipping" && soz < BUGUN_KARGODA_MUAFIYET_BITIS;
   const tutar = Number(paket.totalPrice);

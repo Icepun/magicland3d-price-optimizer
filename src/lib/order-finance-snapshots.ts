@@ -27,8 +27,9 @@ import {
   type ReturnLossActual,
 } from "@/core/order-profit";
 import type { KargoBaglami } from "@/core/kargo-tarife";
-import { hepsiburadaKargoBaglami, kargoBaglamiYaz } from "@/core/siparis-kargo";
-export { kargoBaglamiYaz };
+import { kargoBedeliDegisti } from "@/core/hizmet-bedeli";
+import { hepsiburadaKargoBaglami, kargoBaglamiOku, kargoBaglamiYaz } from "@/core/siparis-kargo";
+export { kargoBaglamiOku, kargoBaglamiYaz };
 import type {
   CargoRuleInput,
   CommissionRuleInput,
@@ -167,17 +168,6 @@ export interface FinanceSnapshotOrder {
   penalty?: number | null;
   /** Gecikme bilgisi (Kargo → Denetim listesi için). undefined = çağıran bilmiyor. */
   delayInfo?: Record<string, unknown> | null;
-}
-
-/** Saklanan kargo bağlamı (JSON metin) → nesne; bozuksa null. */
-export function kargoBaglamiOku(metin: string | null | undefined): KargoBaglami | null {
-  if (!metin) return null;
-  try {
-    const v = JSON.parse(metin) as unknown;
-    return v && typeof v === "object" ? (v as KargoBaglami) : null;
-  } catch {
-    return null;
-  }
 }
 
 /** Tek kaynak çekirdekte (telefon ve siparişe özel maliyet de aynı biçimi kullanıyor). */
@@ -753,7 +743,17 @@ export function resolveSnapshotWriteData(
   const incoming = toIncomingSnapshot(order);
   const replaceProfit =
     options.replaceCapturedProfit === true ||
-    shouldReplaceCapturedProfit(existing, incoming);
+    shouldReplaceCapturedProfit(existing, incoming) ||
+    // Firma ya da kargoya veriliş günü sonradan belli oldu ve bedeli değiştirdi. Gerçek kesintiyle
+    // yazılmış kâr tahminle ezilmez.
+    (incoming.cargoContext !== undefined &&
+      !(existing?.profitSource === "platform" && incoming.profitSource !== "platform") &&
+      kargoBedeliDegisti(
+        order.platform,
+        orderedAt,
+        kargoBaglamiOku(existing?.cargoContext),
+        kargoBaglamiOku(incoming.cargoContext)
+      ));
   return {
     orderNumber: order.orderNumber,
     orderedAt,

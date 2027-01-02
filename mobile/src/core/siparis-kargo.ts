@@ -12,7 +12,13 @@ export interface TrendyolKargoPaketi {
   /** Söz verilen kargoya verme anı (Trendyol damgası). */
   agreedDeliveryDate?: unknown;
   packageHistories?: unknown;
+  status?: unknown;
 }
+
+/** Trendyol'un paket geçmişi damgası Türkiye duvar saatini taşır → gerçek UTC için düşülür. */
+const TR_FARK_MS = 3 * 3_600_000;
+/** Henüz kargoya verilmemiş Trendyol paket durumları. */
+export const TRENDYOL_KARGO_BEKLIYOR = /^(Created|Awaiting|Picking|Invoiced|ReadyToShip|Repack|UnPacked)$/i;
 
 const sayi = (v: unknown): number | null => {
   const n = typeof v === "number" ? v : typeof v === "string" && v.trim() ? Number(v) : NaN;
@@ -45,6 +51,11 @@ export function trendyolKargoBaglami(paket: TrendyolKargoPaketi): KargoBaglami {
     firma: typeof paket.cargoProviderName === "string" ? paket.cargoProviderName : null,
     hizliTeslimat: paket.fastDelivery === true,
     gecKargolandi: kargolandi != null && soz != null ? kargolandi > soz : null,
+    ...(kargolandi != null
+      ? { kargolanma: kargolandi - TR_FARK_MS }
+      : TRENDYOL_KARGO_BEKLIYOR.test(String(paket.status ?? ""))
+        ? { kargolanma: null }
+        : {}),
   };
 }
 
@@ -99,7 +110,7 @@ export function kargoluIadeMi(platform: string, durum: string | null | undefined
 export function kargoBaglamiYaz(baglam: KargoBaglami | null | undefined): string | null {
   if (!baglam) return null;
   const temiz: Record<string, unknown> = {};
-  for (const anahtar of ["firma", "hizliTeslimat", "gecKargolandi", "kargoyaVermeGunu", "baremTutari", "odeyen"] as const) {
+  for (const anahtar of ["firma", "hizliTeslimat", "gecKargolandi", "kargoyaVermeGunu", "baremTutari", "odeyen", "kargolanma"] as const) {
     const deger = baglam[anahtar];
     if (deger !== undefined && deger !== null && deger !== "") temiz[anahtar] = deger;
   }
@@ -108,4 +119,15 @@ export function kargoBaglamiYaz(baglam: KargoBaglami | null | undefined): string
     temiz.iadeKutusu = { adet, desi, bilinmeyenAdet };
   }
   return Object.keys(temiz).length > 0 ? JSON.stringify(temiz) : null;
+}
+
+/** Saklanan kargo bağlamı (JSON metin) → nesne; bozuksa null. */
+export function kargoBaglamiOku(metin: string | null | undefined): KargoBaglami | null {
+  if (!metin) return null;
+  try {
+    const v = JSON.parse(metin) as unknown;
+    return v && typeof v === "object" ? (v as KargoBaglami) : null;
+  } catch {
+    return null;
+  }
 }

@@ -68,6 +68,19 @@ describe("mikro ihracat — yakalanmış kâr yalnız bu bilgi değişince yenil
     expect(bilgisiz.profitKurus).toBe(5_000);
   });
 
+  it("kargo firması ya da veriliş günü bedeli değiştirince kâr yenilenir, yoksa donuk kalır", () => {
+    const tex = { ...kayitli, cargoKurus: 9_834, cargoContext: '{"firma":"Trendyol Express Marketplace","hizliTeslimat":true}' };
+    const yaz = (eski: ExistingSnapshotRow, cargoContext: FinanceSnapshotOrder["cargoContext"], ek: Partial<FinanceSnapshotOrder> = {}) =>
+      resolveSnapshotWriteData(eski, siparis({ outputVat: 63.75, cargoCost: 117.59, cargoContext, ...ek }), eski.orderedAt);
+    const dhl = yaz(tex, { firma: "DHL eCommerce Marketplace", hizliTeslimat: true });
+    expect([dhl.profitKurus, dhl.cargoKurus]).toEqual([11_375, 11_759]);
+    const ayni = yaz(tex, { firma: "Trendyol Express Marketplace", hizliTeslimat: true, kargolanma: Date.parse("2026-11-15T10:00:00Z") });
+    expect([ayni.profitKurus, ayni.cargoKurus]).toEqual([5_000, 9_834]);
+    expect(ayni.cargoContext).toContain("kargolanma");
+    // Gerçek kesintiyle yazılmış kâr tahminle ezilmez.
+    expect(yaz({ ...tex, profitSource: "platform" }, { firma: "DHL eCommerce Marketplace" }).profitKurus).toBe(5_000);
+  });
+
   it("ülke bilinmeyen mikro sipariş 'XX' olarak saklanır", () => {
     const yeni = resolveSnapshotWriteData(kayitli, siparis({ microExport: { ulke: null } }), kayitli.orderedAt);
     expect(yeni.microExportCountry).toBe("XX");

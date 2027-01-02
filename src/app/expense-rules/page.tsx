@@ -33,6 +33,7 @@ import { useForm, Controller, useWatch } from "react-hook-form";
 import { zodResolver } from "@hookform/resolvers/zod";
 import type { z } from "zod";
 import { giderFormu as Schema } from "@/lib/satis-gider-kurali";
+import { giderKurallariTarihli, siradakiHizmetBedeli } from "@/core/hizmet-bedeli";
 import { fetchJson } from "@/lib/fetch-json";
 import { clearPricingQueryCache } from "@/lib/pricing-query-cache";
 
@@ -56,6 +57,17 @@ const TYPE_LABELS: Record<string, string> = {
   percentage: "Yüzdesel (%)",
   per_order: "Sipariş başına (TL)",
 };
+
+const zamTarihi = new Intl.DateTimeFormat("tr-TR", { day: "numeric", month: "long", timeZone: "Europe/Istanbul" });
+const zamTutari = new Intl.NumberFormat("tr-TR", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+
+/** Trendyol'un duyurduğu hizmet bedeli değişikliği — kural elle değiştirilmesin diye gösterilir. */
+function zamNotu(rule: ExpenseRule, simdi: Date): string | null {
+  const sonraki = siradakiHizmetBedeli(rule, simdi);
+  return sonraki
+    ? `${zamTarihi.format(sonraki.baslangic)} itibarıyla ${zamTutari.format(sonraki.tutar)} TL olacak. Kendiliğinden geçer, değiştirme.`
+    : null;
+}
 
 const PLATFORM_BADGE: Record<string, { label: string; cls: string }> = {
   trendyol: { label: "Trendyol", cls: "bg-orange-500/10 text-orange-500 border-orange-500/20" },
@@ -186,6 +198,7 @@ export default function ExpenseRulesPage() {
   const [editing, setEditing] = useState<ExpenseRule | null>(null);
   const [deleting, setDeleting] = useState<ExpenseRule | null>(null);
   const queryClient = useQueryClient();
+  const [simdi] = useState(() => new Date());
 
   const { data: rules = [], isLoading, isError, refetch } = useQuery<ExpenseRule[]>({
     queryKey: ["expense-rules"],
@@ -345,7 +358,7 @@ export default function ExpenseRulesPage() {
                   <span className="font-semibold text-primary">
                     {rule.type === "percentage"
                       ? `%${(rule.value * 100).toFixed(2)}`
-                      : `${rule.value} TL`}
+                      : `${giderKurallariTarihli([rule], simdi)[0].value} TL`}
                   </span>
                   <span>
                     <span className="text-muted-foreground">{rule.type === "percentage" ? "Birim fiyat" : "Sipariş toplamı"}</span>{" "}
@@ -355,6 +368,9 @@ export default function ExpenseRulesPage() {
                     <span><span className="text-muted-foreground">Kategori:</span> {rule.categoryName}</span>
                   )}
                 </div>
+                {zamNotu(rule, simdi) && (
+                  <p className="mt-2 text-xs text-muted-foreground">{zamNotu(rule, simdi)}</p>
+                )}
               </CardContent>
             </Card>
           ))}
